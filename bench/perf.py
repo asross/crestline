@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECK = ROOT / "check" / "instances"
-PRIVATE = ROOT / "private"
+PRIVATE = Path(os.environ.get("PRIVATE_DIR", ROOT / "private"))
 
 def cases(miplib):
     mip = {"mip_rel_gap": 0.01}
@@ -21,6 +21,8 @@ def cases(miplib):
     for name in ["air05", "neos17", "nu25-pr12", "neos-911970"]:
         c.append(("MIP", name, miplib / f"{name}.mps.gz", mip))
     c.append(("MIP", "private model", PRIVATE / "model.mps", mip))
+    c.append(("MIP", "private model root", PRIVATE / "model.mps",
+              {**mip, "mip_max_nodes": 1}))
     for name in ["25fv47", "80bau3b", "greenbea", "perold", "stair"]:
         c.append(("LP dual simplex", name, CHECK / f"{name}.mps", lp))
         c.append(("LP primal simplex", name, CHECK / f"{name}.mps", {**lp, "simplex_strategy": 4}))
