@@ -96,3 +96,57 @@ No run gave a wrong result with the fix. With the fix, traininstance6
 gives 28290 on every seed we tried. The extra time is the price of valid
 proofs: the old ones were stronger only because they were invalid.
 
+
+## MIP: bounds and substitutions through tiny coefficients cut off feasible points
+
+**Version.** HiGHS 1.15.1 (`highs/mip/HighsDomain.cpp`,
+`highs/presolve/HPresolve.cpp`); the same code in Crestline, which gives
+the same answers.
+
+**Symptom.** Differential fuzzing (docs/benchmarks.md, "Fuzzing for wrong
+answers") of small random MIPs whose rows mix coefficients of 1e-9..1e-6
+with ones of 1e2..1e6 finds models that HiGHS calls infeasible, or solves
+to a wrong optimum, with default options, where a solution exists that
+satisfies every row exactly (checked by fixing its integers and
+re-solving the LP to 1e-10, or by enumeration). In 3000 random models
+(500 of each family, 2 option settings each): 74, 88 and 22 flagged
+solves in the three tiny-coefficient families; none in knapsacks and set
+covers; 5 in the family scaled like the private models, all of them
+feasible only within tolerance (in exact arithmetic the other solver's
+point is infeasible). Two shrunk cases:
+
+- `bench/fuzz.py make random 23` (9 integer columns, 22 rows): HiGHS says
+  infeasible, with and without presolve; optimum 45.2259.
+- `bench/fuzz.py make random 1784` (fixed charge, big-M rows with M up to
+  7e5, three rows with a coefficient of 2e-8..4e-8): HiGHS says optimal at
+  533.74; an exactly feasible solution has 150.29. Shrunk to 14 rows, 19
+  free columns: HiGHS 302.23, optimum 140.01 (enumerating the 4 binaries).
+  `presolve_rule_off = 4096` (the aggregator) or zeroing the 3.7e-8 entry
+  removes the error.
+
+**Cause (random 23).** Shrunk to 3 rows and 2 free integer columns, presolve
+off: row `r15` is `-2.085e-8 c1 - 29.04 c4 + 1.299 c7 + ... >= -290.96`,
+tight at the feasible point (c4, c7) = (11, 22), its maximal activity
+short of the side by 1.9e-13 (roundoff). Propagating it, `HighsDomain`
+derives `c1 <= -1.9e-13 / 2.085e-8 = -9e-6` and rounds that with feastol
+in the column's space: `floor(-9e-6 + 1e-6) = -1 < 0 = lb(c1)`, a
+conflict. A point that violates the row by 1.9e-13 is feasible (the
+tolerance is 1e-6 on the row), but dividing by the tiny coefficient turns
+that into a bound violation of 9e-6 on the column. The column-space
+tolerance covers the row tolerance only for |a| >= 1.
+`HPresolve::updateColImpliedBounds` does the same (`c1 <= -8.2e-6`), and so
+does the bound transfer of `doubletonEq` through a coefficient of 9.4e-8.
+
+**Fix (sketch, not applied).** Derive implied bounds from the side relaxed
+by feastol when |a| < 1, so that no point violating the row by at most
+feastol is cut off. In `propagateRowUpper/Lower` and
+`updateColImpliedBounds` this fixes random 23 (45.2259 with and without
+presolve) and 7 of 11 wrong answers on 200 random models, but changes
+search paths, and 2 models then meet the same pattern elsewhere (the
+doubleton bound transfer; a solution rejected for an absolute row
+violation of 2.4e-6 on a row with side 8e5). Each place that divides a
+bound out of a row would need it.
+
+**Not seen on the private models**: their coefficients lie in
+[5.7e-3, 1.1e2] and their sides below 2e3 (no wrong answer in 216
+perturbed private models), so Crestline leaves this as HiGHS has it.
