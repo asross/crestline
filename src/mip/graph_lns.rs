@@ -336,8 +336,8 @@ impl GraphLns<'_> {
         let mut solved = true; // the LP is solved on entry
         // Crestline (mip_graph_lns_stall_nodes): a search that has not found
         // an incumbent for that many LP solves stops. A neighbourhood that
-        // pays does so early (on the hard private models the first
-        // incumbent of a search comes within 100 solves in nine of ten),
+        // pays does so early (on the hard models of the private suite the
+        // first incumbent of a search comes within 100 solves in nine of ten),
         // while a quarter to a half of all solves went to searches that ran
         // to the node limit without one.
         let stall = self.m.opts.mip_graph_lns_stall_nodes;
@@ -595,8 +595,8 @@ impl GraphLns<'_> {
     /// columns has changed (the don't-look bits of local search). After
     /// each improving move the search starts again from the best
     /// candidate, and without the memory most of what it then tries are
-    /// the moves that have just failed: on a hard private model
-    /// 15000 of 16000 tries in a solve, of which 3 improved.
+    /// the moves that have just failed: on one model 15000 of 16000 tries
+    /// in a solve, of which 3 improved.
     fn flip_search(&mut self, max_solves: i32) -> i32 {
         const PARTNERS: usize = 3;
         const SCREEN_BATCH: usize = 32;
@@ -879,17 +879,17 @@ impl Heur {
         //   promise), where a neighbourhood costs an LP of some hundred
         //   iterations and a dive. Often the gap closes there.
         // - Some decision column is reached by no neighbourhood from the
-        //   others (lns::has_isolated_cols). (On a private
-        //   model the root dive rounds a unit off wherever the LP fires
-        //   it below half its low fire, which leaves unserved load at a
-        //   high price. Each unit's flip improves on its own: 18 LP
-        //   solves took a 13% gap to under 1%, where the neighbourhoods had
-        //   used up the budget on the other switches around units left
-        //   off.)
+        //   others (lns::has_isolated_cols). (On a model with such columns
+        //   the root dive rounds each of them down wherever the LP has it
+        //   under one half, at a high cost elsewhere. Each one's flip
+        //   improves on its own: 18 LP solves took a 13% gap to under 1%,
+        //   where the neighbourhoods had used up the budget on the switches
+        //   around them.)
         // With a wider gap and no such column the neighbourhoods go first:
         // the flips first reach a good incumbent sooner there but the
-        // target gap no sooner, and on the hardest private model they
-        // leave a slightly worse incumbent at the time limit (graph-lns.md).
+        // target gap no sooner, and on the hardest model of the private
+        // suite they leave a slightly worse incumbent at the time limit
+        // (docs/graph-lns.md).
         let gap = m.upper_bound() - m.lower_bound();
         let target = m.upper_bound() - m.optimality_limit();
         if !deep && m.opts.mip_graph_lns_flip_first && gap > target && (gap <= 3.0 * target || s.h.isolated_cols) {
