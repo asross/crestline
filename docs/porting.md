@@ -150,6 +150,12 @@ unless it is anonymized.
   while the gap is open and each closes 1% of it (see dispatch.md); the
   C++ goes on to the sub-MIP heuristics and the tree after one. The
   oracle sets it to false for crest.
+- **Two ways to dive (`mip_graph_lns_second_dive`, on by default):**
+  with decision columns that share no row with another integer column,
+  a first dive of graph LNS that fails is followed by one that leaves
+  those columns free until the others are fixed, and a concurrent helper
+  dives that way first (see dispatch.md); the C++ dives once, with all
+  decision columns together. The oracle sets it to false for crest.
 - **The refactorization clock (`mip_lp_refactor_clock`, on by
   default):** in the MIP's LPs the dual simplex's synthetic clock is
   restarted only when the factor is new, not at every rebuild, so a
