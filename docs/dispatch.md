@@ -1861,11 +1861,11 @@ concurrent helper dives the second way first and falls back on the first.
 - The private suite has no such column in any of its 36 models, so nothing
   changes there (and every first dive finds a solution).
 - MIPLIB at a 1% gap (the 66 models HiGHS solves in under a minute, one
-  thread, both architectures; run 50155286152): 63 take the same path.
-  The other three have isolated on/off columns and a first dive that
-  failed: beasleyC3 5.3 -> 2.6 s, mc11 7.7 -> 7.2 s and 10.0 -> 9.3 s,
-  timtab1 63 -> 67 s and 74 -> 76 s (the same objective); all solved both
-  ways.
+  thread, both architectures; run 50164777780): 64 take the same path.
+  The other two have isolated on/off columns and a first dive that
+  failed: beasleyC3 5.4 -> 4.4 s, timtab1 64 -> 67 s and 85 -> 89 s (the
+  same objective). All 66 solved both ways; shifted time ratio 0.996
+  (arm64) and 1.000 (x86-64).
 
 **Tried on the way.**
 - The isolated columns left free in every first dive: the five models in
