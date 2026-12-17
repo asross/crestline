@@ -363,6 +363,7 @@ pub struct MipOptions {
     pub mip_graph_lns_stall_nodes: i32,
     pub mip_heuristic_min_gap_ratio: f64,
     pub mip_graph_lns_deep_rounds: bool,
+    pub mip_graph_lns_second_dive: bool,
 }
 
 /// The original model (for solutions in the original space)
@@ -831,6 +832,14 @@ impl Lp {
     }
     pub fn put_iterate(&self) -> bool {
         self.lph().put_iterate() == crate::lp_data::Status::Ok
+    }
+    /// the LP solver's basis if it has one, to go back to with `set_basis`
+    pub fn basis(&self) -> Option<crate::lp_data::lp_run::Basis> {
+        let b = self.lph().basis();
+        b.b.valid.then(|| b.clone())
+    }
+    pub fn set_basis(&self, basis: crate::lp_data::lp_run::Basis) {
+        self.lph().set_basis(basis, "graph LNS");
     }
     pub fn get_iterate(&self) {
         self.lph().get_iterate();
