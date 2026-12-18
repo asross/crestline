@@ -229,6 +229,7 @@ integer column at a fractional value, which cannot give a violated cut
 | `mip_graph_lns_stall_nodes` | 100: graph LNS stops a neighbourhood's tree search that has gone this many LP solves without a new incumbent (0: only at the node limit, as the C++; see "A neighbourhood search that stalls") |
 | `mip_heuristic_min_gap_ratio` | 1.1: with `mip_rel_gap` of at least 0.001, no root reduced cost, RENS or RINS heuristic while the gap is at most this many times the target gap (0: no such rule, as HiGHS; see "A gap that is nearly closed") |
 | `mip_graph_lns_deep_rounds` | true: after its deep search at the root, graph LNS runs further deep searches while the gap is open and each closes 1% of it (false: one deep search, then the sub-MIP heuristics and the tree) |
+| `mip_graph_lns_second_dive` | true: with decision columns that share no row with another integer column, a first dive that fails is followed by one that leaves those columns free until the others are fixed, and a concurrent helper dives that way first (false: one dive, as the C++; see "Two ways to dive with isolated decision columns") |
 | `mip_lp_refactor_clock` | true: the MIP's LP relaxation is solved with `simplex_refactor_clock_over_rebuilds` (false: as in HiGHS; see [performance.md](./performance.md)) |
 | `simplex_refactor_clock_over_rebuilds` | false (true in the MIP's LP relaxation): the dual simplex's clock for refactorization keeps running over rebuilds that do not refactor |
 | `simplex_dse_exact_init_max_rows` | no limit (20000 in the MIP's LP relaxation) |
@@ -1799,6 +1800,83 @@ a minute, `mip_rel_gap = 0.01`, one thread, arm64, against the option
 off): the same node count and objective on 64 models; on `nu25-pr12`
 and `mc11` another incumbent within the 1% (at the root, in the same
 time).
+
+## Two ways to dive with isolated decision columns (`mip_graph_lns_second_dive`, 2026-12-17)
+
+**The case.** Five models of one application (two daily ones, three
+windows of a weekly plan; some 25 thousand columns) in which a tenth of
+the decision columns are on/off columns that share no row with another
+integer column: each is tied to the rest of the model only through a
+continuous column
+that is zero when it is off and within a range when it is on, and those
+continuous columns enter one equality per period that the rest of the
+model can only just meet in some periods. At two threads, a 1% gap and
+180 s, v0.1.4 ended without any solution on four of them and 69% from the
+bound on the fifth (seed 0), and CPLEX 22.2 (4 threads) took from 36 s to
+its 300 s limit. The bound is within 1% from the root on all five: what was
+missing is a first solution. The same models with a priced slack column
+in the equality solve in 7 to 9 s.
+
+**Diagnosis.** Graph LNS gets its first solution from a dive that fixes
+the decision columns toward the LP point, the most integral first. In
+these models the root LP has every isolated column at zero, so the dive
+fixed them all off before anything else. The equality then has to be met
+by the other columns alone, which is possible in the LP but not once they
+are rounded: the first chunk without a feasible LP comes at the eighth LP
+solve, 68 more follow, and the dive ends at a column whose rounding down
+leaves no feasible LP and whose rounding up propagation rules out. The
+dive does not backtrack beyond one column, so it fails, and without a
+first solution graph LNS does not run at all for the rest of the solve.
+The sub-MIP heuristics that then take the time (9 to 15 sub-MIPs, over
+100 s) found a solution in one run of eight. With the slack column the
+dive has 47 such chunks and still ends well: the slack takes up what is
+missing.
+
+**The change.** A second way to dive: the isolated columns are left out
+of the dive's candidates. Free, they let the LP make up in their rows for
+what the fixings of the others cost there, and the dive's last stage
+(the integer columns the LP leaves fractional) fixes them, to the rounded
+value or, where that is infeasible, the other one; it now goes on while
+any integer column is fractional, since fixing one of them can make its
+neighbours fractional (it took the fractional columns once before). The
+main solver dives the first way and, if that fails, the second, from the
+root LP's basis and with a budget of its own (the dive took up to two
+root LPs' worth of LP iterations there; the quick search's cap is one); a
+concurrent helper dives the second way first and falls back on the first.
+
+**Results** (M3 Pro, instruction clock; 1% gap, 180 s; seconds to the gap):
+
+| | v0.1.4, two threads, seed 0 | now, two threads, seeds 0 / 1 / 2 | now, one thread, seed 0 |
+|---|---|---|---|
+| window A | no solution | 19.2 / 12.3 / 13.9 | 27.6 |
+| window B | limit (69% gap) | 17.4 / 16.5 / 11.5 | 18.6 |
+| window C | no solution | 24.9 / 20.4 / 18.2 | 34.0 |
+| day A | no solution | 20.5 / 20.6 / 15.8 | 57.0 |
+| day B | no solution | 25.0 / 44.4 / 28.3 | 85.3 |
+
+- The models the first way already solved take the same time: the three
+  windows with a priced slack 6.9-9.3 s against 6.6-9.4 s, three earlier
+  models of the application 6.9-9.3 s against 7.0-10.0 s (two threads, two
+  seeds each); at one thread the same path.
+- The private suite has no such column in any of its 36 models, so nothing
+  changes there (and every first dive finds a solution).
+- MIPLIB at a 1% gap (the 66 models HiGHS solves in under a minute, one
+  thread, both architectures; run 50164777780): 64 take the same path.
+  The other two have isolated on/off columns and a first dive that
+  failed: beasleyC3 5.4 -> 4.4 s, timtab1 64 -> 67 s and 85 -> 89 s (the
+  same objective). All 66 solved both ways; shifted time ratio 0.996
+  (arm64) and 1.000 (x86-64).
+
+**Tried on the way.**
+- The isolated columns left free in every first dive: the five models in
+  10 to 34 s, but the ones the first way solves take 1 to 8 s longer
+  (8.2-18.4 s against 6.6-10.0 s): the last stage is the dearer part
+  where the columns were not needed.
+- Freeing them at the first chunk without a feasible LP: the dives that
+  end well have such chunks too (47 on a model with the slack).
+- The second dive started from where the first ended: re-solving the
+  root LP from there took a third of a root LP's iterations, and left the
+  second dive short of budget on one model at one thread.
 
 ## Tried and rejected
 
