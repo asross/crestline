@@ -12,7 +12,7 @@ As of this writing, it was programmed entirely by Claude Opus 5.5 with minimal g
 
 See below for instructions, additional details, and performance comparisons from Opus.
 
-**Contents:** [Build](#build) · [Usage](#usage) · [Status](#status) · [Verification](#verification) · [Benchmarks](./docs/benchmarks.md) · [Performance notes](./docs/performance.md) · [Private and graph LNS](./docs/graph-lns.md) · [Porting notes](./docs/porting.md)
+**Contents:** [Build](#build) · [Usage](#usage) · [Status](#status) · [Verification](#verification) · [Benchmarks](./docs/benchmarks.md) · [Performance notes](./docs/performance.md) · [Graph LNS](./docs/graph-lns.md) · [Porting notes](./docs/porting.md)
 
 ## Build
 
