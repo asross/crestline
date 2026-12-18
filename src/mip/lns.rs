@@ -87,9 +87,12 @@ pub fn decision_cols(
 /// reaches such a column from the columns around it: only the flip search,
 /// and a seed that happens to be one, move it.
 pub fn has_isolated_cols(g: &Graph, integrality: &[u8], decision: &[i32]) -> bool {
-    decision.iter().any(|&c| {
-        g.col(c as usize).all(|p| g.row(g.a_index[p] as usize).all(|q| g.ar_index[q] == c || integrality[g.ar_index[q] as usize] == 0))
-    })
+    decision.iter().any(|&c| is_isolated_col(g, integrality, c))
+}
+
+/// Crestline: whether column c shares no row with another integer column
+pub fn is_isolated_col(g: &Graph, integrality: &[u8], c: i32) -> bool {
+    g.col(c as usize).all(|p| g.row(g.a_index[p] as usize).all(|q| g.ar_index[q] == c || integrality[g.ar_index[q] as usize] == 0))
 }
 
 /// HighsPrimalHeuristics::LnsMove
@@ -525,6 +528,7 @@ mod tests {
         // x1 shares its rows with integer columns; with x0 and x2 continuous it is isolated
         assert!(!has_isolated_cols(&g, &[1; 3], &d));
         assert!(has_isolated_cols(&g, &[0, 1, 0], &d));
+        assert!(is_isolated_col(&g, &[0, 1, 0], 1) && !is_isolated_col(&g, &[1, 1, 0], 1));
         let mut lns = Lns::new(&g, 2, &[0, 1, 2]);
         let mut rng = HighsRandom::new(0);
         let z = [0.0; 3];

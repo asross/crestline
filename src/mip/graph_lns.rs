@@ -8,7 +8,7 @@
 use super::cuts::sort::pdqsort;
 use super::domain::{DomChg as Chg, Reason, LOWER as LO, REASON_BRANCHING, UPPER as UP};
 use super::glue::{self, lp_status, source, Bnd, Dom, Lp, MipData, Worker};
-use super::lns::{decision_cols, has_isolated_cols, select_type, FlipMemory, Graph, Lns};
+use super::lns::{decision_cols, has_isolated_cols, is_isolated_col, select_type, FlipMemory, Graph, Lns};
 use super::primal::{cmax, cmin, Heur};
 use crate::lp_data::LogType;
 use crate::util::fma::ClangFma;
@@ -189,8 +189,10 @@ impl GraphLns<'_> {
     /// propagation rules out (the chunk then shrinks to what was fixed). A
     /// chunk whose LP is infeasible is undone, with the simplex iterate of
     /// the LP before it, and retried at a quarter of the size; a single
-    /// failed fixing is flipped the other way.
-    fn dive(&self, dom: &Dom, mut candidates: Vec<i32>, chunk0: i32) -> bool {
+    /// failed fixing is flipped the other way. With the candidates fixed,
+    /// the dive goes on with the integer columns the LP leaves fractional:
+    /// once, or with `refill` while any is left.
+    fn dive(&self, dom: &Dom, mut candidates: Vec<i32>, chunk0: i32, refill: bool) -> bool {
         let mut chunk = 1.max(chunk0);
         let max_solves = 5 * candidates.len() as i32 + 100;
         let mut solves = 0;
@@ -215,10 +217,10 @@ impl GraphLns<'_> {
                 }
             }
             if order.is_empty() {
-                if self.lp.frac().is_empty() || fallback {
+                if self.lp.frac().is_empty() || (fallback && !refill) {
                     return false;
                 }
-                // non-decision integers left fractional: dive on them too
+                // integer columns outside the candidates left fractional: dive on them too
                 fallback = true;
                 candidates = self.lp.frac().iter().map(|f| f.col).collect();
                 continue;
@@ -833,7 +835,76 @@ impl Heur {
         // can find one
         if !s.try_incumbent(st) && (!deep || (m.incumbent().len() != n && !s.h.lns_dive_failed)) {
             let dive_iters = s.lp.num_lp_iterations();
-            let found = s.dive(&dom, decisioncols.clone(), 20.max(decisioncols.len() as i32 / 12));
+            let chunk = 20.max(decisioncols.len() as i32 / 12);
+            // Crestline (mip_graph_lns_second_dive): with decision columns
+            // that share no row with another integer column (on/off columns
+            // tied to the rest of the model only through continuous
+            // columns) there are two ways to dive. With them among the
+            // rest, they are fixed at their LP values, often off and first,
+            // as the most integral columns of all: the cheaper dive where
+            // it works, but where their rows are equalities that the other
+            // columns can only just meet it ends at a column with no
+            // feasible rounding. With them left out, they stay free: the LP
+            // makes up in their rows for what the fixings of the others
+            // cost there, and the dive's last stage fixes the ones the LP
+            // leaves fractional, for as long as some are (fixing one can
+            // make its neighbours fractional). The main solver starts with
+            // the first way and a helper with the second, and a dive that
+            // fails is followed by one the other way. Without a first
+            // solution graph LNS does not run at all.
+            let two_ways = s.h.isolated_cols && m.opts.mip_graph_lns_second_dive;
+            let candidates = |free: bool| {
+                let mut c = decisioncols.clone();
+                if free {
+                    let g = mip_graph(m);
+                    c.retain(|&c| !is_isolated_col(&g, m.integrality(), c));
+                }
+                c
+            };
+            let root = if two_ways { Some((Dom::copy(&dom), dom.stack_len(), s.lp.basis())) } else { None };
+            let mut free = two_ways && m.concurrent_helper;
+            if two_ways {
+                crate::log_dev!(
+                    log,
+                    LogType::Verbose,
+                    "%s dive: %d of %d decision columns are isolated\n",
+                    who,
+                    (decisioncols.len() - candidates(true).len()) as i32,
+                    decisioncols.len() as i32
+                );
+            }
+            let mut found = s.dive(&dom, candidates(free), chunk, free);
+            if let (false, Some((snap, pos, basis))) = (found || w.terminated() || m.check_limits(), root) {
+                // back to the LP the first dive started from, and its
+                // basis (re-solving it from where the dive ended took a
+                // third of a root LP's iterations)
+                s.restore(&dom, &snap, pos);
+                if let Some(basis) = basis {
+                    s.lp.set_basis(basis);
+                }
+                // with a budget of its own, and not the quick search's
+                // cap of about one root LP's worth of LP iterations: the
+                // dive with the columns left free took up to two there,
+                // and what it is after is the first solution
+                let mut again = (iters_fac * total_lp_iterations as f64) as i64 + if deep { 5000 } else { 1000 };
+                if max_lp_iters >= 0 {
+                    again = again.min(max_lp_iters);
+                }
+                s.iter_cap = s.lp.num_lp_iterations() - s.lp_iters_start + again;
+                let st = s.solve(&dom);
+                if usable(st) {
+                    free = !free;
+                    crate::log_dev!(
+                        log,
+                        LogType::Verbose,
+                        "%s dive failed after %lld LP iterations: again with the isolated decision columns %s\n",
+                        who,
+                        s.lp.num_lp_iterations() - dive_iters,
+                        if free { "left free" } else { "among the rest" }
+                    );
+                    found = s.dive(&dom, candidates(free), chunk, free);
+                }
+            }
             if !found {
                 s.h.lns_dive_failed = true;
             }
@@ -1002,7 +1073,7 @@ impl Heur {
             if !pruned && !dived {
                 nodes = s.search_neighbourhood(&dom, &neighbourhood, NODE_LIMIT, &mut exhausted);
             } else if !pruned && !s.try_incumbent(st) {
-                s.dive(&dom, neighbourhood.clone(), 2.max(neighbourhood.len() as i32 / 40));
+                s.dive(&dom, neighbourhood.clone(), 2.max(neighbourhood.len() as i32 / 40), false);
             }
             // a new incumbent from a neighbourhood often has cheap flips
             // nearby

@@ -983,6 +983,16 @@ pub const RECORDS: &[Meta] = &[
     Meta {
         type_: BOOL,
         advanced: false,
+        name: "mip_graph_lns_second_dive",
+        description: "With decision columns that share no row with another integer column, graph LNS's first dive has two ways (those columns among the rest, or left free until the others are fixed): a dive that fails is followed by one the other way, and a concurrent helper starts with the second (false: one dive, all decision columns together)",
+        bool_default: true,
+        int: (0, 0, 0),
+        dbl: (0.0, 0.0, 0.0),
+        str_default: "",
+    },
+    Meta {
+        type_: BOOL,
+        advanced: false,
         name: "mip_heuristic_run_root_reduced_cost",
         description: "Use the rootReducedCost heuristic",
         bool_default: true,
