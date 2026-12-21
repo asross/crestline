@@ -4,6 +4,7 @@
 //! choice of move type (a UCB bandit), and the flip candidates and their
 //! partners. The search that uses them is graph_lns.rs.
 
+use super::domain::HIGHS_1_15;
 use crate::util::fma::ClangFma;
 use crate::util::random::HighsRandom;
 
@@ -291,8 +292,12 @@ impl Lns {
                     break;
                 }
             }
-            if seed != -1 && self.in_n[seed as usize] != 0 {
-                seed = -1;
+            // A global fixing may have arrived since the last LP.
+            if seed != -1 {
+                let col = seed as usize;
+                if self.in_n[col] != 0 || (!HIGHS_1_15 && glo[col] == gup[col]) {
+                    seed = -1;
+                }
             }
         }
         if seed == -1 && r < 0.85 {
@@ -344,8 +349,22 @@ impl Lns {
         }
         self.neighbourhood.clear();
         self.touched_rows.clear();
-        while self.neighbourhood.len() < size {
-            let seed = self.pick_seed(deep, inc, relax, glo, gup, rng);
+        // When most columns are fixed, all 50 random draws can miss
+        // the remaining choices. Scan at most once across all reseeds.
+        let mut fallback = 0;
+        while !self.decision.is_empty() && self.neighbourhood.len() < size {
+            let mut seed = self.pick_seed(deep, inc, relax, glo, gup, rng);
+            if seed == -1 && !HIGHS_1_15 {
+                while fallback < self.decision.len() {
+                    let c = self.decision[fallback];
+                    fallback += 1;
+                    let col = c as usize;
+                    if self.in_n[col] == 0 && glo[col] != gup[col] {
+                        seed = c;
+                        break;
+                    }
+                }
+            }
             if seed == -1 {
                 break;
             }
@@ -369,10 +388,11 @@ impl Lns {
                         self.touched_rows.push(row as i32);
                         for q in g.row(row) {
                             let k = g.ar_index[q];
-                            if self.is_decision[k as usize] == 0 || self.in_n[k as usize] != 0 {
+                            let col = k as usize;
+                            if self.is_decision[col] == 0 || self.in_n[col] != 0 || (!HIGHS_1_15 && glo[col] == gup[col]) {
                                 continue;
                             }
-                            self.in_n[k as usize] = 1;
+                            self.in_n[col] = 1;
                             self.neighbourhood.push(k);
                             self.next.push(k);
                             if self.neighbourhood.len() >= size {
@@ -394,6 +414,10 @@ impl Lns {
     pub fn update_promise(&mut self, inc: &[f64], glo: &[f64], gup: &[f64], rc: &[f64]) {
         for &c in &self.decision {
             let col = c as usize;
+            if !HIGHS_1_15 && glo[col] == gup[col] {
+                self.promise[col] = 0.0;
+                continue;
+            }
             if self.in_n[col] != 0 {
                 continue;
             }
@@ -510,6 +534,45 @@ mod tests {
         assert!(m.known(k0, 0, -1));
         m.improved(k3);
         assert!(!m.known(k3, 3, -1));
+    }
+
+    #[test]
+    fn fixed_decisions_do_not_fill_neighbourhoods() {
+        // All decisions share a row. The first 64 are fixed after the
+        // previous LP gave one of them the only promising reduced cost.
+        let cols: Vec<_> = (0..100).collect();
+        let starts: Vec<_> = (0..=100).collect();
+        let g = Graph {
+            a_start: &starts,
+            a_index: &[0; 100],
+            a_value: &[2.0; 100],
+            ar_start: &[0, 100],
+            ar_index: &cols,
+            ar_value: &[2.0; 100],
+        };
+        let mut lns = Lns::new(&g, 1, &cols);
+        let z = [0.0; 100];
+        let mut up = [1.0; 100];
+        let mut rc = z;
+        rc[50] = -1.0;
+        lns.update_promise(&z, &z, &up, &rc);
+        assert_eq!(lns.promise_total, 1.0);
+        up[..64].fill(0.0);
+        lns.build(&g, 0, 32, true, &z, &z, &z, &up, &mut HighsRandom::new(0));
+        assert_eq!(lns.neighbourhood.len(), 32);
+        let free = lns.neighbourhood.iter().filter(|&&c| up[c as usize] != 0.0).count();
+        assert_eq!(free, if HIGHS_1_15 { 0 } else { 32 });
+        lns.update_promise(&z, &z, &up, &rc);
+        assert_eq!(lns.promise_total, if HIGHS_1_15 { 1.0 } else { 0.0 });
+
+        if !HIGHS_1_15 {
+            up[..99].fill(0.0);
+            lns.build(&g, 1, 32, false, &z, &z, &z, &up, &mut HighsRandom::new(0));
+            assert_eq!(lns.neighbourhood, [99]);
+            lns.build(&g, 1, 32, false, &z, &z, &z, &z, &mut HighsRandom::new(0));
+            assert!(lns.neighbourhood.is_empty());
+            assert!(lns.in_n.iter().all(|&v| v == 0));
+        }
     }
 
     #[test]
