@@ -774,7 +774,7 @@ impl<'h> Presolve<'h> {
                     let iu = i as usize;
                     let integral =
                         self.rowsize_integer[iu] + self.rowsize_impl_int[iu] == self.rowsize[iu]
-                            && self.row_coefficients_integral(i, 1.0);
+                            && self.row_coefficients_divisible_by(i, 1.0);
                     self.host.add_cut(&cutinds, &cutvals, self.row_upper[iu], integral);
                     self.mark_row_deleted(i);
                     for k in 0..self.rp_len {

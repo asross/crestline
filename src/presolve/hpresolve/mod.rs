@@ -34,6 +34,7 @@ mod enumeration;
 mod probing;
 
 use crate::mip::clique::CliqueTable;
+use crate::mip::domain::HIGHS_1_15;
 use crate::mip::implications::Implications;
 use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
@@ -97,6 +98,28 @@ pub(crate) type SR = Result<bool, Stop>;
 #[inline]
 pub(crate) fn fractionality(v: f64) -> f64 {
     (v - v.round()).abs()
+}
+
+/// An error in one coefficient can exceed the row tolerance when
+/// multiplied by a large variable value. Test the original coefficients:
+/// even a quotient that rounds to an integer can hide a nonzero remainder.
+#[inline]
+fn exact_multiple(value: f64, divisor: f64) -> bool {
+    if divisor.abs() == 1.0 {
+        value == value.trunc()
+    } else {
+        value % divisor == 0.0
+    }
+}
+
+#[test]
+fn coefficient_divisibility() {
+    assert!(exact_multiple(-0.375, 0.125));
+    assert!(exact_multiple(20.0, -1.0));
+    assert!(!exact_multiple(1.0 + f64::EPSILON, 1.0));
+    // The nearest f64 to 0.1 is slightly greater than one tenth.
+    assert_eq!(0.5 / 0.1, 5.0);
+    assert!(!exact_multiple(0.5, 0.1));
 }
 
 /// The bounds of the columns, for impliedRowBounds
@@ -700,9 +723,14 @@ impl Presolve<'_> {
         self.impl_row_dual_upper[row as usize] < -self.opt.dual_feasibility_tolerance
     }
 
-    pub(crate) fn row_coefficients_integral(&self, row: i32, scale: f64) -> bool {
+    pub(crate) fn row_coefficients_divisible_by(&self, row: i32, divisor: f64) -> bool {
+        let scale = 1.0 / divisor;
         for (_, v) in row_iter!(self, row) {
-            if fractionality(v * scale) > self.opt.small_matrix_value {
+            if HIGHS_1_15 {
+                if fractionality(v * scale) > self.opt.small_matrix_value {
+                    return false;
+                }
+            } else if !exact_multiple(v, divisor) {
                 return false;
             }
         }
@@ -725,7 +753,7 @@ impl Presolve<'_> {
             if row_upper == row_lower {
                 run_dual_detection = false;
                 let scale = 1.0 / val;
-                if !self.row_coefficients_integral(row, scale) {
+                if !self.row_coefficients_divisible_by(row, val) {
                     continue;
                 }
                 if fractionality(row_lower * scale) > self.primal_feastol {
@@ -744,7 +772,7 @@ impl Presolve<'_> {
             let val = self.a_value[pu];
             let r = row as usize;
             let scale = 1.0 / val;
-            if !self.row_coefficients_integral(row, scale) {
+            if !self.row_coefficients_divisible_by(row, val) {
                 return Ok(false);
             }
             if self.row_upper[r] != INF {
@@ -785,7 +813,7 @@ impl Presolve<'_> {
                 if fractionality(row_lower * scale) > self.primal_feastol {
                     continue;
                 }
-                if !self.row_coefficients_integral(row, scale) {
+                if !self.row_coefficients_divisible_by(row, val) {
                     continue;
                 }
                 return Ok(true);
@@ -809,7 +837,7 @@ impl Presolve<'_> {
             if self.row_lower[r] != -INF && fractionality(self.row_lower[r] * scale) > self.primal_feastol {
                 return Ok(false);
             }
-            if !self.row_coefficients_integral(row, scale) {
+            if !self.row_coefficients_divisible_by(row, val) {
                 return Ok(false);
             }
         }

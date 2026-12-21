@@ -8,7 +8,7 @@
 //! relaxation, the pools, the postsolve stack, the symmetries, the
 //! callback) are reached through CMipFns::op (codes from 300 below).
 
-use super::domain::{DomChg, Reason, LOWER, UPPER};
+use super::domain::{DomChg, Reason, HIGHS_1_15, LOWER, UPPER};
 use super::glue::{self, fns, MipData};
 use super::mip_data::{op as mop, src, status, vec};
 use super::root::op as rop;
@@ -609,7 +609,10 @@ impl MipData {
         {
             let (ar_start, ar_index, ar_value) = (self.ar_start(), self.ar_index(), self.ar_value());
             let integrality = self.integrality();
-            let (feastol, epsilon) = (sc.feastol, sc.epsilon);
+            let feastol = sc.feastol;
+            // Coefficient closeness alone does not imply that the row
+            // activity is integral, especially at large variable bounds.
+            let epsilon = if HIGHS_1_15 { sc.epsilon } else { 0.0 };
             let mut rowintegral = vec![0u8; num_row];
             let mut max_abs_row_coef = vec![0.0f64; num_row];
             // SAFETY: the presolved model's row sides (model_ is

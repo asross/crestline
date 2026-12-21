@@ -249,11 +249,15 @@ impl Presolve<'_> {
 
         let mut rhs = self.row_upper[r];
         if self.integrality[sc] == INTEGER && self.integrality[st] == INTEGER {
-            let round_coef = (staycoef / substcoef).round() * substcoef;
-            if (round_coef - staycoef).abs() > small {
+            if HIGHS_1_15 {
+                let round_coef = (staycoef / substcoef).round() * substcoef;
+                if (round_coef - staycoef).abs() > small {
+                    return Ok(());
+                }
+                staycoef = round_coef;
+            } else if !exact_multiple(staycoef, substcoef) {
                 return Ok(());
             }
-            staycoef = round_coef;
             let round_rhs = (rhs / substcoef).round() * substcoef;
             if (rhs - round_rhs).abs() > self.primal_feastol {
                 return Err(Stop::PrimalInfeasible);
