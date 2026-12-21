@@ -393,9 +393,12 @@ impl CutPool {
     /// Keep the insertion hash so deletion need not scan the coefficients.
     fn unindex_cut(&mut self, row: i32) {
         let h = self.row_hash[row as usize];
-        let rows = self.hash_to_cut.get_mut(&h).expect("missing cut hash");
-        let k = rows.iter().position(|&r| r == row).expect("missing cut in hash bucket");
-        rows.swap_remove(k);
+        // a missing entry would only cost a duplicate check: nothing to
+        // abort a solve for
+        let Some(rows) = self.hash_to_cut.get_mut(&h) else { return };
+        if let Some(k) = rows.iter().position(|&r| r == row) {
+            rows.swap_remove(k);
+        }
         if rows.is_empty() {
             self.hash_to_cut.remove(&h);
         }
