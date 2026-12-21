@@ -14,6 +14,7 @@
 //! vectorized in libhighs.
 
 use super::cuts::sort::pdqsort;
+use super::domain::HIGHS_1_15;
 use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
 use crate::util::hash::{double_hash_code, vector_hash, HighsHash};
@@ -198,6 +199,7 @@ pub struct CutPool {
     rownormalization: Vec<f64>,
     maxabscoef: Vec<f64>,
     rowintegral: Vec<u8>,
+    row_hash: Vec<u64>,
     hash_to_cut: HashMap<u64, Vec<i32>, IdHash>,
     prop_domains: Vec<*mut c_void>,
     prop_rows: BTreeSet<(i32, i32)>,
@@ -269,6 +271,7 @@ impl CutPool {
             rownormalization: Vec::new(),
             maxabscoef: Vec::new(),
             rowintegral: Vec::new(),
+            row_hash: Vec::new(),
             hash_to_cut: HashMap::default(),
             prop_domains: Vec::new(),
             prop_rows: BTreeSet::new(),
@@ -386,6 +389,18 @@ impl CutPool {
         }
     }
 
+    /// Forget this slot before it can be reused for a different cut.
+    /// Keep the insertion hash so deletion need not scan the coefficients.
+    fn unindex_cut(&mut self, row: i32) {
+        let h = self.row_hash[row as usize];
+        let rows = self.hash_to_cut.get_mut(&h).expect("missing cut hash");
+        let k = rows.iter().position(|&r| r == row).expect("missing cut in hash bucket");
+        rows.swap_remove(k);
+        if rows.is_empty() {
+            self.hash_to_cut.remove(&h);
+        }
+    }
+
     /// performAging
     ///
     /// # Safety
@@ -456,6 +471,10 @@ impl CutPool {
                 if propagated {
                     s.num_prop_rows -= 1;
                     s.num_prop_nzs -= s.row_length(i);
+                }
+                // Keep the original aging behaviour for the CI oracle.
+                if !HIGHS_1_15 {
+                    s.unindex_cut(i);
                 }
                 s.matrix.remove_row(i);
                 s.ages[iu] = -1;
@@ -611,7 +630,9 @@ impl CutPool {
                 s.rownormalization.push(0.0);
                 s.maxabscoef.push(0.0);
                 s.rowintegral.push(0);
+                s.row_hash.push(0);
             }
+            s.row_hash[r] = h;
             s.rhs[r] = rhs;
             s.ages[r] = 0.max(s.agelim - 5) as i16;
             s.age_distribution[s.ages[r] as usize] += 1;
@@ -697,38 +718,28 @@ impl CutPool {
                     let s = &mut *p;
                     s.ages[iu] += 1;
                     if s.ages[iu] as i32 >= agelim {
-                        let (st, e) = s.matrix.row_range(i);
-                        let (ix, vx) = (&s.matrix.ar_index[st..e], &s.matrix.ar_value[st..e]);
-                        let h = cut_hash(ix, vx, s.maxabscoef[iu], &mut s.value_hash_codes);
-                        Some(h)
+                        true
                     } else {
                         if propagated {
                             s.prop_rows.insert((s.ages[iu] as i32, i));
                         }
                         s.age_distribution[s.ages[iu] as usize] += 1;
-                        None
+                        false
                     }
                 };
-                if let Some(h) = remove {
+                if remove {
                     Self::deleted(p, i, false);
                     let s = &mut *p;
                     if propagated {
                         s.num_prop_rows -= 1;
                         s.num_prop_nzs -= s.row_length(i);
                     }
+                    s.unindex_cut(i);
                     s.matrix.remove_row(i);
                     s.ages[iu] = -1;
                     s.rhs[iu] = INF;
                     s.age_reset_while_locked[iu].store(0, Relaxed);
                     s.has_synced[iu] = false;
-                    if let Some(rows) = s.hash_to_cut.get_mut(&h) {
-                        if let Some(k) = rows.iter().position(|&r| r == i) {
-                            rows.swap_remove(k);
-                        }
-                        if rows.is_empty() {
-                            s.hash_to_cut.remove(&h);
-                        }
-                    }
                 }
                 continue;
             }
@@ -1095,6 +1106,27 @@ mod tests {
 
     unsafe extern "C" fn added(_: *mut c_void, _: i32, _: bool) {}
     unsafe extern "C" fn deleted(_: *mut c_void, _: i32, _: bool) {}
+
+    #[test]
+    fn aged_cut_slot_reuse() {
+        let mut pool = CutPool::new(3, 10, 100, 0, added, deleted);
+        let model = ModelSize { num_nonzero: 10, num_row: 5 };
+        // SAFETY: the pool is live and has no attached propagation domains.
+        let add = |pool: &mut CutPool, y, rhs| unsafe {
+            CutPool::add_cut(pool, std::ptr::null(), &model, &mut [0, 1], &mut [1.0, y], rhs, false, true, false)
+        };
+        assert_eq!(add(&mut pool, 1.0, 1.0), 0);
+        for _ in 0..6 {
+            // SAFETY: the only access to this pool.
+            unsafe { CutPool::perform_aging(&mut pool) };
+        }
+        assert_eq!(pool.num_cuts(), 0);
+        // The weaker cut reuses slot 0. Its normal is almost parallel to
+        // the first cut's, but they hash differently.
+        assert_eq!(add(&mut pool, 1.001, 1.9), 0);
+        assert_eq!(add(&mut pool, 1.0, 1.0), if HIGHS_1_15 { -1 } else { 1 });
+        assert_eq!(add(&mut pool, 1.0, 1.0), -1);
+    }
 
     #[test]
     fn add_duplicate_and_age_out() {
