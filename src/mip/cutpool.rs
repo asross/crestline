@@ -41,10 +41,10 @@ pub struct RowMatrix {
     pub ar_index: Vec<i32>,
     pub ar_value: Vec<f64>,
     pub ar_rowindex: Vec<i32>,
+    /// Next in a positive column list, previous in a negative one.
     pub next_pos: Vec<i32>,
-    prev_pos: Vec<i32>,
+    /// Next in a negative column list, previous in a positive one.
     pub next_neg: Vec<i32>,
-    prev_neg: Vec<i32>,
     pub head_pos: Vec<i32>,
     pub head_neg: Vec<i32>,
     pub cols_linked: Vec<u8>,
@@ -76,6 +76,20 @@ impl RowMatrix {
         (s as usize, e as usize)
     }
 
+    /// Head, next and previous links of entry i's column list. Each
+    /// entry belongs to just one sign, so the opposite sign's unused
+    /// slot holds the back link. Forward traversal from either head
+    /// stays unchanged and we save two i32s per nonzero.
+    #[inline]
+    fn column_links(&mut self, i: usize) -> (&mut i32, &mut [i32], &mut [i32]) {
+        let col = self.ar_index[i] as usize;
+        if self.ar_value[i] > 0.0 {
+            (&mut self.head_pos[col], &mut self.next_pos, &mut self.next_neg)
+        } else {
+            (&mut self.head_neg[col], &mut self.next_neg, &mut self.next_pos)
+        }
+    }
+
     /// addRow: the row's entries (sorted by column) at a free space of the
     /// arrays, linked into the column lists if `link`
     pub fn add_row(&mut self, index: &[i32], value: &[f64], link: bool) -> i32 {
@@ -90,9 +104,7 @@ impl RowMatrix {
                 self.ar_index.resize(n, 0);
                 self.ar_value.resize(n, 0.0);
                 self.ar_rowindex.resize(n, 0);
-                self.prev_pos.resize(n, -1);
                 self.next_pos.resize(n, -1);
-                self.prev_neg.resize(n, -1);
                 self.next_neg.resize(n, -1);
             }
             Some(free) => {
@@ -124,52 +136,28 @@ impl RowMatrix {
             return row;
         }
         for i in s..e {
-            let col = self.ar_index[i] as usize;
-            let ii = i as i32;
-            if self.ar_value[i] > 0.0 {
-                self.prev_pos[i] = -1;
-                let head = self.head_pos[col];
-                self.head_pos[col] = ii;
-                self.next_pos[i] = head;
-                if head != -1 {
-                    self.prev_pos[head as usize] = ii;
-                }
-            } else {
-                self.prev_neg[i] = -1;
-                let head = self.head_neg[col];
-                self.head_neg[col] = ii;
-                self.next_neg[i] = head;
-                if head != -1 {
-                    self.prev_neg[head as usize] = ii;
-                }
+            let (head, next, prev) = self.column_links(i);
+            prev[i] = -1;
+            next[i] = *head;
+            if *head != -1 {
+                prev[*head as usize] = i as i32;
             }
+            *head = i as i32;
         }
         row
     }
 
     fn unlink(&mut self, s: usize, e: usize) {
         for i in s..e {
-            let col = self.ar_index[i] as usize;
-            if self.ar_value[i] > 0.0 {
-                let (prev, next) = (self.prev_pos[i], self.next_pos[i]);
-                if next != -1 {
-                    self.prev_pos[next as usize] = prev;
-                }
-                if prev != -1 {
-                    self.next_pos[prev as usize] = next;
-                } else {
-                    self.head_pos[col] = next;
-                }
+            let (head, next, prev) = self.column_links(i);
+            let (before, after) = (prev[i], next[i]);
+            if after != -1 {
+                prev[after as usize] = before;
+            }
+            if before != -1 {
+                next[before as usize] = after;
             } else {
-                let (prev, next) = (self.prev_neg[i], self.next_neg[i]);
-                if next != -1 {
-                    self.prev_neg[next as usize] = prev;
-                }
-                if prev != -1 {
-                    self.next_neg[prev as usize] = next;
-                } else {
-                    self.head_neg[col] = next;
-                }
+                *head = after;
             }
         }
     }
@@ -1132,5 +1120,52 @@ mod tests {
             assert_eq!(CutPool::add_cut(p, std::ptr::null(), &model, &mut i, &mut v, 1.0, false, true, false), 0);
             drop(Box::from_raw(p));
         }
+    }
+
+    #[test]
+    fn signed_column_lists_survive_slot_reuse() {
+        fn check(m: &RowMatrix, col: usize, pos: &[i32], neg: &[i32]) {
+            for (mut j, next, expected) in [(m.head_pos[col], &m.next_pos, pos), (m.head_neg[col], &m.next_neg, neg)] {
+                for &row in expected {
+                    assert_ne!(j, -1);
+                    let i = j as usize;
+                    assert_eq!(m.ar_index[i] as usize, col);
+                    assert_eq!(m.ar_rowindex[i], row);
+                    j = next[i];
+                }
+                assert_eq!(j, -1);
+            }
+        }
+
+        let mut m = RowMatrix::new(2);
+        let add = |m: &mut RowMatrix, sign: f64| m.add_row(&[0, 1], &[sign, -sign], true);
+        let a = add(&mut m, 1.0);
+        let b = add(&mut m, -1.0);
+        let c = add(&mut m, 1.0);
+        let d = add(&mut m, 1.0);
+        check(&m, 0, &[d, c, a], &[b]);
+        check(&m, 1, &[b], &[d, c, a]);
+
+        // Remove the middle from both lists and reuse those entries
+        // with the opposite signs.
+        m.remove_row(c);
+        check(&m, 0, &[d, a], &[b]);
+        check(&m, 1, &[b], &[d, a]);
+        assert_eq!(add(&mut m, -1.0), c);
+        check(&m, 0, &[d, a], &[c, b]);
+        check(&m, 1, &[c, b], &[d, a]);
+
+        // Unlink a tail and a head, then reuse a slot for an unlinked row.
+        m.unlink_columns(a);
+        m.remove_row(c);
+        assert_eq!(m.add_row(&[0, 1], &[1.0, -1.0], false), c);
+        m.remove_row(a);
+        check(&m, 0, &[d], &[b]);
+        check(&m, 1, &[b], &[d]);
+        m.remove_row(b);
+        m.remove_row(c);
+        m.remove_row(d);
+        check(&m, 0, &[], &[]);
+        check(&m, 1, &[], &[]);
     }
 }
