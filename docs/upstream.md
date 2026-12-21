@@ -60,6 +60,19 @@ build (`highs_dual_proofs`) keeps 1.15.1's code.
 | `issue-3461` | optimal 23138 (wrong) | optimal 21166 | [PR #3468](https://github.com/ERGO-Code/HiGHS/pull/3468): in the same function, a term whose largest contribution is within the feasibility tolerance (and a cover's slack that small) is counted in the row's violation instead of being dropped; dropped, the strengthened row cut off the optimum |
 | `issue-3166` | panic (a cell end before its start) | solves | [PR #3182](https://github.com/ERGO-Code/HiGHS/pull/3182): `HighsSymmetryDetection::partitionRefinement` removes the cell records and certificate entries of the splits it undoes when it prunes |
 
+## Not filed: four departures from HiGHS (2026-12-21)
+
+All four are in HiGHS 1.15.1 and in `latest` of 2026-12-18. The oracle's
+build (`highs_dual_proofs`) keeps HiGHS's behaviour for the first three;
+the fourth changes no run that meets no limit.
+
+| where in HiGHS | what happens there | crest |
+|---|---|---|
+| `HighsCliqueTable::addClique`, the queued nodes of a new edge | Both ends of each literal's node range are looked up with the same key (`lower_bound` and `upper_bound` of `(val, kHighsIInf)`), so the ranges are empty and no node is ever pruned. | `NodeQueue::prune_edge` takes the nodes that fix the literal (every node id at that bound), intersects the two lists and prunes. Changes the search of 4 of 66 MIPLIB models, none of the private suite. |
+| `HighsCutPool::performAging` | A cut aged out there is removed without its `hashToCutMap` entry (`separate` erases its own). The entry then points at whichever cut takes the slot: the map grows with every such cut, and a new cut whose hash is the old one is compared with the slot's new cut (rejected as a duplicate if nearly parallel to it). | The pool keeps each row's hash and removes the entry on both paths. No path changed on either suite. |
+| `HPresolve::rowCoefficientsIntegral`, `HPresolve::doubletonEq` (two integer columns), the row integrality of `HighsMipSolverData::runSetup` | A coefficient (or its quotient by another) within 1e-9 of an integer counts as one. Times a column value of several thousand, the difference exceeds the feasibility tolerance: rows have their sides rounded, columns are declared integer or substituted, and feasible points are cut off. `tests/row_rounding.rs` has five two-column models; HiGHS 1.15.1 and crest before this get four wrong, with and without presolve (an optimum of 8194 for 8192, three "infeasible"). | The difference counts times the column's largest absolute bound, as in `termIsZero` of PR #3223 (an exact multiple always passes). No path changed on either suite; requiring exact multiples only, tried first, changed 8 of 66 MIPLIB models through coefficients that carry rounding errors. |
+| `HighsFeasibilityJump.cpp` | No limit is checked during feasibility jump, which runs before the root LP: a time limit or an interrupt waits for it to end. | The jump polls the limits at its effort checkpoints and after each solution saved; the solve returns before the root LP when one is met. |
+
 ## Draft, not filed: bounds and substitutions through tiny coefficients cut off feasible points
 
 **Version.** HiGHS 1.15.1 (`highs/mip/HighsDomain.cpp`,

@@ -33,7 +33,12 @@ hyper_dfs = []
 # HiGHS fix by default (docs/upstream.md): the dual proofs and activity
 # sums of before PR #3223 (proofs drop coefficients below epsilon outright,
 # which can make them invalid: traininstance6), strengthenInequalities of
-# before PRs #3234 and #3468, the symmetry refinement of before PR #3182
+# before PRs #3234 and #3468, the symmetry refinement of before PR #3182.
+# Also HiGHS's behaviour where crest departs from it on its own (same
+# file): new clique edges prune no queued node, cuts aged out stay in the
+# duplicate index, rows and coefficient quotients count as integral within
+# the tolerance whatever the column bounds; and graph LNS neighbourhoods
+# that take globally fixed columns
 highs_dual_proofs = []
 # The Rust Highs object, its model file reading (gzip) and the crest binary
 crest = ["dep:flate2"]
