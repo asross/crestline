@@ -457,6 +457,10 @@ unsafe fn search(m: *mut MipData) {
                 md.dstop(clk::FEASIBILITY_JUMP);
                 if md.modelstatus() == status::NOTSET && returned == status::INFEASIBLE {
                     md.set_modelstatus(returned);
+                }
+                // A jump check may have recorded an interrupt. Also catch
+                // limits reached since the last check before loading the LP.
+                if md.modelstatus() != status::NOTSET || md.check_limits_rs(0) {
                     return cleanup_solve(md);
                 }
             }

@@ -249,8 +249,14 @@ impl Presolve<'_> {
 
         let mut rhs = self.row_upper[r];
         if self.integrality[sc] == INTEGER && self.integrality[st] == INTEGER {
-            let round_coef = (staycoef / substcoef).round() * substcoef;
+            let quot = staycoef / substcoef;
+            let round_coef = quot.round() * substcoef;
             if (round_coef - staycoef).abs() > small {
+                return Ok(());
+            }
+            // rounding the coefficient moves the substituted column by the
+            // quotient's error times the staying column's value
+            if !HIGHS_1_15 && !term_is_zero(fractionality(quot), self.col_lower[st], self.col_upper[st], small) {
                 return Ok(());
             }
             staycoef = round_coef;

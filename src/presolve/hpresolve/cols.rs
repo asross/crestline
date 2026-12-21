@@ -101,7 +101,7 @@ impl Presolve<'_> {
             let r = row as usize;
             if self.integrality[c] != INTEGER
                 || (self.rowsize_integer[r] == self.rowsize[r]
-                    && self.row_coefficients_integral(row, 1.0 / self.a_value[nz_pos as usize]))
+                    && self.row_coefficients_divisible_by(row, self.a_value[nz_pos as usize]))
             {
                 if direction as f64 * self.a_value[nz_pos as usize] > 0.0 {
                     self.change_impl_row_dual_lower(row, 0.0, col);
