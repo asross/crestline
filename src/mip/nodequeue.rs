@@ -11,7 +11,7 @@
 //! -0 and 0 are equal, as in the C++). The free slots are a min-heap of
 //! unique indices, so their order is the C++ priority_queue's.
 
-use super::domain::{DomChg, LOWER};
+use super::domain::{DomChg, HIGHS_1_15, LOWER};
 use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
 use std::cmp::{Ordering, Reverse};
@@ -324,32 +324,36 @@ impl NodeQueue {
         self.col_upper_nodes[col as usize].len() as i64
     }
 
-    /// The node queue part of the clique table's new edge (v1, v2): prunes
-    /// the open nodes in both ranges [(val, IInf), (val, IInf)] of the
-    /// columns' up (val 1) / down node sets, as the C++ (whose ranges hold
-    /// no node)
+    /// Prune queued nodes that fix both forbidden literals of a new
+    /// global clique edge. A binary fixing is a lower bound of 1 or
+    /// an upper bound of 0.
     pub fn prune_edge(&mut self, col1: i32, val1: i32, col2: i32, val2: i32, treeweight: &mut CDouble) {
-        let range = |q: &NodeQueue, col: i32, val: i32| -> Vec<i64> {
-            let set = if val == 1 { &q.col_lower_nodes[col as usize] } else { &q.col_upper_nodes[col as usize] };
-            let k = (Ordf(val as f64), IINF);
-            set.range(k..=k).map(|x| x.1).collect()
+        let range = |col: i32, val: i32| {
+            let set = if val == 1 { &self.col_lower_nodes[col as usize] } else { &self.col_upper_nodes[col as usize] };
+            // The 1.15.1 oracle uses the sentinel as both endpoints,
+            // missing every ordinary node ID.
+            let (first, last) = if HIGHS_1_15 { (IINF, IINF) } else { (0, i64::MAX) };
+            let bound = Ordf(val as f64);
+            set.range((bound, first)..=(bound, last)).map(|&(_, n)| n)
         };
-        let (a, b) = (range(self, col1, val1), range(self, col2, val2));
-        if a.is_empty() || b.is_empty() || !(a[0] <= b[b.len() - 1] || b[0] <= a[a.len() - 1]) {
-            return;
-        }
-        let (mut i, mut j) = (0, 0);
-        while i < a.len() && j < b.len() {
-            if a[i] < b[j] {
-                i += 1;
-            } else if b[j] < a[i] {
-                j += 1;
-            } else {
-                let n = b[j];
-                i += 1;
-                j += 1;
-                *treeweight += self.prune_node(n);
+        // At a single bound the IDs are sorted. Collect only the
+        // intersection, since unlinking modifies both sets.
+        let mut a = range(col1, val1).peekable();
+        let mut b = range(col2, val2).peekable();
+        let mut remove = Vec::new();
+        while let (Some(&i), Some(&j)) = (a.peek(), b.peek()) {
+            if i <= j {
+                a.next();
             }
+            if j <= i {
+                b.next();
+            }
+            if i == j {
+                remove.push(i);
+            }
+        }
+        for n in remove {
+            *treeweight += self.prune_node(n);
         }
     }
 
@@ -558,6 +562,41 @@ mod tests {
 
     fn chg(col: i32, val: f64, lower: bool) -> DomChg {
         DomChg { boundval: val, column: col, boundtype: if lower { LOWER } else { UPPER } }
+    }
+
+    #[test]
+    fn prune_clique_edge() {
+        for (x, y) in [(1, 0), (0, 1), (0, 0), (1, 1)] {
+            let mut q = NodeQueue::new();
+            q.set_num_col(2);
+            q.set_optimality_limit(5.0);
+            let a = chg(0, x as f64, x == 1);
+            let b = chg(1, y as f64, y == 1);
+            q.emplace_node(&[a, b], &[0, 1], 1.0, 2.0, 3);
+            q.emplace_node(&[a], &[0], 2.0, 3.0, 3);
+            q.emplace_node(&[b], &[0], 3.0, 4.0, 3);
+            // This node's tree weight was already counted as suboptimal.
+            assert_eq!(q.emplace_node(&[a, b], &[0, 1], 6.0, 6.0, 3), 0.25);
+            let mut weight = CDouble::from(0.25);
+            q.prune_edge(0, x, 1, y, &mut weight);
+            if HIGHS_1_15 {
+                assert_eq!(q.num_nodes(), 4);
+                assert_eq!(weight.to_f64(), 0.25);
+                continue;
+            }
+            assert_eq!(q.num_nodes(), 2);
+            assert_eq!(q.num_active_nodes(), 2);
+            assert_eq!(q.best_lower_bound(), 2.0);
+            assert_eq!(weight.to_f64(), 0.5);
+            // Reusing the first slot for the opposite fixing must not
+            // make this node match the edge again.
+            q.emplace_node(&[a, chg(1, (1 - y) as f64, y == 0)], &[0, 1], 0.0, 1.0, 3);
+            q.prune_edge(1, y, 0, x, &mut weight);
+            assert_eq!(q.num_nodes(), 3);
+            assert_eq!(weight.to_f64(), 0.5);
+            q.pop(false);
+            assert_eq!(q.popped.lower_bound, 0.0);
+        }
     }
 
     #[test]
