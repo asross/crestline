@@ -153,15 +153,23 @@ pub fn add_work(n: i64) {
 }
 
 impl Det {
-    fn new(deadline: f64) -> Det {
-        let local = || Mutex::new(Local { seen: INF, helper_lower_bound: -INF, ..Default::default() });
+    fn new(deadline: f64, crossover: bool) -> Det {
+        let local = |independent| Mutex::new(Local { independent, seen: INF, helper_lower_bound: -INF, ..Default::default() });
         Det {
             snaps: Mutex::new([Vec::new(), Vec::new()]),
             cv: Condvar::new(),
             live: [AtomicI64::new(0), AtomicI64::new(0)],
-            local: [local(), local()],
+            // The main solver waits for the helper's crossover snapshot.
+            // The helper itself uses the shared independent flag.
+            local: [local(crossover), local(false)],
             deadline,
         }
+    }
+    /// Publish a partner for the helper only when crossover was requested.
+    fn finish_main_quick_search(&self) -> bool {
+        let mut main = self.local[0].lock().unwrap();
+        main.quick_done = main.independent;
+        main.quick_done
     }
     /// This thread is side `who` (its work clock from 0), or no side
     fn attach(&self, who: Option<usize>) {
@@ -379,7 +387,9 @@ impl MipData {
             return;
         }
         // boxed: this thread's clock points into it
-        let det = self.opts.mip_deterministic.then(|| Box::new(Det::new(crate::util::clock::now() + time_left)));
+        let det = self.opts.mip_deterministic.then(|| {
+            Box::new(Det::new(crate::util::clock::now() + time_left, self.opts.mip_concurrent_crossover))
+        });
         if let Some(d) = &det {
             d.attach(Some(0));
         }
@@ -614,8 +624,7 @@ impl MipData {
     pub fn concurrent_main_quick_done(&self) {
         if let Some(p) = self.own_lns() {
             if let Some(d) = &p.det {
-                if d.local[0].lock().unwrap().independent {
-                    d.local[0].lock().unwrap().quick_done = true;
+                if d.finish_main_quick_search() {
                     self.sync_concurrent_lns();
                 }
             } else if p.independent() {
@@ -911,11 +920,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn deterministic_crossover_publishes_quick_search_completion() {
+        for crossover in [false, true] {
+            let d = Det::new(INF, crossover);
+            assert!(!d.local[0].lock().unwrap().quick_done);
+            assert_eq!(d.finish_main_quick_search(), crossover);
+            assert_eq!(d.local[0].lock().unwrap().quick_done, crossover);
+        }
+    }
+
     /// The state taken depends only on the work stamps, not on how far the
     /// other side has got beyond them
     #[test]
     fn det_take_by_work() {
-        let d = Det::new(INF);
+        let d = Det::new(INF, false);
         d.publish(1, snap(10, 5.0));
         d.publish(1, snap(30, 4.0));
         d.publish(1, snap(50, 3.0));
@@ -926,7 +945,7 @@ mod tests {
         d.done(1);
         assert_eq!(d.take(0, 1000).unwrap().objective, 2.0);
         // a waiting side wakes once the other's clock passes the target
-        let d = Arc::new(Det::new(INF));
+        let d = Arc::new(Det::new(INF, false));
         let d2 = d.clone();
         let t = std::thread::spawn(move || d2.take(1, 20).map(|s| s.objective));
         d.publish(0, snap(15, 9.0));
