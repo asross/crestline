@@ -611,8 +611,10 @@ impl MipData {
             let integrality = self.integrality();
             let feastol = sc.feastol;
             // Coefficient closeness alone does not imply that the row
-            // activity is integral, especially at large variable bounds.
-            let epsilon = if HIGHS_1_15 { sc.epsilon } else { 0.0 };
+            // activity is integral: a coefficient's distance from an
+            // integer counts times the column's largest value (termIsZero).
+            let epsilon = sc.epsilon;
+            let (col_lower, col_upper) = (self.col_lower(), self.col_upper());
             let mut rowintegral = vec![0u8; num_row];
             let mut max_abs_row_coef = vec![0.0f64; num_row];
             // SAFETY: the presolved model's row sides (model_ is
@@ -623,7 +625,11 @@ impl MipData {
                 let mut maxabsval: f64 = 0.0;
                 let mut integral = true;
                 for j in ar_start[i] as usize..ar_start[i + 1] as usize {
-                    integral = integral && integrality[ar_index[j] as usize] != 0 && fractionality(ar_value[j]) <= epsilon;
+                    let c = ar_index[j] as usize;
+                    let frac = fractionality(ar_value[j]);
+                    integral = integral
+                        && integrality[c] != 0
+                        && if HIGHS_1_15 { frac <= epsilon } else { super::domain::term_is_zero(frac, col_lower[c], col_upper[c], epsilon) };
                     let a = ar_value[j].abs();
                     if maxabsval < a {
                         maxabsval = a;

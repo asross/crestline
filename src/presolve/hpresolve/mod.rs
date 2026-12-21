@@ -34,7 +34,7 @@ mod enumeration;
 mod probing;
 
 use crate::mip::clique::CliqueTable;
-use crate::mip::domain::HIGHS_1_15;
+use crate::mip::domain::{term_is_zero, HIGHS_1_15};
 use crate::mip::implications::Implications;
 use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
@@ -101,8 +101,9 @@ pub(crate) fn fractionality(v: f64) -> f64 {
 }
 
 /// An error in one coefficient can exceed the row tolerance when
-/// multiplied by a large variable value. Test the original coefficients:
-/// even a quotient that rounds to an integer can hide a nonzero remainder.
+/// multiplied by a large variable value. An exact multiple has none,
+/// whatever the value (the quotient computed with 1 / divisor can still
+/// be a rounding error off an integer).
 #[inline]
 fn exact_multiple(value: f64, divisor: f64) -> bool {
     if divisor.abs() == 1.0 {
@@ -725,12 +726,19 @@ impl Presolve<'_> {
 
     pub(crate) fn row_coefficients_divisible_by(&self, row: i32, divisor: f64) -> bool {
         let scale = 1.0 / divisor;
-        for (_, v) in row_iter!(self, row) {
-            if HIGHS_1_15 {
-                if fractionality(v * scale) > self.opt.small_matrix_value {
-                    return false;
-                }
-            } else if !exact_multiple(v, divisor) {
+        let small = self.opt.small_matrix_value;
+        for (col, v) in row_iter!(self, row) {
+            let frac = fractionality(v * scale);
+            let c = col as usize;
+            // a quotient off an integer by frac moves the row's activity by
+            // frac times the column's value: as termIsZero, that must stay
+            // within the tolerance over the column's bounds
+            let integral = if HIGHS_1_15 {
+                frac <= small
+            } else {
+                exact_multiple(v, divisor) || term_is_zero(frac, self.col_lower[c], self.col_upper[c], small)
+            };
+            if !integral {
                 return false;
             }
         }
