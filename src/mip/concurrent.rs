@@ -36,6 +36,17 @@ impl AtomicF64 {
     fn store(&self, x: f64) {
         self.0.store(x.to_bits(), SeqCst)
     }
+    /// Compare bounds numerically (the bit patterns of negatives are
+    /// ordered the other way), retrying if another helper published first.
+    fn raise(&self, bound: f64) {
+        let mut old = self.0.load(SeqCst);
+        while bound > f64::from_bits(old) {
+            match self.0.compare_exchange_weak(old, bound.to_bits(), SeqCst, SeqCst) {
+                Ok(_) => break,
+                Err(current) => old = current,
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -545,8 +556,11 @@ impl MipData {
         if helper.is_some() {
             let sc = self.sc();
             // with several helpers, the best of their bounds
-            let lb = if pool.helpers > 1 { cmax(sc.lower_bound, pool.helper_lower_bound.load()) } else { sc.lower_bound };
-            pool.helper_lower_bound.store(lb);
+            if pool.helpers > 1 {
+                pool.helper_lower_bound.raise(sc.lower_bound);
+            } else {
+                pool.helper_lower_bound.store(sc.lower_bound);
+            }
             // the helper's bound with its incumbent may close the gap on its
             // own
             if sc.upper_bound < INF && cmax(sc.lower_bound, pool.main_lower_bound.load()) > sc.optimality_limit {
@@ -836,6 +850,34 @@ mod tests {
             helpers: 1,
             crossover_state: AtomicI32::new(0),
         }
+    }
+
+    #[test]
+    fn helper_bounds_only_advance() {
+        let bound = AtomicF64::new(-INF);
+        bound.raise(-10.0);
+        bound.raise(-3.0);
+        bound.raise(-7.0);
+        assert_eq!(bound.load(), -3.0);
+
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for id in 0..4 {
+                let (bound, start) = (&bound, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for i in 0..1000 {
+                        let value = (4 * i + id) as f64;
+                        bound.raise(value);
+                        assert!(bound.load() >= value);
+                    }
+                });
+            }
+        });
+        assert_eq!(bound.load(), 3999.0);
+        bound.raise(INF);
+        bound.raise(4000.0);
+        assert_eq!(bound.load(), INF);
     }
 
     #[test]
