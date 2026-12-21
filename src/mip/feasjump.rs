@@ -167,6 +167,7 @@ struct Fj<'a> {
     found: bool,
     log: &'a mut dyn FnMut(i32, &str),
     logging_on: bool,
+    check_limits: &'a mut dyn FnMut() -> bool,
 }
 
 /// Runs feasibility jump from `x` (the initial values); on return `x`
@@ -174,6 +175,18 @@ struct Fj<'a> {
 /// `log(type, message)` is called with HighsLogType values only if
 /// `logging_on`.
 pub fn solve(inp: &Input, x: &mut [f64], logging_on: bool, log: &mut dyn FnMut(i32, &str)) -> bool {
+    solve_with_limits(inp, x, logging_on, log, &mut || false)
+}
+
+/// The MIP solver also checks its deadline and interrupt flags at the
+/// existing effort checkpoints and when a new solution is saved.
+pub(super) fn solve_with_limits(
+    inp: &Input,
+    x: &mut [f64],
+    logging_on: bool,
+    log: &mut dyn FnMut(i32, &str),
+    check_limits: &mut dyn FnMut() -> bool,
+) -> bool {
     let n = inp.col_lower.len();
     // Constraints, in the order the C++ wrapper adds them
     let mut cons = Vec::new();
@@ -239,6 +252,7 @@ pub fn solve(inp: &Input, x: &mut [f64], logging_on: bool, log: &mut dyn FnMut(i
         found: false,
         log,
         logging_on,
+        check_limits,
     };
     fj.run(x);
     fj.found
@@ -645,7 +659,7 @@ impl Fj<'_> {
                 *o = v.x;
             }
         }
-        if since > self.max_effort_since_improvement || self.total_effort > self.max_total_effort {
+        if since > self.max_effort_since_improvement || self.total_effort > self.max_total_effort || (self.check_limits)() {
             self.log_dev(LOG_VERBOSE, "Feasibility Jump: quitting.\n");
             return true;
         }
@@ -731,6 +745,52 @@ mod tests {
             v = r.next_u32();
         }
         assert_eq!(v, 4123659995);
+    }
+
+    fn binary_with_lower_row(row_lower: &[f64]) -> Input<'_> {
+        Input {
+            col_lower: &[0.0],
+            col_upper: &[1.0],
+            col_cost: &[1.0],
+            col_integer: &[1],
+            ar_start: &[0, 1],
+            ar_index: &[0],
+            ar_value: &[1.0],
+            row_lower,
+            row_upper: &[f64::INFINITY],
+            seed: 0,
+            equality_tolerance: 1e-9,
+            violation_tolerance: 1e-6,
+            max_total_effort: 3 * CALLBACK_EFFORT,
+            max_effort_since_improvement: 3 * CALLBACK_EFFORT,
+        }
+    }
+
+    #[test]
+    fn interrupt_keeps_new_solution() {
+        let input = binary_with_lower_row(&[1.0]);
+        let mut x = [0.0];
+        let mut checks = 0;
+        assert!(solve_with_limits(&input, &mut x, false, &mut |_, _| {}, &mut || {
+            checks += 1;
+            true
+        }));
+        assert_eq!(checks, 1);
+        assert_eq!(x, [1.0]);
+    }
+
+    #[test]
+    fn interrupt_without_a_solution() {
+        // The infeasible row leaves only the periodic effort checks.
+        let input = binary_with_lower_row(&[2.0]);
+        let mut x = [0.0];
+        let mut checks = 0;
+        assert!(!solve_with_limits(&input, &mut x, false, &mut |_, _| {}, &mut || {
+            checks += 1;
+            true
+        }));
+        assert_eq!(checks, 1);
+        assert_eq!(x, [0.0]);
     }
 
     #[test]

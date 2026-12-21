@@ -1621,6 +1621,10 @@ fn prune_infeasible_nodes(ms: &MipSolver) -> f64 {
 
 /// feasibilityJump (the model status)
 fn feasibility_jump(ms: &MipSolver) -> i32 {
+    let md = ms.mip_data();
+    if md.check_limits_rs(0) {
+        return MODEL_STATUS_NOTSET;
+    }
     let d = ms.d();
     let model = ms.model();
     let feastol = d.sc.feastol;
@@ -1714,7 +1718,7 @@ fn feasibility_jump(ms: &MipSolver) -> i32 {
         };
         log.dev(t, msg);
     };
-    if crate::mip::feasjump::solve(&inp, &mut col_value, logging_on, &mut cb) {
+    if crate::mip::feasjump::solve_with_limits(&inp, &mut col_value, logging_on, &mut cb, &mut || md.check_limits_rs(0)) {
         try_solution(ms, &col_value, crate::mip::glue::source::FEASIBILITY_JUMP);
     }
     MODEL_STATUS_NOTSET
