@@ -52,7 +52,7 @@ passes them all.
 | [#3740](https://github.com/ERGO-Code/HiGHS/issues/3740), two models | 0; 0 | infeasible (2 of 20 seeds); 0 with an infeasible solution (8 of 20) | [#3819](https://github.com/ERGO-Code/HiGHS/pull/3819) | 1.16.1 |
 | [#3694](https://github.com/ERGO-Code/HiGHS/issues/3694) | -741.42 | infeasible (2 of 20 seeds) | [#3734](https://github.com/ERGO-Code/HiGHS/pull/3734) | 1.16.1 |
 | [#3216](https://github.com/ERGO-Code/HiGHS/issues/3216) | 124,308,952 | no solution in 50 s | [#3220](https://github.com/ERGO-Code/HiGHS/pull/3220) | 1.16.0 |
-| `large-int-bounds.lp` | 9 | never returns, whatever the time limit | [#3267](https://github.com/ERGO-Code/HiGHS/pull/3267) | 1.16.0 |
+| `large-int-bounds.lp` | 9 | still running after 40 s with a 5 s time limit | [#3267](https://github.com/ERGO-Code/HiGHS/pull/3267) | 1.16.0 |
 | `issue-2300.mps` (LP) | 4.07e-4 | "Solve error" | [#3353](https://github.com/ERGO-Code/HiGHS/pull/3353) | 1.16.0 |
 | [#3512](https://github.com/ERGO-Code/HiGHS/issues/3512), two LPs | -33; -24 | "Unknown" | [#3513](https://github.com/ERGO-Code/HiGHS/pull/3513) | 1.16.0 |
 
@@ -76,7 +76,8 @@ reading a model 0.383 ([performance.md](./performance.md)).
 
 **Different search.** The effect is the time to reach a 1% gap relative to
 the version before each change, on a private suite of up to 36 scheduling
-MIPs of one application (two threads: arm64 / x86-64), unless it says otherwise.
+MIPs of one application (two threads: arm64 / x86-64), unless it says
+otherwise.
 
 | change | option (default) | effect |
 |---|---|---|
