@@ -1,0 +1,21 @@
+NAME          parallel-row-snap
+ROWS
+ N OBJ
+ L upper
+ G lower
+ L link
+COLUMNS
+ t upper 0.017543859649122806 lower 0.017543859649122806
+ t link -1
+ b OBJ 1 upper -0.89473585964912272
+ b lower -0.89473585964912272 link 51
+RHS
+ RHS upper 0.000001 lower 0
+ RHS link 0.000001
+RANGES
+ RNG link 0.000002
+BOUNDS
+ LO BND t 0
+ UP BND t 51.0001
+ BV BND b
+ENDATA
