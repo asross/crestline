@@ -1,8 +1,8 @@
 # HiGHS bugs, and what Crestline changes
 
-Crestline 0.1.7 is a port of HiGHS 1.15.1. This page sums up, as of
-2026-12-24, the HiGHS bugs we found, the bugs HiGHS has fixed since 1.15.1
-that Crestline still has, and what Crestline does differently. "HiGHS
+Crestline is a port of HiGHS 1.15.1. This page sums up, as of 2026-12-24
+(Crestline 0.1.8), the HiGHS bugs we found, the bugs HiGHS has fixed since
+1.15.1 and Crestline with it, and what Crestline does differently. "HiGHS
 today" is its `latest` branch at 84acc16 (2026-12-23, after 1.16.1). The
 bugs of section 1 have not been reported to HiGHS.
 
@@ -11,7 +11,7 @@ bugs of section 1 have not been reported to HiGHS.
 Still in HiGHS today, worst first. The causes are in
 [upstream.md](./upstream.md).
 
-| bug | what goes wrong | shown by | Crestline 0.1.7 |
+| bug | what goes wrong | shown by | Crestline |
 |---|---|---|---|
 | A bound derived through a tiny coefficient is rounded with the column's tolerance, not the row's (`HighsDomain::adjustedUb`/`adjustedLb`, `HPresolve::updateColImpliedBounds`, `doubletonEq`) | Default options call a feasible model infeasible, or return a wrong optimum | One row: minimize y with `1e-8 x + 51.8 y + 54.9 z = 469.30000009`, all three integers in 0..9. (9, 8, 1) satisfies it exactly; HiGHS says infeasible, SCIP says 8 | **has it too** |
 | A coefficient within 1e-9 of an integer counts as an integer, whatever it is multiplied by (`rowCoefficientsIntegral`, `doubletonEq`, `runSetup`) | Same | `tests/row_rounding.rs`: 4 of 5 two-column models wrong (8194 for 8192, three "infeasible") | fixed |
@@ -29,43 +29,63 @@ Found by us, but HiGHS has fixed or hidden it since 1.15.1:
 | Objective propagation looped forever on an integer column fixed at 4.5e-9 (presolve off) | No time limit stopped it | hidden in 1.16.0 ([#3272](https://github.com/ERGO-Code/HiGHS/pull/3272) rounds such bounds first) | fixed |
 | A NaN coefficient in a model file was accepted | "Optimal", with a meaningless objective | the reader rejects it | rejects it |
 
-## 2. Bugs HiGHS has fixed that Crestline still has
+## 2. Bugs HiGHS has fixed since 1.15.1
 
 We ran Crestline 0.1.7, HiGHS 1.15.1 and HiGHS today on the 63 models
 found in 45 bug reports closed since 1.15.1 and on the 26 models added to
 HiGHS's own tests, with SCIP 10 as the reference where it solves them.
-**Crestline fails on 18 of these models with default options**, on two of
-them only at some random seeds. 1.15.1 fails on the same 18; HiGHS today
-passes them all.
+1.15.1, and Crestline 0.1.7 with it, failed on 18 of these models with
+default options, and on five more with `presolve = off`. HiGHS today
+passes them all, and so does Crestline since 0.1.8, which has the fixes.
+`tests/highs_reports.rs` solves the small ones in CI.
 
-| report | right answer | Crestline 0.1.7 | closed by | in release |
-|---|---|---|---|---|
-| [#3549](https://github.com/ERGO-Code/HiGHS/issues/3549), a real planning model with 168,872 rows | at most 17,697,729 | "optimal" 17,705,673 | [#3554](https://github.com/ERGO-Code/HiGHS/pull/3554), perhaps others | 1.16.0 |
-| [#3478](https://github.com/ERGO-Code/HiGHS/issues/3478), two models | -2085.42; -6254.73 | -1958.50; -6016.35 | [#3507](https://github.com/ERGO-Code/HiGHS/pull/3507) | 1.16.0 |
-| [#3274](https://github.com/ERGO-Code/HiGHS/issues/3274) | 0 | 1 | [#3276](https://github.com/ERGO-Code/HiGHS/pull/3276) | 1.16.0 |
-| [#3487](https://github.com/ERGO-Code/HiGHS/issues/3487) | 0 | 1 | [#3520](https://github.com/ERGO-Code/HiGHS/pull/3520) | 1.16.0 |
-| [#3866](https://github.com/ERGO-Code/HiGHS/issues/3866) | 128.125 | 129.35 | [#3883](https://github.com/ERGO-Code/HiGHS/pull/3883) | not yet |
-| [#3433](https://github.com/ERGO-Code/HiGHS/issues/3433) | 19 | 24 (1 of 20 seeds) | [#3443](https://github.com/ERGO-Code/HiGHS/pull/3443) | 1.16.0 |
-| [#3389](https://github.com/ERGO-Code/HiGHS/issues/3389) | 0.01 | infeasible | [#3411](https://github.com/ERGO-Code/HiGHS/pull/3411) | 1.16.0 |
-| [#3618](https://github.com/ERGO-Code/HiGHS/issues/3618) | 1 | infeasible | [#3786](https://github.com/ERGO-Code/HiGHS/pull/3786) | 1.16.1 |
-| [#3633](https://github.com/ERGO-Code/HiGHS/issues/3633) | 22.5 | infeasible | [#3714](https://github.com/ERGO-Code/HiGHS/pull/3714) | 1.16.1 |
-| [#3740](https://github.com/ERGO-Code/HiGHS/issues/3740), two models | 0; 0 | infeasible (2 of 20 seeds); 0 with an infeasible solution (8 of 20) | [#3819](https://github.com/ERGO-Code/HiGHS/pull/3819) | 1.16.1 |
-| [#3694](https://github.com/ERGO-Code/HiGHS/issues/3694) | -741.42 | infeasible (2 of 20 seeds) | [#3734](https://github.com/ERGO-Code/HiGHS/pull/3734) | 1.16.1 |
-| [#3216](https://github.com/ERGO-Code/HiGHS/issues/3216) | 124,308,952 | no solution in 50 s | [#3220](https://github.com/ERGO-Code/HiGHS/pull/3220) | 1.16.0 |
-| `large-int-bounds.lp` | 9 | still running after 40 s with a 5 s time limit | [#3267](https://github.com/ERGO-Code/HiGHS/pull/3267) | 1.16.0 |
-| `issue-2300.mps` (LP) | 4.07e-4 | "Solve error" | [#3353](https://github.com/ERGO-Code/HiGHS/pull/3353) | 1.16.0 |
-| [#3512](https://github.com/ERGO-Code/HiGHS/issues/3512), two LPs | -33; -24 | "Unknown" | [#3513](https://github.com/ERGO-Code/HiGHS/pull/3513) | 1.16.0 |
+| report | right answer | 1.15.1 and Crestline 0.1.7 | HiGHS's fix |
+|---|---|---|---|
+| [#3549](https://github.com/ERGO-Code/HiGHS/issues/3549), a real planning model with 168,872 rows | at most 17,697,729 | "optimal" 17,705,673 | [#3554](https://github.com/ERGO-Code/HiGHS/pull/3554), perhaps others |
+| [#3478](https://github.com/ERGO-Code/HiGHS/issues/3478), two models | -2085.42; -6254.73 | -1958.50; -6016.35 | [#3507](https://github.com/ERGO-Code/HiGHS/pull/3507) |
+| [#3274](https://github.com/ERGO-Code/HiGHS/issues/3274) | 0 | 1 | [#3276](https://github.com/ERGO-Code/HiGHS/pull/3276) |
+| [#3487](https://github.com/ERGO-Code/HiGHS/issues/3487) | 0 | 1 | [#3520](https://github.com/ERGO-Code/HiGHS/pull/3520) |
+| [#3866](https://github.com/ERGO-Code/HiGHS/issues/3866) | 128.125 | 129.35 | [#3883](https://github.com/ERGO-Code/HiGHS/pull/3883) |
+| [#3433](https://github.com/ERGO-Code/HiGHS/issues/3433) | 19 | 24 (1 of 20 seeds) | [#3443](https://github.com/ERGO-Code/HiGHS/pull/3443) |
+| [#3389](https://github.com/ERGO-Code/HiGHS/issues/3389) | 0.01 | infeasible | [#3411](https://github.com/ERGO-Code/HiGHS/pull/3411) |
+| [#3618](https://github.com/ERGO-Code/HiGHS/issues/3618) | 1 | infeasible | [#3772](https://github.com/ERGO-Code/HiGHS/pull/3772) |
+| [#3633](https://github.com/ERGO-Code/HiGHS/issues/3633) | 22.5 | infeasible | [#3714](https://github.com/ERGO-Code/HiGHS/pull/3714) |
+| [#3740](https://github.com/ERGO-Code/HiGHS/issues/3740), two models | 0; 0 | infeasible (2 of 20 seeds); 0 with an infeasible solution (8 of 20) | [#3819](https://github.com/ERGO-Code/HiGHS/pull/3819) |
+| [#3694](https://github.com/ERGO-Code/HiGHS/issues/3694), two models (the second with presolve off) | -741.42; -62498.55 | infeasible (2 of 20 seeds); -30340.47 or infeasible | [#3734](https://github.com/ERGO-Code/HiGHS/pull/3734) |
+| [#3216](https://github.com/ERGO-Code/HiGHS/issues/3216) | 124,308,952 | no solution in 50 s | [#3220](https://github.com/ERGO-Code/HiGHS/pull/3220) |
+| `large-int-bounds.lp` | 9 | runs on past any time limit | [#3241](https://github.com/ERGO-Code/HiGHS/pull/3241), [#3481](https://github.com/ERGO-Code/HiGHS/pull/3481), then [#3267](https://github.com/ERGO-Code/HiGHS/pull/3267) and [#3184](https://github.com/ERGO-Code/HiGHS/pull/3184) for the right answer |
+| [#2300](https://github.com/ERGO-Code/HiGHS/issues/2300) (LP) | 4.07e-4 | "Solve error" | [#3353](https://github.com/ERGO-Code/HiGHS/pull/3353) |
+| [#3512](https://github.com/ERGO-Code/HiGHS/issues/3512), two LPs | -33; -24 | "Unknown" | [#3513](https://github.com/ERGO-Code/HiGHS/pull/3513) |
+| [#3170](https://github.com/ERGO-Code/HiGHS/issues/3170), presolve off | -21,446,579 | -21,262,719 (6 of 10 seeds) | [#3177](https://github.com/ERGO-Code/HiGHS/pull/3177) with [#3179](https://github.com/ERGO-Code/HiGHS/pull/3179) |
+| [#3273](https://github.com/ERGO-Code/HiGHS/issues/3273), presolve off | 12 | 11 | [#3275](https://github.com/ERGO-Code/HiGHS/pull/3275) |
+| [#3387](https://github.com/ERGO-Code/HiGHS/issues/3387), presolve off | 1 | 0 | [#3408](https://github.com/ERGO-Code/HiGHS/pull/3408) |
+| [#3262](https://github.com/ERGO-Code/HiGHS/issues/3262), presolve off | 0 | crash | [#3269](https://github.com/ERGO-Code/HiGHS/pull/3269) |
 
-With `presolve = off` five more models fail:
-[#3170](https://github.com/ERGO-Code/HiGHS/issues/3170),
-[#3273](https://github.com/ERGO-Code/HiGHS/issues/3273),
-[#3387](https://github.com/ERGO-Code/HiGHS/issues/3387) and a second one of
-#3694 give a wrong answer, and
-[#3262](https://github.com/ERGO-Code/HiGHS/issues/3262) crashes.
+Also in Crestline, from reading HiGHS's changes; none of the models above
+needed them:
 
-Crestline already follows four later HiGHS fixes: #3223 (dual proofs),
-#3234 and #3468 (`strengthenInequalities`) and #3182 (a symmetry crash).
+- wrong answers: a branching lost where symmetries are handled
+  ([#3357](https://github.com/ERGO-Code/HiGHS/pull/3357)); parallel rows compared through a buffer that another row had
+  overwritten, and equations left under an old size ([#3367](https://github.com/ERGO-Code/HiGHS/pull/3367),
+  [#3889](https://github.com/ERGO-Code/HiGHS/pull/3889)); implied bounds reset too late, or not at all, when a column's
+  bounds or a row's dual bounds are relaxed ([#3786](https://github.com/ERGO-Code/HiGHS/pull/3786)); bounds that change
+  under the simple probing of an equation ([#3260](https://github.com/ERGO-Code/HiGHS/pull/3260)); integrality lost in
+  a substitution ([#3268](https://github.com/ERGO-Code/HiGHS/pull/3268)); a merged column split the wrong way in
+  postsolve ([#3285](https://github.com/ERGO-Code/HiGHS/pull/3285)); an equation made of a row with an infinite side
+  ([#3392](https://github.com/ERGO-Code/HiGHS/pull/3392)); cuts from bounds read too early ([#3985](https://github.com/ERGO-Code/HiGHS/pull/3985));
+- precision: exact terms in the row activities ([#3184](https://github.com/ERGO-Code/HiGHS/pull/3184)), tolerances no
+  smaller than the rounding of what they are compared with ([#3224](https://github.com/ERGO-Code/HiGHS/pull/3224)),
+  double-double division ([#3687](https://github.com/ERGO-Code/HiGHS/pull/3687)), pivots below the tolerance
+  ([#3354](https://github.com/ERGO-Code/HiGHS/pull/3354));
+- crashes, endless loops and lost work: [#3196](https://github.com/ERGO-Code/HiGHS/pull/3196), [#3968](https://github.com/ERGO-Code/HiGHS/pull/3968), a solution
+  dropped when its repair LP fails ([#3181](https://github.com/ERGO-Code/HiGHS/pull/3181)), common neighbours missed in
+  the conflict graph ([#3327](https://github.com/ERGO-Code/HiGHS/pull/3327)), and a stale read in the thread
+  scheduler's list of idle workers on arm64 ([#3992](https://github.com/ERGO-Code/HiGHS/pull/3992));
+- since before 0.1.8: [#3223](https://github.com/ERGO-Code/HiGHS/pull/3223) (dual proofs), [#3234](https://github.com/ERGO-Code/HiGHS/pull/3234) and [#3468](https://github.com/ERGO-Code/HiGHS/pull/3468)
+  (`strengthenInequalities`) and [#3182](https://github.com/ERGO-Code/HiGHS/pull/3182) (a symmetry crash).
+
 The feature `highs_dual_proofs` restores 1.15.1's code for the CI oracle.
+What HiGHS has added since 1.15.1 to solve models faster is not here.
 
 ## 3. What Crestline changes
 

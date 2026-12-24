@@ -53,6 +53,9 @@ upstream version so that the oracle can follow HiGHS once it is released.
 
 ## Other HiGHS fixes made after 1.15.1 that crest follows (2026-11-24)
 
+(Since 0.1.8 many more: [changes-from-highs.md](./changes-from-highs.md),
+section 2.)
+
 The fuzz workflow compares against the latest HiGHS release and its
 `check/instances`. With 1.16.0 that brought three reproducers of bugs
 fixed upstream after 1.15.1, which crest (a port of 1.15.1) still had,
