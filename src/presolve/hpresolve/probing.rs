@@ -34,8 +34,8 @@ impl Presolve<'_> {
     }
 
     /// The loop of runProbing, between prepareProbing and finaliseProbing:
-    /// false if there are no binaries to probe. Infeasibility (profiling
-    /// stopped) and the time limit are errors
+    /// false if there are no binaries to probe. Infeasibility and the time
+    /// limit are errors
     pub(crate) fn probing_loop(&mut self) -> Result<bool, Stop> {
         let env = self.host.mip_env();
         // SAFETY: the view of the global domain, valid during the loop (no
@@ -222,7 +222,6 @@ impl Presolve<'_> {
             }
 
             if d.infeasible() {
-                self.host.profiling(false, 0);
                 result = Err(Stop::PrimalInfeasible);
                 break;
             }

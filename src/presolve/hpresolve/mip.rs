@@ -722,26 +722,33 @@ impl Presolve<'_> {
                 self.check_limits()?;
             }
         }
-        self.cliquetable().substitutions.clear();
+        self.cliquetable().clear_substitutions();
         Ok(())
     }
 
+    /// Runs a probing or enumeration step (profiling clock 0 or 1), during
+    /// which the clique table keeps the literals of its cliques in place
+    /// (PresolveProbingScope)
+    fn probing_scope(&mut self, clock: i32, step: impl FnOnce(&mut Self) -> R) -> R {
+        self.host.profiling(true, clock);
+        self.cliquetable().in_presolve_probing = true;
+        let r = step(self);
+        self.cliquetable().in_presolve_probing = false;
+        self.host.profiling(false, clock);
+        r
+    }
+
     pub(crate) fn run_probing(&mut self) -> R {
-        self.host.profiling(true, 0);
+        self.probing_scope(0, Self::run_probing_step)
+    }
+
+    fn run_probing_step(&mut self) -> R {
         self.probing_early_abort = false;
         let old_num_probed = self.num_probed;
-
-        let first_call = match self.prepare_probing() {
-            Ok(f) => f,
-            Err(e) => {
-                self.host.profiling(false, 0);
-                return Err(e);
-            }
-        };
+        let first_call = self.prepare_probing()?;
 
         if !self.probing_loop()? {
             // no binaries
-            self.host.profiling(false, 0);
             return self.check_limits();
         }
 
@@ -766,8 +773,6 @@ impl Presolve<'_> {
             }
             self.lifting.clear();
         }
-
-        self.host.profiling(false, 0);
         self.check_limits()
     }
 
@@ -930,14 +935,11 @@ impl Presolve<'_> {
     }
 
     pub(crate) fn enumerate_solutions(&mut self) -> R {
-        self.host.profiling(true, 1);
-        let first_call = match self.prepare_probing() {
-            Ok(f) => f,
-            Err(e) => {
-                self.host.profiling(false, 1);
-                return Err(e);
-            }
-        };
+        self.probing_scope(1, Self::enumerate_solutions_step)
+    }
+
+    fn enumerate_solutions_step(&mut self) -> R {
+        let first_call = self.prepare_probing()?;
         self.enumeration_loop()?;
         let mut counts = [0i32; 4];
         self.finalise_probing(first_call, &mut counts)?;
@@ -948,7 +950,6 @@ impl Presolve<'_> {
             );
             self.log_dev(LOG_INFO, &msg);
         }
-        self.host.profiling(false, 1);
         self.check_limits()
     }
 

@@ -542,9 +542,6 @@ impl<'h> Presolve<'h> {
         self.analysis_setup(silent);
 
         if !self.opt.presolve_off {
-            if self.mip.is_some() {
-                self.cliquetable().in_presolve = true;
-            }
             if self.opt.presolve_rule_test != 0 {
                 self.presolve_rule_test()?;
                 return self.presolve_return();

@@ -836,6 +836,7 @@ impl DomS {
             change_bound: cdom_change_bound,
             fix_col: cdom_fix_col,
             propagate: cdom_propagate,
+            mark_infeasible: sym_mark_infeasible,
             domchg_stack: cdom_stack,
         }
     }

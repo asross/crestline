@@ -25,7 +25,7 @@
 //! `rhs -= val * bound` when extracting cliques from rows.
 
 use crate::mip::cuts::sort::{partition, pdqsort, pdqsort_branchless};
-use crate::mip::domain::{max2, HIGHS_1_15};
+use crate::mip::domain::max2;
 use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
 use crate::util::hash::Pod;
@@ -92,19 +92,86 @@ impl Pod for CliqueVar {
 /// HighsCliqueTable::Clique
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Clique {
+    /// the literals in `entries`; -1 if the slot is free
     pub start: i32,
     pub end: i32,
+    /// the model row; -1 if none is known but clique merging still extends
+    /// the clique, IINF otherwise
     pub origin: i32,
+    /// the literals still stored that are fixed to zero or of eliminated
+    /// columns
     pub num_zero_fixed: i32,
     pub equality: bool,
+    /// no other literal was adjacent to all its active ones when clique
+    /// merging processed it (its literals' new edges since are in
+    /// CliqueTable::changed)
+    pub maximal: bool,
 }
 
 impl Clique {
-    fn num_active(&self) -> i32 {
-        self.end - self.start - self.num_zero_fixed
+    pub fn num_active(&self) -> i32 {
+        self.len() - self.num_zero_fixed
     }
-    fn len(&self) -> i32 {
+    pub fn len(&self) -> i32 {
         self.end - self.start
+    }
+}
+
+/// HighsCliqueTable::ChangedLiterals: the literals that got new edges, for
+/// skipping unchanged cliques in clique merging
+#[derive(Default)]
+struct ChangedLiterals {
+    /// by index(): UNCHANGED, CHANGED_BEFORE the current merging (and since
+    /// the last complete one) or CHANGED_NOW, during it
+    state: Vec<u8>,
+    /// the literals that are not UNCHANGED, each once
+    stack: Vec<CliqueVar>,
+}
+
+const UNCHANGED: u8 = 0;
+const CHANGED_BEFORE: u8 = 1;
+const CHANGED_NOW: u8 = 2;
+
+impl ChangedLiterals {
+    fn is_changed(&self, v: CliqueVar) -> bool {
+        self.state[v.index()] != UNCHANGED
+    }
+    fn flag(&mut self, v: CliqueVar) {
+        let s = &mut self.state[v.index()];
+        if *s == UNCHANGED {
+            self.stack.push(v);
+        }
+        *s = CHANGED_NOW;
+    }
+    fn start_merging(&mut self) {
+        for v in &self.stack {
+            self.state[v.index()] = CHANGED_BEFORE;
+        }
+    }
+    /// the changes before a complete merging are consumed
+    fn finish_merging(&mut self, stopped_early: bool) {
+        if stopped_early {
+            return;
+        }
+        let state = &mut self.state;
+        self.stack.retain(|v| {
+            let keep = state[v.index()] != CHANGED_BEFORE;
+            if !keep {
+                state[v.index()] = UNCHANGED;
+            }
+            keep
+        });
+    }
+    /// The literals of a reduced problem (new_col -1: deleted column)
+    fn reindex(&mut self, new_col: &[i32], num_cols: usize) {
+        let old = std::mem::take(&mut self.stack);
+        self.state = vec![UNCHANGED; 2 * num_cols];
+        for v in old {
+            let col = new_col[v.col() as usize];
+            if col != -1 {
+                self.flag(CliqueVar::new(col, v.val()));
+            }
+        }
     }
 }
 
@@ -154,6 +221,7 @@ pub struct CDom {
     /// fixCol(col, val)
     pub fix_col: unsafe extern "C" fn(*mut c_void, i32, f64),
     pub propagate: unsafe extern "C" fn(*mut c_void),
+    pub mark_infeasible: unsafe extern "C" fn(*mut c_void),
     /// the domain change stack (pointer, length)
     pub domchg_stack: unsafe extern "C" fn(*mut c_void, *mut i32) -> *const DomChg,
 }
@@ -175,6 +243,10 @@ impl CDom {
     #[inline(always)]
     pub fn is_fixed(&self, col: i32) -> bool {
         self.lower(col) == self.upper(col)
+    }
+    #[inline(always)]
+    pub fn is_fixed_to_val(&self, col: i32, val: i32) -> bool {
+        self.is_fixed(col) && self.lower(col) == val as f64
     }
     #[inline(always)]
     pub fn is_integral(&self, col: i32) -> bool {
@@ -203,6 +275,10 @@ impl CDom {
     pub fn propagate(&self) {
         // SAFETY: as infeasible
         unsafe { (self.propagate)(self.ctx) }
+    }
+    pub fn mark_infeasible(&self) {
+        // SAFETY: as infeasible
+        unsafe { (self.mark_infeasible)(self.ctx) }
     }
     pub fn domchg_len(&self) -> usize {
         let mut n = 0;
@@ -289,20 +365,28 @@ fn pair_gt(a1: f64, i1: i64, a2: f64, i2: i64) -> bool {
 
 pub struct CliqueTable {
     pub entries: Vec<CliqueVar>,
-    inv: Vec<HighsHashTree<i32, i32>>,
-    inv2: Vec<HighsHashTree<i32>>,
+    pub(crate) inv: Vec<HighsHashTree<i32, i32>>,
+    pub(crate) inv2: Vec<HighsHashTree<i32>>,
+    /// one of the cliques of size two on each edge: size_two_links has the
+    /// (previous, next) ones, -1 at the ends
     size_two: HighsHashTable<(CliqueVar, CliqueVar), i32>,
+    size_two_links: Vec<(i32, i32)>,
     freespaces: BTreeSet<(i32, i32)>,
     freeslots: Vec<i32>,
     pub cliques: Vec<Clique>,
     numcliquesvar: Vec<i32>,
+    /// the cliques of size two in numcliquesvar
+    numcliquesvar2: Vec<i32>,
     infeasvertexstack: Vec<CliqueVar>,
     pub colsubstituted: Vec<i32>,
     pub substitutions: Vec<Substitution>,
     pub deletedrows: Vec<i32>,
     pub cliqueextensions: Vec<CliqueExtension>,
     iscandidate: Vec<u8>,
-    col_deleted: Vec<u8>,
+    changed: ChangedLiterals,
+    /// clqVarPos: scratch of the clique partitions, -1 between them
+    clq_var_pos: Vec<i32>,
+    pub(crate) col_deleted: Vec<u8>,
     cliquehits: Vec<u32>,
     cliquehitinds: Vec<i32>,
     pub randgen: HighsRandom,
@@ -310,7 +394,9 @@ pub struct CliqueTable {
     pub num_entries: i32,
     pub max_entries: i32,
     pub min_entries_for_parallelism: i32,
-    pub in_presolve: bool,
+    /// probing or enumeration of a presolve: cliques are not rewritten to
+    /// drop their inactive literals (their positions are in use)
+    pub in_presolve_probing: bool,
     pub allow_parallel: bool,
     pub num_neighbourhood_queries: i64,
 }
@@ -362,14 +448,16 @@ impl<'a> BkData<'a> {
 /// entries is much cheaper than a hash query per candidate)
 const CLIQUE_PARTITION_WORK_RATIO: usize = 16;
 
-/// Positions of the literals in a clique partition's array, and marks by
-/// position
+/// Positions of the literals in a clique partition's array (IndexedCliqueVars:
+/// the table's clq_var_pos), and marks by position
 struct PartitionPos {
     pos: Vec<i32>,
     mark: Vec<u32>,
     stamp: u32,
     mark2: Vec<u32>,
     stamp2: u32,
+    /// no literal is of a deleted column
+    all_active: bool,
     /// the candidates of the next call, (start, end), when they all lie in
     /// one clique with the literal before them: then they are all its
     /// neighbours, and so on until the partition ends
@@ -384,16 +472,20 @@ impl CliqueTable {
             inv: (0..2 * n).map(|_| HighsHashTree::new()).collect(),
             inv2: (0..2 * n).map(|_| HighsHashTree::new()).collect(),
             size_two: HighsHashTable::new(),
+            size_two_links: Vec::new(),
             freespaces: BTreeSet::new(),
             freeslots: Vec::new(),
             cliques: Vec::new(),
             numcliquesvar: vec![0; 2 * n],
+            numcliquesvar2: vec![0; 2 * n],
             infeasvertexstack: Vec::new(),
             colsubstituted: vec![0; n],
             substitutions: Vec::new(),
             deletedrows: Vec::new(),
             cliqueextensions: Vec::new(),
             iscandidate: Vec::new(),
+            changed: ChangedLiterals { state: vec![UNCHANGED; 2 * n], stack: Vec::new() },
+            clq_var_pos: vec![-1; 2 * n],
             col_deleted: vec![0; n],
             cliquehits: Vec::new(),
             cliquehitinds: Vec::new(),
@@ -402,7 +494,7 @@ impl CliqueTable {
             num_entries: 0,
             max_entries: IINF,
             min_entries_for_parallelism: IINF,
-            in_presolve: false,
+            in_presolve_probing: false,
             allow_parallel: true,
             num_neighbourhood_queries: 0,
         }
@@ -417,6 +509,12 @@ impl CliqueTable {
         self.numcliquesvar[v.index()]
     }
 
+    /// numCliquesSizeTwo
+    #[inline]
+    fn num_cliques2(&self, v: CliqueVar) -> i32 {
+        self.numcliquesvar2[v.index()]
+    }
+
     pub fn is_full(&self) -> bool {
         self.num_entries >= self.max_entries
     }
@@ -425,10 +523,56 @@ impl CliqueTable {
         self.max_entries = 2000000 + 10 * num_nz;
     }
 
+    /// addSizeTwoClique: links a clique of size two after the stored one of
+    /// its edge
+    fn add_size_two_clique(&mut self, cliqueid: i32) {
+        let c = self.cliques[cliqueid as usize];
+        if c.len() != 2 {
+            return;
+        }
+        let edge = sorted_edge(self.entries[c.start as usize], self.entries[c.start as usize + 1]);
+        let Some(&prev) = self.size_two.find(&edge) else {
+            self.size_two.insert(edge, cliqueid);
+            self.size_two_links[cliqueid as usize] = (-1, -1);
+            return;
+        };
+        let next = self.size_two_links[prev as usize].1;
+        self.size_two_links[cliqueid as usize] = (prev, next);
+        self.size_two_links[prev as usize].1 = cliqueid;
+        if next != -1 {
+            self.size_two_links[next as usize].0 = cliqueid;
+        }
+    }
+
+    fn remove_size_two_clique(&mut self, cliqueid: i32) {
+        let c = self.cliques[cliqueid as usize];
+        if c.len() != 2 {
+            return;
+        }
+        let (prev, next) = self.size_two_links[cliqueid as usize];
+        if prev != -1 {
+            self.size_two_links[prev as usize].1 = next;
+        } else {
+            // the stored one: store the next one, if any
+            let edge = sorted_edge(self.entries[c.start as usize], self.entries[c.start as usize + 1]);
+            debug_assert!(self.size_two.find(&edge) == Some(&cliqueid));
+            if next != -1 {
+                *self.size_two.find_mut(&edge).expect("a stored edge") = next;
+            } else {
+                self.size_two.erase(&edge);
+            }
+        }
+        if next != -1 {
+            self.size_two_links[next as usize].0 = prev;
+        }
+        self.size_two_links[cliqueid as usize] = (-1, -1);
+    }
+
     fn unlink(&mut self, pos: i32, cliqueid: i32) {
         let v = self.entries[pos as usize];
         self.numcliquesvar[v.index()] -= 1;
         if self.cliques[cliqueid as usize].len() == 2 {
+            self.numcliquesvar2[v.index()] -= 1;
             self.inv2[v.index()].erase(&cliqueid);
         } else {
             self.inv[v.index()].erase(&cliqueid);
@@ -440,6 +584,7 @@ impl CliqueTable {
         debug_assert!(self.col_deleted[v.col() as usize] == 0);
         self.numcliquesvar[v.index()] += 1;
         if self.cliques[cliqueid as usize].len() == 2 {
+            self.numcliquesvar2[v.index()] += 1;
             self.inv2[v.index()].insert(cliqueid, ());
         } else {
             self.inv[v.index()].insert(cliqueid, pos);
@@ -544,26 +689,87 @@ impl CliqueTable {
         (redundant, dominating_origin)
     }
 
+    /// collectCliques: the cliques that share at least two literals with the
+    /// given ones, and how many (some that share one may be missing: the
+    /// longest lists are not scanned if the others can tell)
     fn collect_cliques(&mut self, clique: &[CliqueVar]) {
         if self.cliquehits.len() < self.cliques.len() {
             self.cliquehits.resize(self.cliques.len(), 0);
         }
-        let hits = &mut self.cliquehits;
-        let inds = &mut self.cliquehitinds;
+        let mut hits = std::mem::take(&mut self.cliquehits);
+        let mut inds = std::mem::take(&mut self.cliquehitinds);
+        // look the edges up if there are fewer than entries of size two
+        let num_pairs = clique.len() as i64 * (clique.len() as i64 - 1) / 2;
+        let num_size_two: i64 = clique.iter().map(|&v| self.num_cliques2(v) as i64).sum();
+        let look_up_pairs = num_pairs < num_size_two;
+        let num_scanned = |v: CliqueVar| {
+            if look_up_pairs {
+                self.num_cliques(v) - self.num_cliques2(v)
+            } else {
+                self.num_cliques(v)
+            }
+        };
+
+        let scan = |v: CliqueVar, hits: &mut Vec<u32>, inds: &mut Vec<i32>| {
+            let mut hit = |id: i32| {
+                if hits[id as usize] == 0 {
+                    inds.push(id);
+                }
+                hits[id as usize] += 1;
+            };
+            self.inv[v.index()].for_each(|&id, _| hit(id));
+            if !look_up_pairs {
+                self.inv2[v.index()].for_each(|&id, _| hit(id));
+            }
+        };
+
+        let mut skip = clique[0];
         for &v in clique {
-            self.inv[v.index()].for_each(|&id, _| {
-                if hits[id as usize] == 0 {
-                    inds.push(id);
-                }
-                hits[id as usize] += 1;
-            });
-            self.inv2[v.index()].for_each(|&id, _| {
-                if hits[id as usize] == 0 {
-                    inds.push(id);
-                }
-                hits[id as usize] += 1;
-            });
+            if num_scanned(v) > num_scanned(skip) {
+                skip = v;
+            }
         }
+        for &v in clique {
+            if v != skip {
+                scan(v, &mut hits, &mut inds);
+            }
+        }
+        if num_scanned(skip) <= inds.len() as i32 {
+            scan(skip, &mut hits, &mut inds);
+        } else {
+            for &id in inds.iter() {
+                let has = if self.cliques[id as usize].len() == 2 {
+                    self.inv2[skip.index()].contains(&id)
+                } else {
+                    self.inv[skip.index()].contains(&id)
+                };
+                if has {
+                    hits[id as usize] += 1;
+                }
+            }
+        }
+
+        if look_up_pairs {
+            for i in 0..clique.len() - 1 {
+                if self.inv2[clique[i].index()].is_empty() {
+                    continue;
+                }
+                for j in i + 1..clique.len() {
+                    if self.inv2[clique[j].index()].is_empty() {
+                        continue;
+                    }
+                    let mut id = self.size_two.find(&sorted_edge(clique[i], clique[j])).copied().unwrap_or(-1);
+                    while id != -1 {
+                        debug_assert!(hits[id as usize] == 0);
+                        inds.push(id);
+                        hits[id as usize] = 2;
+                        id = self.size_two_links[id as usize].1;
+                    }
+                }
+            }
+        }
+        self.cliquehits = hits;
+        self.cliquehitinds = inds;
     }
 
     fn bron_kerbosch_recurse(&self, d: &mut BkData, mut plen: usize, x: &[CliqueVar]) {
@@ -654,11 +860,15 @@ impl CliqueTable {
         }
     }
 
-    pub fn do_add_clique(&mut self, cliquevars: &[CliqueVar], equality: bool, origin: i32) {
+    /// doAddClique: the id of the clique, -1 if fewer than two literals are
+    /// left. new_edges: it is no copy or subset of a clique, so clique
+    /// merging has to look at the cliques of its literals again
+    pub fn do_add_clique(&mut self, cliquevars: &[CliqueVar], equality: bool, origin: i32, new_edges: bool) -> i32 {
         let numcliquevars = cliquevars.len() as i32;
         let cliqueid = match self.freeslots.pop() {
             None => {
                 self.cliques.push(Clique::default());
+                self.size_two_links.push((-1, -1));
                 self.cliques.len() as i32 - 1
             }
             Some(id) => id,
@@ -666,6 +876,7 @@ impl CliqueTable {
         let id = cliqueid as usize;
         self.cliques[id].equality = equality;
         self.cliques[id].origin = origin;
+        self.cliques[id].maximal = false;
 
         let max_end;
         match self.freespaces.range((numcliquevars, -1)..).next().copied() {
@@ -721,6 +932,9 @@ impl CliqueTable {
             }
             self.entries[k as usize] = v;
             self.numcliquesvar[v.index()] += 1;
+            if numcliquevars == 2 {
+                self.numcliquesvar2[v.index()] += 1;
+            }
             k += 1;
         }
 
@@ -736,14 +950,14 @@ impl CliqueTable {
                         self.cliques[id].start = -1;
                         self.cliques[id].end = -1;
                         self.freeslots.push(cliqueid);
-                        return;
+                        return -1;
                     }
                     1 => {
                         self.unlink(start, cliqueid);
                         self.cliques[id].start = -1;
                         self.cliques[id].end = -1;
                         self.freeslots.push(cliqueid);
-                        return;
+                        return -1;
                     }
                     2 => {
                         self.unlink(start, cliqueid);
@@ -757,14 +971,84 @@ impl CliqueTable {
             }
         }
 
-        let c = self.cliques[id];
-        self.num_entries += c.len();
-        if c.len() == 2 {
-            self.size_two.insert(
-                sorted_edge(self.entries[c.start as usize], self.entries[c.start as usize + 1]),
-                cliqueid,
-            );
+        self.num_entries += self.cliques[id].len();
+        self.add_size_two_clique(cliqueid);
+        if new_edges {
+            self.mark_changed_clique(cliqueid);
         }
+        cliqueid
+    }
+
+    /// markChangedClique: the literals of the clique got new edges
+    fn mark_changed_clique(&mut self, cliqueid: i32) {
+        let c = &mut self.cliques[cliqueid as usize];
+        c.maximal = false;
+        for &v in &self.entries[c.start as usize..c.end as usize] {
+            self.changed.flag(v);
+        }
+    }
+
+    /// skipCliqueExtension: the clique was maximal and none of its literals
+    /// got a new edge since
+    fn skip_clique_extension(&self, cliqueid: usize) -> bool {
+        let c = self.cliques[cliqueid];
+        c.maximal && !self.entries[c.start as usize..c.end as usize].iter().any(|&v| self.changed.is_changed(v))
+    }
+
+    /// findIdenticalClique: the id of a clique whose active literals are the
+    /// given (active) ones, or -1
+    fn find_identical_clique(&mut self, vars: &[CliqueVar]) -> i32 {
+        if vars.len() == 2 {
+            return self.size_two.find(&sorted_edge(vars[0], vars[1])).copied().unwrap_or(-1);
+        }
+        // it is in the list of larger cliques of each literal
+        let num_large = |v: CliqueVar| self.num_cliques(v) - self.num_cliques2(v);
+        let mut shortest = vars[0];
+        for &v in &vars[1..] {
+            if num_large(v) < num_large(shortest) {
+                shortest = v;
+            }
+        }
+        if num_large(shortest) == 0 {
+            return -1;
+        }
+        self.iscandidate.resize(self.inv.len(), 0);
+        for v in vars {
+            self.iscandidate[v.index()] = 1;
+        }
+        let identical = self.inv[shortest.index()].find_map(|&id, _| {
+            let c = &self.cliques[id as usize];
+            let marked = || {
+                self.entries[c.start as usize..c.end as usize].iter().filter(|v| self.iscandidate[v.index()] != 0).count()
+            };
+            (c.num_active() as usize == vars.len() && marked() == vars.len()).then_some(id)
+        });
+        for v in vars {
+            self.iscandidate[v.index()] = 0;
+        }
+        identical.unwrap_or(-1)
+    }
+
+    /// absorbIntoIdenticalClique: a clique with the same active literals
+    /// takes over the origin and equality; false if there is none, or both
+    /// stem from different rows
+    fn absorb_into_identical_clique(&mut self, vars: &[CliqueVar], equality: bool, origin: i32) -> bool {
+        let identical = self.find_identical_clique(vars);
+        if identical == -1 {
+            return false;
+        }
+        let is_model_row = |o: i32| o != -1 && o != IINF;
+        let c = &mut self.cliques[identical as usize];
+        if is_model_row(origin) {
+            if is_model_row(c.origin) && c.origin != origin {
+                return false;
+            }
+            c.origin = origin;
+        } else if origin == -1 && c.origin == IINF {
+            c.origin = -1;
+        }
+        c.equality = c.equality || equality;
+        true
     }
 
     /// queryNeighbourhood, serially (the C++ may split the loop over
@@ -828,19 +1112,21 @@ impl CliqueTable {
     }
 
     pub fn remove_clique(&mut self, cliqueid: i32) {
-        let id = cliqueid as usize;
-        let origin = self.cliques[id].origin;
+        let origin = self.cliques[cliqueid as usize].origin;
         if origin != IINF && origin != -1 {
             self.deletedrows.push(origin);
         }
+        self.remove_clique_keep_row(cliqueid);
+    }
+
+    /// removeClique(cliqueid, false): its row is not deleted
+    pub(crate) fn remove_clique_keep_row(&mut self, cliqueid: i32) {
+        let id = cliqueid as usize;
         let start = self.cliques[id].start;
         assert!(start != -1);
         let end = self.cliques[id].end;
         let len = end - start;
-        if len == 2 {
-            self.size_two
-                .erase(&sorted_edge(self.entries[start as usize], self.entries[start as usize + 1]));
-        }
+        self.remove_size_two_clique(cliqueid);
         for i in start..end {
             self.unlink(i, cliqueid);
         }
@@ -851,35 +1137,77 @@ impl CliqueTable {
         self.num_entries -= len;
     }
 
-    /// The positions of the literals of clq_vars (or None if a column
-    /// occurs twice: then the queries are made one by one)
-    fn partition_positions(&self, clq_vars: &[CliqueVar]) -> Option<PartitionPos> {
-        let mut pos = vec![-1i32; self.numcliquesvar.len()];
+    /// The positions of the literals of clq_vars in clq_var_pos
+    /// (IndexedCliqueVars), or None if a literal occurs twice: then the
+    /// queries are made one by one
+    fn partition_positions(&mut self, clq_vars: &[CliqueVar]) -> Option<PartitionPos> {
+        let mut pos = std::mem::take(&mut self.clq_var_pos);
         for (i, v) in clq_vars.iter().enumerate() {
-            if pos[v.index()] != -1 || pos[v.complement().index()] != -1 {
+            if pos[v.index()] != -1 {
+                clq_vars[..i].iter().for_each(|v| pos[v.index()] = -1);
+                self.clq_var_pos = pos;
                 return None;
             }
             pos[v.index()] = i as i32;
         }
-        Some(PartitionPos { pos, mark: vec![0; clq_vars.len()], stamp: 0, mark2: vec![0; clq_vars.len()], stamp2: 0, anchored: None })
+        Some(PartitionPos {
+            pos,
+            mark: vec![0; clq_vars.len()],
+            stamp: 0,
+            mark2: vec![0; clq_vars.len()],
+            stamp2: 0,
+            all_active: clq_vars.iter().all(|v| self.col_deleted[v.col() as usize] == 0),
+            anchored: None,
+        })
+    }
+
+    /// Hands clq_var_pos back, without positions
+    fn end_partition(&mut self, pp: Option<PartitionPos>, clq_vars: &[CliqueVar]) {
+        if let Some(mut pp) = pp {
+            clq_vars.iter().for_each(|v| pp.pos[v.index()] = -1);
+            self.clq_var_pos = pp.pos;
+        }
     }
 
     /// partitionNeighbourhood(v, clq_vars[s..e]) counting in the table's
     /// own query counter, keeping `pos` (positions of the literals) up to
-    /// date. With `pos`, when v's cliques hold fewer entries than s..e,
-    /// the neighbours are found from v's cliques rather than by a query
-    /// per candidate: the same neighbours (the candidates sharing a clique
-    /// with v), so the same result and query count.
+    /// date. The C++ enumerates v's cliques if they have at most as many
+    /// entries as there are candidates (findNeighbourhoodByCliques), and
+    /// queries each candidate otherwise. With `pos`, the enumeration is also
+    /// taken for that when it is less work: the same neighbours (the
+    /// candidates sharing a clique with v), so the same result and query
+    /// count.
     fn partition_at(&mut self, inds: &mut Vec<i32>, pp: Option<&mut PartitionPos>, v: CliqueVar, clq_vars: &mut [CliqueVar], s: usize, e: usize) -> usize {
+        inds.clear();
+        if self.col_deleted[v.col() as usize] != 0 {
+            return 0;
+        }
         let Some(pp) = pp else {
             return self.partition_own(inds, v, &mut clq_vars[s..e]);
         };
-        inds.clear();
         let in_range = |p: i32| p >= s as i32 && p < e as i32;
+        // the entries of v's cliques, counted up to `limit`
+        let num_entries = |limit: usize| {
+            let mut n = 2 * self.num_cliques2(v) as usize;
+            if n <= limit {
+                self.inv[v.index()].find_map(|&id, _| {
+                    n += self.cliques[id as usize].len() as usize;
+                    (n > limit).then_some(())
+                });
+            }
+            n
+        };
+        let work = num_entries(if pp.anchored == Some((s, e)) { e - s } else { CLIQUE_PARTITION_WORK_RATIO * (e - s) });
+        let by_cliques = work <= e - s;
+        self.num_neighbourhood_queries += if by_cliques {
+            work as i64
+        } else {
+            // have_common_clique counts a query per candidate of another column
+            (e - s) as i64 - in_range(pp.pos[v.complement().index()]) as i64
+        };
         if pp.anchored == Some((s, e)) {
             // v and the candidates lie in one clique
             inds.extend(0..(e - s) as i32);
-            self.num_neighbourhood_queries += (e - s) as i64 - in_range(pp.pos[v.complement().index()]) as i64;
             pp.anchored = if e - s > 1 { Some((s + 1, e)) } else { None };
             return inds.len();
         }
@@ -887,10 +1215,7 @@ impl CliqueTable {
         if self.num_cliques(v) == 0 {
             return 0;
         }
-        // entries of v's cliques (numcliquesvar counts the size-two ones too)
-        let mut work = 2 * self.num_cliques(v).max(0) as usize;
-        self.inv[v.index()].for_each(|&id, _| work += self.cliques[id as usize].len() as usize);
-        if work < CLIQUE_PARTITION_WORK_RATIO * (e - s) {
+        if by_cliques || work < CLIQUE_PARTITION_WORK_RATIO * (e - s) {
             pp.stamp = pp.stamp.wrapping_add(1);
             if pp.stamp == 0 {
                 pp.mark.fill(0);
@@ -910,7 +1235,8 @@ impl CliqueTable {
                 let mut in_this = 0usize;
                 for &w in &self.entries[c.start as usize..c.end as usize] {
                     let p = pos[w.index()];
-                    if in_range(p) && w.col() != v.col() {
+                    // (a query finds no clique of a deleted column)
+                    if in_range(p) && w.col() != v.col() && (by_cliques || self.col_deleted[w.col() as usize] == 0) {
                         if mark2[p as usize] != *stamp2 {
                             mark2[p as usize] = *stamp2;
                             in_this += 1;
@@ -925,7 +1251,7 @@ impl CliqueTable {
             };
             self.inv2[v.index()].for_each(|&id, _| add(id));
             self.inv[v.index()].for_each(|&id, _| add(id));
-            if max_in_one == inds.len() && inds.len() > 1 {
+            if max_in_one == inds.len() && inds.len() > 1 && pp.all_active {
                 // the neighbours lie in one clique (with v)
                 pp.anchored = Some((s + 1, s + inds.len()));
             }
@@ -935,12 +1261,8 @@ impl CliqueTable {
             } else {
                 inds.sort_unstable();
             }
-            // have_common_clique counts a query per candidate of another column
-            self.num_neighbourhood_queries += (e - s) as i64 - in_range(pos[v.complement().index()]) as i64;
         } else {
-            let mut nq = self.num_neighbourhood_queries;
-            self.query_neighbourhood(inds, &mut nq, v, &clq_vars[s..e]);
-            self.num_neighbourhood_queries = nq;
+            self.query_neighbourhood(inds, &mut 0, v, &clq_vars[s..e]);
         }
         for i in 0..inds.len() {
             let (a, b) = (s + i, s + inds[i] as usize);
@@ -951,27 +1273,37 @@ impl CliqueTable {
         inds.len()
     }
 
+    /// IndexedCliqueVars::sort of clq_vars[s..e]
+    fn partition_sort(pp: Option<&mut PartitionPos>, clq_vars: &mut [CliqueVar], s: usize, e: usize, less: impl Fn(&CliqueVar, &CliqueVar) -> bool) {
+        pdqsort_branchless(&mut clq_vars[s..e], less);
+        if let Some(pp) = pp {
+            for (k, v) in clq_vars.iter().enumerate().take(e).skip(s) {
+                pp.pos[v.index()] = k as i32;
+            }
+        }
+    }
+
     /// cliquePartition(clqVars, partitionStart)
     pub fn clique_partition(&mut self, clq_vars: &mut [CliqueVar], partition_start: &mut Vec<i32>) {
         self.randgen.shuffle(clq_vars);
-        let mut pos = self.partition_positions(clq_vars);
+        let mut pp = self.partition_positions(clq_vars);
         let mut inds = Vec::with_capacity(clq_vars.len());
         let n = clq_vars.len();
         partition_start.clear();
         partition_start.reserve(n);
-        let mut extension_end = n;
-        partition_start.push(0);
-        for i in 0..n {
-            if i == extension_end {
-                partition_start.push(i as i32);
-                extension_end = n;
+        let mut pos = 0;
+        while pos < n {
+            partition_start.push(pos as i32);
+            // extendClique
+            let mut end = n;
+            while pos < end {
+                let v = clq_vars[pos];
+                pos += 1;
+                end = pos + self.partition_at(&mut inds, pp.as_mut(), v, clq_vars, pos, end);
             }
-            let v = clq_vars[i];
-            let extension_start = i + 1;
-            extension_end = self.partition_at(&mut inds, pos.as_mut(), v, clq_vars, extension_start, extension_end)
-                + extension_start;
         }
         partition_start.push(n as i32);
+        self.end_partition(pp, clq_vars);
     }
 
     /// cliquePartition(objective, clqVars, partitionStart)
@@ -981,7 +1313,7 @@ impl CliqueTable {
             (2 * v1.val() - 1) as f64 * objective[v1.col() as usize] > (2 * v2.val() - 1) as f64 * objective[v2.col() as usize]
         };
         pdqsort_branchless(clq_vars, comp);
-        let mut pos = self.partition_positions(clq_vars);
+        let mut pp = self.partition_positions(clq_vars);
         let mut inds = Vec::with_capacity(clq_vars.len());
         let n = clq_vars.len();
         partition_start.clear();
@@ -994,24 +1326,66 @@ impl CliqueTable {
                 partition_start.push(i as i32);
                 extension_end = n;
                 if last_swapped >= i {
-                    pdqsort_branchless(&mut clq_vars[i..last_swapped + 1], comp);
-                    if let Some(pp) = pos.as_mut() {
-                        for (k, v) in clq_vars.iter().enumerate().take(last_swapped + 1).skip(i) {
-                            pp.pos[v.index()] = k as i32;
-                        }
-                    }
+                    Self::partition_sort(pp.as_mut(), clq_vars, i, last_swapped + 1, comp);
                 }
                 last_swapped = 0;
             }
             let v = clq_vars[i];
             let extension_start = i + 1;
-            extension_end = self.partition_at(&mut inds, pos.as_mut(), v, clq_vars, extension_start, extension_end)
+            extension_end = self.partition_at(&mut inds, pp.as_mut(), v, clq_vars, extension_start, extension_end)
                 + extension_start;
             if let Some(&last) = inds.last() {
                 last_swapped = last_swapped.max(last as usize + extension_start);
             }
         }
         partition_start.push(n as i32);
+        self.end_partition(pp, clq_vars);
+    }
+
+    /// cliqueCover: cliques (not disjoint) that cover the literals
+    pub fn clique_cover(&mut self, clq_vars: &mut [CliqueVar]) -> Vec<Vec<CliqueVar>> {
+        let mut cover: Vec<Vec<CliqueVar>> = Vec::new();
+        let n = clq_vars.len();
+        if n == 0 {
+            return cover;
+        }
+        let mut pp = self.partition_positions(clq_vars);
+        let mut inds = Vec::with_capacity(n);
+        let mut pos = 0;
+        while pos < n {
+            let start = pos;
+            // extendClique, the candidates in the most cliques first
+            let mut end = n;
+            while pos < end {
+                let num = &self.numcliquesvar;
+                Self::partition_sort(pp.as_mut(), clq_vars, pos, end, |a, b| num[a.index()] > num[b.index()]);
+                let v = clq_vars[pos];
+                pos += 1;
+                end = pos + self.partition_at(&mut inds, pp.as_mut(), v, clq_vars, pos, end);
+            }
+            let mut clique = clq_vars[start..end].to_vec();
+            for &v in &clq_vars[..start] {
+                if clique.iter().all(|&w| self.have_common_clique(v, w)) {
+                    clique.push(v);
+                }
+            }
+            cover.push(clique);
+        }
+        self.end_partition(pp, clq_vars);
+
+        // drop the cliques whose literals are all in other ones
+        let mut count: std::collections::HashMap<u32, i32> = std::collections::HashMap::new();
+        for v in cover.iter().flatten() {
+            *count.entry(v.0).or_default() += 1;
+        }
+        cover.retain(|clique| {
+            let covered = clique.iter().all(|v| count[&v.0] >= 2);
+            if covered {
+                clique.iter().for_each(|v| *count.get_mut(&v.0).unwrap() -= 1);
+            }
+            !covered
+        });
+        cover
     }
 
     pub fn get_num_implications(&self, col: i32) -> i32 {
@@ -1020,7 +1394,7 @@ impl CliqueTable {
         let mut numimplics = self.numcliquesvar[i0] + self.numcliquesvar[i1];
         let mut count = |&id: &i32, _: &i32| {
             let c = &self.cliques[id as usize];
-            let mut nimplics = c.len() - 1;
+            let mut nimplics = c.num_active() - 1;
             nimplics *= 1 + c.equality as i32;
             numimplics += nimplics - 1;
         };
@@ -1034,11 +1408,48 @@ impl CliqueTable {
         let mut numimplics = self.numcliquesvar[iv];
         self.inv[iv].for_each(|&id, _| {
             let c = &self.cliques[id as usize];
-            let mut nimplics = c.len() - 1;
+            let mut nimplics = c.num_active() - 1;
             nimplics *= 1 + c.equality as i32;
             numimplics += nimplics - 1;
         });
         numimplics
+    }
+
+    /// replaceLiteral: in all cliques
+    pub(crate) fn replace_literal(&mut self, substituted: CliqueVar, replacement: CliqueVar) {
+        let (si, ri) = (substituted.index(), replacement.index());
+        self.numcliquesvar[ri] += self.numcliquesvar[si];
+        self.numcliquesvar[si] = 0;
+        self.numcliquesvar2[ri] += self.numcliquesvar2[si];
+        self.numcliquesvar2[si] = 0;
+        // it gets edges to all literals of these cliques
+        self.changed.flag(replacement);
+        let subst_list = std::mem::take(&mut self.inv[si]);
+        subst_list.for_each(|&id, &loc| {
+            self.mark_changed_clique(id);
+            self.inv[ri].insert(id, loc);
+            self.entries[loc as usize] = replacement;
+        });
+        let subst_list2 = std::mem::take(&mut self.inv2[si]);
+        subst_list2.for_each(|&id, _| {
+            self.mark_changed_clique(id);
+            let mut pos = self.cliques[id as usize].start as usize;
+            if self.entries[pos + 1] == substituted {
+                pos += 1;
+            }
+            self.inv2[ri].insert(id, ());
+            self.remove_size_two_clique(id);
+            self.entries[pos] = replacement;
+            self.add_size_two_clique(id);
+        });
+    }
+
+    /// clearSubstitutions, with the columns' references to them
+    pub(crate) fn clear_substitutions(&mut self) {
+        for s in &self.substitutions {
+            self.colsubstituted[s.substcol as usize] = 0;
+        }
+        self.substitutions.clear();
     }
 
     /// computeMaximalCliques
@@ -1097,7 +1508,7 @@ impl CliqueTable {
             let c = self.cliques[cliqueid as usize];
             for i in c.start..c.end {
                 let e = self.entries[i as usize];
-                if e.col() == v.col() {
+                if e.col() == v.col() || self.col_deleted[e.col() as usize] != 0 {
                     continue;
                 }
                 if e.val() == 1 {
@@ -1130,18 +1541,18 @@ impl CliqueTable {
     /// is binary and linearly transformable
     pub fn rebuild(&mut self, ncols: i32, orig2reducedcol: &[i32], keep: &[u8]) {
         let mut new = CliqueTable::new(ncols);
-        new.in_presolve = self.in_presolve;
+        new.in_presolve_probing = self.in_presolve_probing;
         new.min_entries_for_parallelism = self.min_entries_for_parallelism;
         for i in 0..self.cliques.len() {
             let c = self.cliques[i];
             if c.start == -1 {
                 continue;
             }
-            let oldnumvars = c.len();
             for k in c.start..c.end {
-                let col = orig2reducedcol[self.entries[k as usize].col() as usize];
+                let oldcol = self.entries[k as usize].col() as usize;
+                let col = orig2reducedcol[oldcol];
                 let e = &mut self.entries[k as usize];
-                if col == -1 || keep[col as usize] == 0 {
+                if self.col_deleted[oldcol] != 0 || col == -1 || keep[col as usize] == 0 {
                     *e = CliqueVar::new(IINF, e.val());
                 } else {
                     *e = CliqueVar::new(col, e.val());
@@ -1151,13 +1562,20 @@ impl CliqueTable {
             if numvars <= 1 {
                 continue;
             }
+            // still an equality if all its active literals are left
             let origin = if c.origin != IINF { -1 } else { IINF };
-            new.do_add_clique(
+            let id = new.do_add_clique(
                 &self.entries[c.start as usize..(c.start + numvars) as usize],
-                if numvars != oldnumvars { false } else { c.equality },
+                numvars == c.num_active() && c.equality,
                 origin,
+                false,
             );
+            if id != -1 {
+                new.cliques[id as usize].maximal = c.maximal && numvars == c.len();
+            }
         }
+        self.changed.reindex(orig2reducedcol, ncols as usize);
+        new.changed = std::mem::take(&mut self.changed);
         new.allow_parallel = self.allow_parallel;
         *self = new;
     }
@@ -1168,7 +1586,7 @@ impl CliqueTable {
         assert_eq!(init.colsubstituted.len(), self.colsubstituted.len());
         let ncols = init.colsubstituted.len() as i32;
         let mut new = CliqueTable::new(ncols);
-        new.in_presolve = self.in_presolve;
+        new.in_presolve_probing = self.in_presolve_probing;
         new.min_entries_for_parallelism = self.min_entries_for_parallelism;
         let mut buf: Vec<CliqueVar> = Vec::with_capacity(2 * orig_lower.len());
         for c in &init.cliques {
@@ -1176,16 +1594,15 @@ impl CliqueTable {
                 continue;
             }
             buf.clear();
-            buf.extend(
-                init.entries[c.start as usize..c.end as usize]
-                    .iter()
-                    .filter(|v| orig_lower[v.col() as usize] == 0.0 && orig_upper[v.col() as usize] == 1.0),
-            );
+            buf.extend(init.entries[c.start as usize..c.end as usize].iter().filter(|v| {
+                let col = v.col() as usize;
+                orig_lower[col] == 0.0 && orig_upper[col] == 1.0 && init.col_deleted[col] == 0
+            }));
             if buf.len() <= 1 {
                 continue;
             }
             let origin = if c.origin != IINF { -1 } else { IINF };
-            new.do_add_clique(&buf, false, origin);
+            new.do_add_clique(&buf, false, origin, false);
         }
         new.colsubstituted = init.colsubstituted.clone();
         new.substitutions = init.substitutions.clone();
@@ -1272,34 +1689,12 @@ impl Ctx {
                 }
                 Substitution { substcol: v2.col(), replace: v1 }
             };
+            // recordSubstitution
             let t = self.t();
             t.substitutions.push(substitution);
             t.colsubstituted[substitution.substcol as usize] = t.substitutions.len() as i32;
-
-            let replace = |t: &mut CliqueTable, substituted: CliqueVar, replacement: CliqueVar| {
-                let (si, ri) = (substituted.index(), replacement.index());
-                t.numcliquesvar[ri] += t.numcliquesvar[si];
-                t.numcliquesvar[si] = 0;
-                let subst_list = std::mem::take(&mut t.inv[si]);
-                subst_list.for_each(|&id, &loc| {
-                    t.inv[ri].insert(id, loc);
-                    t.entries[loc as usize] = replacement;
-                });
-                let subst_list2 = std::mem::take(&mut t.inv2[si]);
-                subst_list2.for_each(|&id, _| {
-                    let mut pos = t.cliques[id as usize].start as usize;
-                    let mut other = pos + 1;
-                    if t.entries[other] == substituted {
-                        std::mem::swap(&mut pos, &mut other);
-                    }
-                    t.inv2[ri].insert(id, ());
-                    t.entries[pos] = replacement;
-                    t.size_two.erase(&sorted_edge(substituted, t.entries[other]));
-                    t.size_two.insert(sorted_edge(replacement, t.entries[other]), id);
-                });
-            };
-            replace(t, CliqueVar::new(substitution.substcol, 1), substitution.replace);
-            replace(t, CliqueVar::new(substitution.substcol, 0), substitution.replace.complement());
+            t.replace_literal(CliqueVar::new(substitution.substcol, 1), substitution.replace);
+            t.replace_literal(CliqueVar::new(substitution.substcol, 0), substitution.replace.complement());
             true
         }
     }
@@ -1308,7 +1703,7 @@ impl Ctx {
     fn fix_all_vars_in_clique(&mut self, mip: &CMip, vars: &[CliqueVar], has_new_edge: &mut bool) -> bool {
         let n = vars.len();
         for i in 0..n {
-            if !self.dom.is_fixed(vars[i].col()) || vars[i].val() as f64 != self.dom.lower(vars[i].col()) {
+            if !self.dom.is_fixed_to_val(vars[i].col(), vars[i].val()) {
                 continue;
             }
             for k in 0..n {
@@ -1401,7 +1796,13 @@ impl Ctx {
         if n < 2 {
             return;
         }
-        self.t().do_add_clique(&vars[..n], equality, origin);
+        // a row clique without new edges may be there already; those of a
+        // large clique are not checked, so they may be new
+        let t = self.t();
+        if !has_new_edge && t.absorb_into_identical_clique(&vars[..n], equality, origin) {
+            return;
+        }
+        t.do_add_clique(&vars[..n], equality, origin, has_new_edge || n > 100);
         self.process_infeasible_vertices();
     }
 
@@ -1414,7 +1815,7 @@ impl Ctx {
             let c = self.t().cliques[commonclique as usize];
             for i in c.start..c.end {
                 let e = self.t().entries[i as usize];
-                if e == v1 || e == v2 {
+                if e == v1 || e == v2 || self.t().col_deleted[e.col() as usize] != 0 {
                     continue;
                 }
                 if !self.fix_col(e, false) {
@@ -1456,7 +1857,7 @@ impl Ctx {
                 let c = ctx.t().cliques[cliqueid as usize];
                 for i in c.start..c.end {
                     let e = ctx.t().entries[i as usize];
-                    if e.col() == v.col() {
+                    if e.col() == v.col() || ctx.t().col_deleted[e.col() as usize] != 0 {
                         continue;
                     }
                     if !ctx.fix_col(e, false) {
@@ -1477,35 +1878,37 @@ impl Ctx {
             let lists = std::mem::take(&mut t.inv[v.complement().index()]);
             let lists2 = std::mem::take(&mut t.inv2[v.complement().index()]);
 
-            if t.in_presolve {
-                lists.for_each(|&id, _| {
-                    let c = &mut self.t().cliques[id as usize];
-                    c.num_zero_fixed += 1;
-                    if c.num_active() <= 1 {
-                        self.fix_last_active_and_remove(id);
-                    }
-                });
-                continue;
-            }
+            lists2.for_each(|&id, _| {
+                let c = &mut self.t().cliques[id as usize];
+                c.num_zero_fixed += 1;
+                c.maximal = false;
+                self.fix_last_active_and_remove(id);
+            });
 
-            lists2.for_each(|&id, _| t.remove_clique(id));
-
-            debug_assert!(t.cliquehitinds.is_empty());
+            debug_assert!(self.t().cliquehitinds.is_empty());
             let mut clq: Vec<CliqueVar> = Vec::new();
             lists.for_each(|&id, _| {
                 let t = self.t();
                 let c = &mut t.cliques[id as usize];
                 c.num_zero_fixed += 1;
+                // (a smaller clique may be extendable again)
+                c.maximal = false;
+                let c = *c;
                 if c.num_active() <= 1 {
                     self.fix_last_active_and_remove(id);
-                } else if c.num_zero_fixed >= 10.max(c.len() >> 1) {
-                    let (start, end) = (c.start as usize, c.end as usize);
+                } else if !t.in_presolve_probing && c.num_zero_fixed >= 10.max(c.len() >> 1) {
                     clq.clear();
-                    clq.extend_from_slice(&t.entries[start..end]);
-                    t.remove_clique(id);
-                    clq.retain(|x| !(dom.is_fixed(x.col()) && dom.lower(x.col()) == (1 - x.val()) as f64));
+                    clq.extend_from_slice(&t.entries[c.start as usize..c.end as usize]);
+                    t.remove_clique_keep_row(id);
+                    clq.retain(|x| !(dom.is_fixed_to_val(x.col(), 1 - x.val()) || t.col_deleted[x.col() as usize] != 0));
                     if clq.len() > 1 {
-                        t.do_add_clique(&clq, false, IINF);
+                        t.do_add_clique(&clq, c.equality, c.origin, false);
+                    } else if c.equality {
+                        if clq.is_empty() || dom.is_fixed_to_val(clq[0].col(), 1 - clq[0].val()) {
+                            dom.mark_infeasible();
+                        } else if !dom.is_fixed(clq[0].col()) {
+                            self.fix_col(clq[0].complement(), false);
+                        }
                     }
                 }
             });
@@ -1513,24 +1916,28 @@ impl Ctx {
         self.propagate_and_cleanup();
     }
 
-    /// fixLastActiveAndRemove (HiGHS PR #3220): the last literal that is
-    /// not fixed in an equality clique is true. 1.15.1 dropped the clique,
-    /// and with it the row it stands for, without fixing it
+    /// fixLastActiveAndRemove: the last active literal of an equality clique
+    /// is true
     fn fix_last_active_and_remove(&mut self, cliqueid: i32) {
         let c = self.t().cliques[cliqueid as usize];
-        if !HIGHS_1_15 && c.equality && c.num_active() == 1 {
+        if c.equality && c.num_active() == 1 {
             for i in c.start..c.end {
                 let e = self.t().entries[i as usize];
+                if self.t().col_deleted[e.col() as usize] != 0 {
+                    continue;
+                }
                 if !self.dom.is_fixed(e.col()) {
                     self.fix_col(e.complement(), false);
-                    break;
+                } else if self.dom.lower(e.col()) != e.val() as f64 {
+                    self.dom.mark_infeasible();
                 }
+                break;
             }
         }
         self.t().remove_clique(cliqueid);
     }
 
-    /// fixSubstitutedCols (HiGHS PR #3819): a substituted column is in no
+    /// fixSubstitutedCols: a substituted column is in no
     /// clique any more, so no clique passes a fixing of one column of a
     /// substitution on to the other; until none is left (chains)
     pub fn fix_substituted_cols(&mut self) {
@@ -1650,95 +2057,116 @@ impl Ctx {
         nremoved
     }
 
-    /// runCliqueMerging(globaldomain, clique, equation)
-    pub fn run_clique_merging_clique(&mut self, clique: &mut Vec<CliqueVar>, equation: bool) {
+    /// The candidates of clique merging: the unfixed literals (not in
+    /// iscandidate) that share a clique with `start`, appended to `out`
+    fn merge_candidates(&mut self, start: CliqueVar, out: &mut Vec<CliqueVar>) {
         let dom = self.dom;
         let t = self.t();
-        let mut extensionstart = CliqueVar::default();
-        let mut numcliques = IINF;
+        let (iscandidate, cliques, entries) = (&mut t.iscandidate, &t.cliques, &t.entries);
+        let mut add_cands = |id: i32| {
+            let c = cliques[id as usize];
+            for &e in &entries[c.start as usize..c.end as usize] {
+                if iscandidate[e.index()] != 0 || dom.is_fixed(e.col()) {
+                    continue;
+                }
+                iscandidate[e.index()] = 1;
+                out.push(e);
+            }
+        };
+        t.inv[start.index()].for_each(|&id, _| add_cands(id));
+        t.inv2[start.index()].for_each(|&id, _| add_cands(id));
+    }
+
+    /// Reduces the common neighbours in vars[from..], in random order, to
+    /// some that form a clique with each other
+    fn merge_greedy(&mut self, inds: &mut Vec<i32>, vars: &mut Vec<CliqueVar>, from: usize) {
+        if vars.len() <= from {
+            return;
+        }
+        let t = self.t();
+        t.randgen.shuffle(&mut vars[from..]);
+        let mut i = from;
+        while i < vars.len() {
+            let extvar = vars[i];
+            i += 1;
+            let new_size = i + t.shrink_own(inds, extvar, &mut vars[i..]);
+            vars.truncate(new_size);
+        }
+    }
+
+    /// runCliqueMerging(globaldomain, clique, equation, skipExtension)
+    pub fn run_clique_merging_clique(&mut self, clique: &mut Vec<CliqueVar>, equation: bool, skip_extension: bool) {
+        let dom = self.dom;
+        let t = self.t();
         t.iscandidate.resize(t.inv.len(), 0);
         let mut inds: Vec<i32> = Vec::with_capacity(t.inv.len());
 
+        // extend from the active literal in the fewest cliques
+        let mut extensionstart = CliqueVar::default();
+        let mut numcliques = IINF;
         let initial = clique.len();
-        for i in 0..initial {
-            if dom.is_fixed(clique[i].col()) {
+        for &v in clique.iter() {
+            if t.col_deleted[v.col() as usize] != 0 {
                 continue;
             }
-            let n = t.num_cliques(clique[i]);
+            let n = t.num_cliques(v);
             if n < numcliques {
                 numcliques = n;
-                extensionstart = clique[i];
+                extensionstart = v;
             }
         }
         if numcliques == IINF {
             clique.clear();
             return;
         }
-        for i in 0..initial {
-            t.iscandidate[clique[i].index()] = 1;
+        for v in clique.iter() {
+            t.iscandidate[v.index()] = 1;
         }
-        {
-            let (iscandidate, cliques, entries) = (&mut t.iscandidate, &t.cliques, &t.entries);
-            let mut add_cands = |id: i32| {
-                let c = cliques[id as usize];
-                for i in c.start..c.end {
-                    let e = entries[i as usize];
-                    if iscandidate[e.index()] != 0 || dom.is_fixed(e.col()) {
-                        continue;
-                    }
-                    iscandidate[e.index()] = 1;
-                    clique.push(e);
-                }
-            };
-            t.inv[extensionstart.index()].for_each(|&id, _| add_cands(id));
-            t.inv2[extensionstart.index()].for_each(|&id, _| add_cands(id));
+        if !skip_extension {
+            self.merge_candidates(extensionstart, clique);
         }
+        let t = self.t();
         for v in clique.iter() {
             t.iscandidate[v.index()] = 0;
         }
 
+        // the common neighbours of all active literals
         let mut i = 0;
         while i != initial && initial < clique.len() {
-            if clique[i] != extensionstart {
-                let v = clique[i];
+            let v = clique[i];
+            if v != extensionstart && t.col_deleted[v.col() as usize] == 0 {
                 let new_size = initial + t.shrink_own(&mut inds, v, &mut clique[initial..]);
                 clique.truncate(new_size);
             }
             i += 1;
         }
 
-        if initial < clique.len() {
-            t.randgen.shuffle(&mut clique[initial..]);
-            let mut i = initial;
-            while i < clique.len() {
-                let extvar = clique[i];
-                i += 1;
-                let new_size = i + t.shrink_own(&mut inds, extvar, &mut clique[i..]);
-                clique.truncate(new_size);
-            }
-        }
-
         if equation {
+            // each of them would set all active literals to zero
             for i in initial..clique.len() {
                 let v = clique[i];
                 self.vertex_infeasible(v.col(), v.val());
             }
         } else {
+            self.merge_greedy(&mut inds, clique, initial);
             self.run_clique_subsumption(clique);
             if !clique.is_empty() {
-                clique.retain(|v| !(dom.is_fixed(v.col()) && dom.lower(v.col()) as i32 == 1 - v.val()));
+                clique.retain(|v| !dom.is_fixed_to_val(v.col(), 1 - v.val()));
             }
         }
         self.process_infeasible_vertices();
     }
 
-    /// runCliqueMerging(globaldomain)
+    /// runCliqueMerging(globaldomain); the fixings must have been processed
+    /// (cleanup_fixed)
     pub fn run_clique_merging(&mut self) {
         let dom = self.dom;
         let mut extensionvars: Vec<CliqueVar> = Vec::new();
         let t = self.t();
         t.iscandidate.resize(t.inv.len(), 0);
         let mut inds: Vec<i32> = Vec::with_capacity(t.inv.len());
+        t.changed.start_merging();
+        let mut stopped_early = false;
 
         let numcliqueslots = t.cliques.len();
         let max_new_entries = t.num_entries + dom.num_nonzero;
@@ -1757,16 +2185,20 @@ impl Ctx {
                 have_non_model = true;
                 continue;
             }
-            let numclqvars = c.len() as usize;
-            if numclqvars == 0 {
+            if c.len() == 0 {
                 continue;
             }
+            // (it is still checked for subsumption)
+            let skip_extension = t.skip_clique_extension(k);
             clqvars.clear();
             clqvars.extend_from_slice(&t.entries[c.start as usize..c.end as usize]);
 
-            let mut extensionstart = clqvars[0];
-            let mut numcliques = t.num_cliques(clqvars[0]);
-            for &v in &clqvars[1..] {
+            let mut extensionstart = CliqueVar::default();
+            let mut numcliques = IINF;
+            for &v in &clqvars {
+                if t.col_deleted[v.col() as usize] != 0 {
+                    continue;
+                }
                 let n = t.num_cliques(v);
                 if n < numcliques {
                     numcliques = n;
@@ -1776,54 +2208,34 @@ impl Ctx {
             for v in &clqvars {
                 t.iscandidate[v.index()] = 1;
             }
-            {
-                let (iscandidate, cliques, entries) = (&mut t.iscandidate, &t.cliques, &t.entries);
-                let mut add_cands = |id: i32| {
-                    let c = cliques[id as usize];
-                    for i in c.start..c.end {
-                        let e = entries[i as usize];
-                        if iscandidate[e.index()] != 0 || dom.is_fixed(e.col()) {
-                            continue;
-                        }
-                        iscandidate[e.index()] = 1;
-                        extensionvars.push(e);
-                    }
-                };
-                t.inv[extensionstart.index()].for_each(|&id, _| add_cands(id));
-                t.inv2[extensionstart.index()].for_each(|&id, _| add_cands(id));
+            if !skip_extension {
+                self.merge_candidates(extensionstart, &mut extensionvars);
             }
-            for v in &clqvars {
-                t.iscandidate[v.index()] = 0;
-            }
-            for v in &extensionvars {
+            let t = self.t();
+            for v in clqvars.iter().chain(&extensionvars) {
                 t.iscandidate[v.index()] = 0;
             }
 
-            let mut i = 0;
-            while i != numclqvars && !extensionvars.is_empty() {
-                if clqvars[i] != extensionstart {
-                    let new_size = t.shrink_own(&mut inds, clqvars[i], &mut extensionvars);
-                    extensionvars.truncate(new_size);
+            for &v in &clqvars {
+                if extensionvars.is_empty() {
+                    break;
                 }
-                i += 1;
-            }
-            if !extensionvars.is_empty() {
-                t.randgen.shuffle(&mut extensionvars);
-                let mut i = 0;
-                while i < extensionvars.len() {
-                    let extvar = extensionvars[i];
-                    i += 1;
-                    let new_size = i + t.shrink_own(&mut inds, extvar, &mut extensionvars[i..]);
+                if v != extensionstart && t.col_deleted[v.col() as usize] == 0 {
+                    let new_size = t.shrink_own(&mut inds, v, &mut extensionvars);
                     extensionvars.truncate(new_size);
                 }
             }
 
             if c.equality {
+                // each common neighbour would set all active literals to zero
                 for j in 0..extensionvars.len() {
                     let v = extensionvars[j];
                     self.vertex_infeasible(v.col(), v.val());
                 }
+                self.t().cliques[k].maximal = true;
             } else {
+                self.merge_greedy(&mut inds, &mut extensionvars, 0);
+                let t = self.t();
                 let originrow = c.origin;
                 t.cliques[k].origin = IINF;
                 let num_extensions = extensionvars.len();
@@ -1838,9 +2250,12 @@ impl Ctx {
                     for &v in &extensionvars[..num_extensions] {
                         t.cliqueextensions.push(CliqueExtension { row: originrow, var: v });
                     }
-                    extensionvars.retain(|v| !(dom.is_fixed(v.col()) && dom.lower(v.col()) as i32 == 1 - v.val()));
+                    extensionvars.retain(|v| !dom.is_fixed_to_val(v.col(), 1 - v.val()));
                     if extensionvars.len() > 1 {
-                        t.do_add_clique(&extensionvars, false, originrow);
+                        let id = t.do_add_clique(&extensionvars, false, originrow, num_extensions > 0);
+                        if id != -1 {
+                            t.cliques[id as usize].maximal = true;
+                        }
                     }
                 } else if dominating_origin != IINF {
                     t.deletedrows.push(originrow);
@@ -1853,6 +2268,7 @@ impl Ctx {
             extensionvars.clear();
             self.process_infeasible_vertices();
             if self.t().num_entries >= max_new_entries {
+                stopped_early = true;
                 break;
             }
         }
@@ -1864,15 +2280,19 @@ impl Ctx {
                 if c.start == -1 || c.origin != -1 {
                     continue;
                 }
+                let skip_extension = t.skip_clique_extension(k);
                 extensionvars.clear();
                 extensionvars.extend_from_slice(&t.entries[c.start as usize..c.end as usize]);
+                let numclqvars = extensionvars.len();
                 t.remove_clique(k as i32);
-                self.run_clique_merging_clique(&mut extensionvars, false);
+                self.run_clique_merging_clique(&mut extensionvars, false, skip_extension);
                 if extensionvars.len() > 1 {
-                    self.t().do_add_clique(&extensionvars, false, IINF);
+                    let extended = extensionvars.len() > numclqvars;
+                    self.t().do_add_clique(&extensionvars, false, IINF, extended);
                 }
             }
         }
+        self.t().changed.finish_merging(stopped_early);
     }
 
     /// extractCliques(mipsolver, inds, vals, complementation, rhs, ...)
@@ -1978,7 +2398,7 @@ impl Ctx {
     /// extractCliques(mipsolver, transformRows) on the rows of `rows`
     pub fn extract_cliques(&mut self, mip: &CMip, rows: &CRows, transform_rows: bool) {
         // SAFETY: CRows's contract
-        let (ar_start, ar_index, ar_value, row_lower, row_upper) = unsafe { rows.slices() };
+        let (rows, ar_start, ar_index, ar_value, row_lower, row_upper) = unsafe { rows.slices() };
         let dom = self.dom;
         let mut inds: Vec<i32> = Vec::new();
         let mut vals: Vec<f64> = Vec::new();
@@ -1987,29 +2407,53 @@ impl Ctx {
         let mut clique: Vec<CliqueVar> = Vec::new();
         let mut entries: HighsHashTable<i32, f64> = HighsHashTable::new();
 
-        for i in 0..rows.num_row as usize {
+        for &row in rows {
+            let i = row as usize;
             let (start, end) = (ar_start[i] as usize, ar_start[i + 1] as usize);
-            if row_upper[i] == 1.0 {
+            // set packing and partitioning rows, also of complemented
+            // binaries: the clique has the row as its origin (>= rows were
+            // turned into <= rows by normalise_clique_rows)
+            if row_upper[i] < INF {
                 let mut issetppc = true;
-                clique.clear();
+                let mut fixed_term = CDouble::from(0.0);
+                let mut num_comp = 0;
                 for j in start..end {
-                    let col = ar_index[j];
-                    if dom.upper(col) == 0.0 && dom.lower(col) == 0.0 {
+                    let (col, val) = (ar_index[j], ar_value[j]);
+                    let binary = dom.is_binary(col);
+                    if !binary && dom.is_fixed(col) {
+                        fixed_term += val * CDouble::from(dom.upper(col));
                         continue;
                     }
-                    issetppc = dom.is_binary(col) && ar_value[j] == 1.0;
+                    issetppc = binary && val.abs() == 1.0;
                     if !issetppc {
                         break;
                     }
-                    clique.push(CliqueVar::new(col, 1));
+                    if val < 0.0 {
+                        num_comp += 1;
+                    }
                 }
                 if issetppc {
-                    let n = clique.len();
-                    self.add_clique(mip, &mut clique[..n], row_lower[i] == 1.0, i as i32);
-                    if self.dom.infeasible() {
-                        return;
+                    let rhs = (row_upper[i] - fixed_term + mip.feastol).floor().to_f64();
+                    if rhs == 1.0 - num_comp as f64 {
+                        let mut lhs = row_lower[i];
+                        if lhs > -INF {
+                            lhs = (lhs - fixed_term - mip.feastol).ceil().to_f64();
+                        }
+                        clique.clear();
+                        for j in start..end {
+                            let col = ar_index[j];
+                            if dom.is_binary(col) {
+                                clique.push(CliqueVar::new(col, (ar_value[j] > 0.0) as i32));
+                            }
+                        }
+                        if clique.len() >= 2 {
+                            self.add_clique(mip, &mut clique, rhs == lhs, row);
+                            if self.dom.infeasible() {
+                                return;
+                            }
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
             if !transform_rows || self.t().is_full() {
@@ -2090,20 +2534,12 @@ impl Ctx {
                 if dom.lower(inds[i]) == -INF {
                     return;
                 }
-                if HIGHS_1_15 {
-                    minact += vals[i] * dom.lower(inds[i]);
-                } else {
-                    minact += vals[i] * CDouble::from(dom.lower(inds[i]));
-                }
+                minact += vals[i] * CDouble::from(dom.lower(inds[i]));
             } else {
                 if dom.upper(inds[i]) == INF {
                     return;
                 }
-                if HIGHS_1_15 {
-                    minact += vals[i] * dom.upper(inds[i]);
-                } else {
-                    minact += vals[i] * CDouble::from(dom.upper(inds[i]));
-                }
+                minact += vals[i] * CDouble::from(dom.upper(inds[i]));
             }
         }
         if rhs - minact < 0.0 {
@@ -2115,27 +2551,15 @@ impl Ctx {
                 continue;
             }
             let implied_bound = (rhs - minact) / vals[i];
-            if HIGHS_1_15 {
-                let mut bound_val = implied_bound.to_f64();
-                if vals[i] > 0.0 {
-                    bound_val = (bound_val + dom.lower(inds[i]) + dom.feastol).floor();
-                    dom.change_bound(UPPER, inds[i], bound_val, REASON_UNKNOWN, 0);
-                } else {
-                    bound_val = (bound_val + dom.upper(inds[i]) - dom.feastol).ceil();
-                    dom.change_bound(LOWER, inds[i], bound_val, REASON_UNKNOWN, 0);
-                }
+            // a tolerance of at least epsilon / |coefficient|, as the row may
+            // have been scaled down a lot
+            let bound_tol = max2(dom.feastol, mip.epsilon / vals[i].abs());
+            if vals[i] > 0.0 {
+                let bound_val = (implied_bound + dom.lower(inds[i]) + bound_tol).to_f64().floor();
+                dom.change_bound(UPPER, inds[i], bound_val, REASON_UNKNOWN, 0);
             } else {
-                // PR #3223 (#2874 problem 4): a tolerance of at least
-                // epsilon / |coefficient|, as the row may have been scaled
-                // down a lot
-                let bound_tol = max2(dom.feastol, mip.epsilon / vals[i].abs());
-                if vals[i] > 0.0 {
-                    let bound_val = (implied_bound + dom.lower(inds[i]) + bound_tol).to_f64().floor();
-                    dom.change_bound(UPPER, inds[i], bound_val, REASON_UNKNOWN, 0);
-                } else {
-                    let bound_val = (implied_bound + dom.upper(inds[i]) - bound_tol).to_f64().ceil();
-                    dom.change_bound(LOWER, inds[i], bound_val, REASON_UNKNOWN, 0);
-                }
+                let bound_val = (implied_bound + dom.upper(inds[i]) - bound_tol).to_f64().ceil();
+                dom.change_bound(LOWER, inds[i], bound_val, REASON_UNKNOWN, 0);
             }
             if dom.infeasible() {
                 return;
@@ -2159,11 +2583,8 @@ impl Ctx {
                         continue;
                     }
                     if vals[pj] > 0.0 {
-                        let mut implcolub = if HIGHS_1_15 {
-                            (implied_activity + vals[pj] * dom.lower(col)).to_f64() / vals[pj]
-                        } else {
-                            ((implied_activity + vals[pj] * CDouble::from(dom.lower(col))) / vals[pj]).to_f64()
-                        };
+                        let mut implcolub =
+                            ((implied_activity + vals[pj] * CDouble::from(dom.lower(col))) / vals[pj]).to_f64();
                         if dom.is_integral(col) {
                             implcolub = (implcolub + mip.feastol).floor();
                         }
@@ -2182,11 +2603,8 @@ impl Ctx {
                             mip.add_vub(col, bincol, coef, constant);
                         }
                     } else {
-                        let mut implcollb = if HIGHS_1_15 {
-                            (implied_activity + vals[pj] * dom.upper(col)).to_f64() / vals[pj]
-                        } else {
-                            ((implied_activity + vals[pj] * CDouble::from(dom.upper(col))) / vals[pj]).to_f64()
-                        };
+                        let mut implcollb =
+                            ((implied_activity + vals[pj] * CDouble::from(dom.upper(col))) / vals[pj]).to_f64();
                         if dom.is_integral(col) {
                             implcollb = (implcollb - mip.feastol).ceil();
                         }
@@ -2294,11 +2712,12 @@ impl Ctx {
     }
 }
 
-/// The rows of extractCliques: mipdata's row-wise matrix (num_row + 1
-/// starts) and the model's row bounds, up to the first row that is not an
-/// original row
+/// The rows of extractCliques (`rows`: those that are not cuts): mipdata's
+/// row-wise matrix (num_row + 1 starts) and the model's row bounds
 #[repr(C)]
 pub struct CRows {
+    pub rows: *const i32,
+    pub num_rows: i32,
     pub num_row: i32,
     pub ar_start: *const i32,
     pub ar_index: *const i32,
@@ -2311,9 +2730,11 @@ pub struct CRows {
 impl CRows {
     /// # Safety
     /// the pointers valid for their lengths
-    unsafe fn slices(&self) -> (&[i32], &[i32], &[f64], &[f64], &[f64]) {
+    #[allow(clippy::type_complexity)]
+    unsafe fn slices(&self) -> (&[i32], &[i32], &[i32], &[f64], &[f64], &[f64]) {
         use crate::ffi::sl;
         (
+            sl(self.rows, self.num_rows),
             sl(self.ar_start, self.num_row + 1),
             sl(self.ar_index, self.num_nz),
             sl(self.ar_value, self.num_nz),
@@ -2431,7 +2852,7 @@ impl Ctx {
                     continue;
                 }
                 if nremoved != 0 {
-                    self.t().do_add_clique(&clique, false, -1);
+                    self.t().do_add_clique(&clique, false, -1, false);
                 }
             }
         }
@@ -2446,8 +2867,8 @@ mod tests {
     fn add_find_remove() {
         let v = CliqueVar::new;
         let mut t = CliqueTable::new(6);
-        t.do_add_clique(&[v(0, 1), v(1, 1), v(2, 0)], false, IINF);
-        t.do_add_clique(&[v(3, 1), v(4, 1)], true, 7);
+        t.do_add_clique(&[v(0, 1), v(1, 1), v(2, 0)], false, IINF, true);
+        t.do_add_clique(&[v(3, 1), v(4, 1)], true, 7, true);
         assert_eq!(t.num_cliques_total(), 2);
         assert_eq!(t.num_entries, 5);
         assert!(t.have_common_clique(v(0, 1), v(2, 0)));
@@ -2455,15 +2876,32 @@ mod tests {
         assert!(t.have_common_clique(v(4, 1), v(3, 1)));
         assert_eq!(t.get_num_implications_val(0, true), 2);
         // a duplicate entry is reported infeasible, not stored
-        t.do_add_clique(&[v(5, 1), v(5, 1), v(0, 0)], false, IINF);
+        t.do_add_clique(&[v(5, 1), v(5, 1), v(0, 0)], false, IINF, true);
         assert_eq!(t.infeasvertexstack, vec![v(5, 1)]);
         let id = t.find_common_clique_id(v(3, 1), v(4, 1));
         t.remove_clique(id);
         assert_eq!(t.deletedrows, vec![7]);
         assert!(!t.have_common_clique(v(3, 1), v(4, 1)));
         // the freed slot is reused
-        t.do_add_clique(&[v(3, 0), v(4, 0)], false, IINF);
+        t.do_add_clique(&[v(3, 0), v(4, 0)], false, IINF, true);
         assert_eq!(t.find_common_clique_id(v(3, 0), v(4, 0)), id);
         assert_eq!(t.num_cliques_total(), 3);
+    }
+
+    /// Several cliques of size two on one edge: each is found until the last
+    /// is removed, whichever goes first
+    #[test]
+    fn size_two_cliques_on_one_edge() {
+        let v = CliqueVar::new;
+        for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+            let mut t = CliqueTable::new(3);
+            let ids: Vec<i32> =
+                (0..3).map(|k| t.do_add_clique(&[v(k % 2, 1), v(1 - k % 2, 1)], false, IINF, true)).collect();
+            for k in order {
+                assert!(t.have_common_clique(v(0, 1), v(1, 1)));
+                t.remove_clique(ids[k]);
+            }
+            assert!(!t.have_common_clique(v(0, 1), v(1, 1)));
+        }
     }
 }

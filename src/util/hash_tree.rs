@@ -6,7 +6,6 @@
 //! `HighsHashTree<K>` (value `()`).
 
 use super::hash::{log2i64, HighsHash};
-use crate::mip::domain::HIGHS_1_15;
 
 const BITS_PER_LEVEL: u32 = 6;
 // Up to depth 9 get_hash_chunks16 shifts right by a non-negative amount.
@@ -472,6 +471,35 @@ fn find_recurse<'a, K: HighsHash, V>(
     }
 }
 
+/// find_recurse, for changing the value
+fn find_mut_recurse<'a, K: HighsHash, V>(
+    mut node: &'a mut Node<K, V>,
+    hash: u64,
+    mut hash_pos: u32,
+    key: &K,
+) -> Option<&'a mut V> {
+    loop {
+        match node {
+            Node::Empty => return None,
+            Node::List(list) => return list.iter_mut().find(|e| e.0 == *key).map(|e| &mut e.1),
+            Node::Leaf(leaf) => {
+                return match leaf.find_entry(hash, hash_pos, key) {
+                    Some(i) => Some(&mut leaf.entries[i].1),
+                    None => None,
+                }
+            }
+            Node::Branch(branch) => {
+                let chunk = get_hash_chunk(hash, hash_pos);
+                if !test(branch.occupation, chunk) {
+                    return None;
+                }
+                node = &mut branch.children[num_set_until(branch.occupation, chunk) - 1];
+                hash_pos += 1;
+            }
+        }
+    }
+}
+
 /// Matches the runs of equal leading chunks of two leaves.
 fn find_common_leaves<'a, K: HighsHash, V>(
     leaf1: &'a InnerLeaf<K, V>,
@@ -509,31 +537,15 @@ fn find_common_leaves<'a, K: HighsHash, V>(
                     break;
                 }
             } else {
-                // the entries of the same hash in either leaf, in any order:
-                // 1.15.1 compares them pairwise and can miss the common one
-                // (HiGHS PR #3327)
-                if !HIGHS_1_15 {
-                    let hash = leaf1.hashes[i];
-                    let run = |leaf: &InnerLeaf<K, V>, s: usize| s + leaf.hashes[s..].iter().take_while(|&&h| h == hash).count();
-                    let (ei, ej) = (run(leaf1, i), run(leaf2, j));
-                    if let Some(e) = leaf1.entries[i..ei].iter().find(|e1| leaf2.entries[j..ej].iter().any(|e2| e1.0 == e2.0)) {
-                        return Some(e);
-                    }
-                    (i, j) = (ei, ej);
-                    if run_ends(leaf1, i) || run_ends(leaf2, j) {
-                        break;
-                    }
-                    continue;
+                // the entries of the same hash in either leaf, in any order
+                let hash = leaf1.hashes[i];
+                let run = |leaf: &InnerLeaf<K, V>, s: usize| s + leaf.hashes[s..].iter().take_while(|&&h| h == hash).count();
+                let (ei, ej) = (run(leaf1, i), run(leaf2, j));
+                if let Some(e) = leaf1.entries[i..ei].iter().find(|e1| leaf2.entries[j..ej].iter().any(|e2| e1.0 == e2.0)) {
+                    return Some(e);
                 }
-                if leaf1.entries[i].0 == leaf2.entries[j].0 {
-                    return Some(&leaf1.entries[i]);
-                }
-                i += 1;
-                if run_ends(leaf1, i) {
-                    break;
-                }
-                j += 1;
-                if run_ends(leaf2, j) {
+                (i, j) = (ei, ej);
+                if run_ends(leaf1, i) || run_ends(leaf2, j) {
                     break;
                 }
             }
@@ -668,6 +680,10 @@ impl<K: HighsHash, V> HighsHashTree<K, V> {
 
     pub fn find(&self, key: &K) -> Option<&V> {
         find_recurse(&self.root, compute_hash(key), 0, key)
+    }
+
+    pub fn find_mut(&mut self, key: &K) -> Option<&mut V> {
+        find_mut_recurse(&mut self.root, compute_hash(key), 0, key)
     }
 
     /// Some entry present in both trees, the same one as the C++ finds.

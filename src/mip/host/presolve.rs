@@ -344,7 +344,6 @@ extern "C" fn h_domain_bounds(c: *mut c_void, lower: *mut CSlice<f64>, upper: *m
 
 extern "C" fn h_mip_finish_presolve(c: *mut c_void, nnz: i32) {
     let d = msx(c).d();
-    d.cliquetable.in_presolve = false;
     d.cliquetable.set_max_entries(nnz);
     let (cp, cfp) = (d.get_cut_pool() as *mut super::pools::CutPoolS, d.get_conflict_pool() as *mut super::pools::ConflictPoolS);
     // SAFETY: the solver's pools

@@ -159,7 +159,7 @@ impl Presolve<'_> {
     }
 
     /// The enumeration of enumerateSolutions, between prepareProbing and
-    /// finaliseProbing; infeasibility (profiling stopped) is an error
+    /// finaliseProbing; infeasibility is an error
     pub(crate) fn enumeration_loop(&mut self) -> R {
         let env = self.host.mip_env();
         // SAFETY: the view of the global domain, valid during the loop (no
@@ -184,11 +184,6 @@ impl Presolve<'_> {
             let dom = d.dom();
             vars.iter().copied().find(|&v| !dom.is_fixed(v as usize)).unwrap_or(-1)
         };
-        let infeasible = |p: &Self| -> R {
-            p.host.profiling(false, 1);
-            Err(Stop::PrimalInfeasible)
-        };
-
         let mut num_fails = 0;
         for r in &rows {
             let row = r.row;
@@ -290,7 +285,7 @@ impl Presolve<'_> {
             }
 
             if num_solutions == 0 {
-                return infeasible(self);
+                return Err(Stop::PrimalInfeasible);
             }
 
             let old_num_changed_cols = d.dom().changed_cols().len();
@@ -308,7 +303,7 @@ impl Presolve<'_> {
                 let mut clique: Vec<CliqueVar> = vars.iter().map(|&v| CliqueVar::new(v, val)).collect();
                 add_clique(self, &mut clique, min_num_active_cols == max_num_active_cols);
                 if d.infeasible() {
-                    return infeasible(self);
+                    return Err(Stop::PrimalInfeasible);
                 }
             }
 
@@ -317,13 +312,13 @@ impl Presolve<'_> {
                 if worst_case_lower[c] > d.dom().col_lower[c] {
                     d.change_bound(DomChg { boundval: worst_case_lower[c], column: col, boundtype: LOWER }, Reason::UNSPECIFIED);
                     if d.infeasible() {
-                        return infeasible(self);
+                        return Err(Stop::PrimalInfeasible);
                     }
                 }
                 if worst_case_upper[c] < d.dom().col_upper[c] {
                     d.change_bound(DomChg { boundval: worst_case_upper[c], column: col, boundtype: UPPER }, Reason::UNSPECIFIED);
                     if d.infeasible() {
-                        return infeasible(self);
+                        return Err(Stop::PrimalInfeasible);
                     }
                 }
                 worst_case_lower[c] = INF;
@@ -345,7 +340,7 @@ impl Presolve<'_> {
                     let mut clique = [CliqueVar::new(vars[i], 0), CliqueVar::new(vars[ii], val2)];
                     add_clique(self, &mut clique, true);
                     if d.infeasible() {
-                        return infeasible(self);
+                        return Err(Stop::PrimalInfeasible);
                     }
                 }
             }
