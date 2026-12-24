@@ -1016,7 +1016,7 @@ thread 1.35-1.39 [0.98, 1.92] (solve order; B&B path), two threads 0.79-0.81.
 Mexi, Serrano, Berthold, Gleixner and Nordström (arXiv:2410.15110,
 INFORMS JoC 2025; on by default in SCIP 10) learn linear constraints
 instead of bound disjunctions. Implemented as `mip_conflict_linear`
-(branch `conflict-lin`, 2043f3b, ~230 lines in mip/conflict.rs): from the
+(c502896, ~230 lines in mip/conflict.rs): from the
 row that detected the infeasibility, or the LP's dual proof, resolve the
 latest bound change the row needs with the linear row that propagated it
 (model row, cut, objective cutoff row, conflict of binaries), applying
@@ -1414,7 +1414,7 @@ on arm64 the instruction saving does not show in time. Not kept.
 
 ## Factor solves by call site and kernel (2026-10-24)
 
-Main 3d10eed, one thread, 120 s, `mip_rel_gap = 0.01`, samply at 1 kHz,
+Main of 2026-10-24, one thread, 120 s, `mip_rel_gap = 0.01`, samply at 1 kHz,
 stacks expanded through inlining (share of all samples):
 
 | | P1 | P2 | P3 | P5 | P4 |
@@ -1457,7 +1457,7 @@ Tried, not kept:
 What refactorizes, and why. This was measured with temporary counters on
 every factor build, keyed by the trigger, and with timers on the dual
 simplex's iterations, rebuilds and whole solves (1 thread, 1% gap, 120 s,
-main at 0ff794e):
+main of 2026-10-24):
 
 | model | nodes | LP solves | LP time | refactors | refactor time | of which cut changes | node-basis restores | in-solve: synthetic clock / numerical / other |
 |---|---|---|---|---|---|---|---|---|
@@ -1494,7 +1494,7 @@ solve 22.9 s. A sampled profile of the LP solves shows two items:
   models of the private suite. The check cost 3-5% of the LP time on the private-suite
   models, neos17, neos-911970 and nu25-pr12.
 
-Lever tried (branch refactor-check-skip, commit f35b10d): a check that
+Lever tried (5bd271e): a check that
 passes covers the next 50 updates of the same factor, and a new factor
 is checked again.
 - Local runs: the same nodes, LP iterations and objective as main on the
@@ -1650,7 +1650,7 @@ Experiments (paths change):
   instructions. (Devex for the LNS LPs was rejected earlier: twice the
   instructions on the hardest model.)
 - (b) weights kept at every size (`simplex_dse_exact_init_max_rows` = 0 in
-  the MIP; branch dse, 25ee6cc). Locally, instructions to finish, 1 thread:
+  the MIP; a branch, not kept). Locally, instructions to finish, 1 thread:
   P13 0.77, P11 0.73, P7
   0.65, P6 1.01, neos-911970 1.09, pk1 0.91, air05
   0.93, neos17 1.06, nu25-pr12 0.64, mzzv11 0.96 (geometric mean 0.86).
@@ -1937,8 +1937,8 @@ both behind an environment variable on a branch (not merged):
   M1, instruction clock) 1.02 [0.90, 1.17]. Too little for what it
   gives up.
 
-**Not kept: a sparse Cholesky for IPX's linear systems** (branch
-`exp/ipx-cholesky`). On the private-suite root LPs IPX's interior point
+**Not kept: a sparse Cholesky for IPX's linear systems** (a
+branch, not kept). On the private-suite root LPs IPX's interior point
 iterations take 50-80 ms each (3.1 s of 3.45 s on
 P5; the crossover takes 0.35 s). The normal matrix
 has a sparse factor (minimum degree: 0.9-1.1 M entries for 25-29k rows),

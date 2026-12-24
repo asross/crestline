@@ -61,6 +61,9 @@ all solvers back to back (the order rotating), so they see the same CPU.
 
 ## Running
 
+(Runs on the private suite quoted by number here and in performance.md were
+deleted from GitHub on 2026-12-24, as were the branches of rejected ideas.)
+
 Actions, bench-std, "Run workflow": suite, solvers (`crest,highs,scip`),
 time limit (300 s), threads (1), archs (`x64,arm64`), shards per arch (32),
 crest ref, instance globs, options. Or push a branch `bench-std-run/*`
@@ -168,7 +171,7 @@ model.mps` (a private one stays local), then shrink it with
         --highs path/to/highs --sources random:200 --tmp /tmp/fuzz
     python3 bench/fuzz.py report out.jsonl
 
-**First campaign** (2026-11-02, crest main f2620a9; runs 41351599623
+**First campaign** (2026-11-02, crest main of that day; runs 41351599623
 on x64 and local runs on arm64):
 
 | source | models | crest solves | crest flagged | of which crest-only |
@@ -192,7 +195,7 @@ optimum 0. That one is MIPLIB's: it lists no solution, SCIP 10 proves a
 bound of 3446 in 30 min, and "optimal 0" (HiGHS and crest with presolve
 off) uses a binary at 1 - 2.75e-10 in a row with a 1e10 big-M.
 
-**Second campaign** (2026-11-24, crest main 31d56b6, run 45335365736 on
+**Second campaign** (2026-11-24, crest main ca9532c, run 45335365736 on
 x64). The workflow takes the latest HiGHS release, by now 1.16.0, for the
 twin and for `check/instances`, so a flag that crest shares with HiGHS
 1.15.1 but not with 1.16.0 now counts as crest-only.
@@ -247,7 +250,7 @@ Triage:
 
 ## Baseline
 
-2026-10-16, crest `bench-std` (main 48f6190 + this harness), HiGHS 1.15.1
+2026-10-16, crest `bench-std` (main 526c9c3 + this harness), HiGHS 1.15.1
 release, SCIP 10.0 (pyscipopt 6.3); 1 thread, 300 s; GitHub runners:
 arm64 Neoverse-N2, x64 a mix of AMD EPYC 7763/9V45/9V74 and Intel Xeon
 8370C/6973P (all solvers of an instance on the same one). Runs
@@ -428,7 +431,7 @@ even), triptim1's root LP twice HiGHS's (below).
   HiGHS 1 node at all four; neos-960392 1 node for both everywhere.
   Seed 0 is crest's unlucky seed on both, not a port bug. A second root
   RENS when the first improved the incumbent without closing the gap
-  (commit b2fb968, branch rens-retry): on decomp2 (M1, seeds 0-7) it
+  (a branch, not kept): on decomp2 (M1, seeds 0-7) it
   fires at seeds 0, 1, 5 and finds only one more unit each (-142 ->
   -143, -138 -> -139, -135 -> -136); seeds 0 and 5 then solve faster
   (198G -> 38G, 183G -> 77G instructions) on a changed path, seed 1
@@ -443,8 +446,8 @@ even), triptim1's root LP twice HiGHS's (below).
   cut loop; generators without orbitopes then change the root path
   (neos-960392 at 1 thread: 151G instructions and 18770 LP iterations
   against 99G and 10921 with `mip_symmetry_static_orbitopes` off).
-  Using the early symmetries only when orbitopes were found (commit
-  22dfcff, branch early-sym-orbitopes): neos-960392 117G (the detection
+  Using the early symmetries only when orbitopes were found (a
+  branch, not kept): neos-960392 117G (the detection
   is still paid), 15.3 -> 11.9 s (arm64), neos-933966 unchanged (1
   node), neos-950242 unchanged (the same path with the option on or off
   at seed 0). But the early generators are what three of PR #61's wins
@@ -530,7 +533,7 @@ even), triptim1's root LP twice HiGHS's (below).
   re-solve it scaled past some multiple of the rows in iterations, to win
   back uccase12 (MIPLIB 1 thread 23 -> 161 s with unscaled LPs; 2
   threads 13 -> 103 s locally). Its in-MIP root LP iterations per
-  presolved row (main 2c6c50e, M1, 1 thread), unscaled against scaled:
+  presolved row (main bf9da11, M1, 1 thread), unscaled against scaled:
   uccase12 1.61 against 0.35 (142k iterations, 88k rows). But the
   private suite's models reach 0.41-1.01 unscaled (0.63-0.73 where
   there are many tiny coefficients), and other MIPLIB models go
