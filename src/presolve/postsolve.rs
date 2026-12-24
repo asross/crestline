@@ -11,6 +11,7 @@
 
 use crate::util::fma::ClangFma;
 
+use crate::mip::domain::HIGHS_1_15;
 use crate::util::cdouble::CDouble;
 use crate::util::printf::{sprintf, Arg};
 use std::mem::size_of;
@@ -966,12 +967,14 @@ impl DuplicateColumn {
         sol.col_value[dup] = f64::from((CDouble::from(merge_val) - sol.col_value[col]) / self.col_scale);
 
         let mut recompute_col = false;
+        let mut dup_at_upper = false;
         if basis.valid {
             basis.col_status[dup] = NONBASIC;
         }
         if sol.col_value[dup] > self.duplicate_col_upper {
             sol.col_value[dup] = self.duplicate_col_upper;
             recompute_col = true;
+            dup_at_upper = true;
             if basis.valid {
                 basis.col_status[dup] = UPPER;
             }
@@ -990,7 +993,13 @@ impl DuplicateColumn {
             // mergeVal - colScale * y, fused by clang
             sol.col_value[col] = (-self.col_scale).mul_add_c(sol.col_value[dup], merge_val);
             if self.duplicate_col_integral == 0 && self.col_integral != 0 {
-                sol.col_value[col] = (sol.col_value[col] - tol.mip_feasibility).ceil();
+                // away from the bound the duplicate column is at: rounded the
+                // other way it leaves its bounds (HiGHS PR #3285)
+                sol.col_value[col] = if HIGHS_1_15 || dup_at_upper == (self.col_scale > 0.0) {
+                    (sol.col_value[col] - tol.mip_feasibility).ceil()
+                } else {
+                    (sol.col_value[col] + tol.mip_feasibility).floor()
+                };
                 sol.col_value[dup] = f64::from((CDouble::from(merge_val) - sol.col_value[col]) / self.col_scale);
             }
         } else if basis.valid {

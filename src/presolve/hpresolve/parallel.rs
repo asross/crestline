@@ -57,6 +57,11 @@ impl Buckets {
 }
 
 impl Presolve<'_> {
+    /// The number of columns of a row with no other entry
+    fn num_singletons(&self, row: i32) -> i32 {
+        row_iter!(self, row).filter(|&(c, _)| self.colsize[c as usize] == 1).count() as i32
+    }
+
     pub(crate) fn detect_parallel_rows_and_cols(&mut self) -> R {
         let logging_on = self.analysis.logging_on;
         if logging_on {
@@ -415,15 +420,19 @@ impl Presolve<'_> {
             if self.row_deleted[iu] != 0 {
                 continue;
             }
-            if self.rowsize[iu] <= 1 || (self.rowsize[iu] == 2 && self.is_equation(i)) {
+            let singletons_only = !HIGHS_1_15 && self.rowsize[iu] == self.num_singletons(i);
+            if self.rowsize[iu] <= 1 || (self.rowsize[iu] == 2 && self.is_equation(i)) || singletons_only {
                 self.row_presolve(i)?;
                 continue;
             }
             let h = row_hashes[iu];
-            let group: &[i32] = buckets.groups.get(&h).map_or(&[], |g| g.as_slice());
+            // (a copy: a candidate that changes leaves the bucket)
+            let group: Vec<i32> = buckets.groups.get(&h).cloned().unwrap_or_default();
+            let mut num_erased = 0;
             let mut last: Option<usize> = None;
-            let get_num_singletons = |m: &Vec<i32>, row: i32| m[row as usize];
-            let num_singleton = get_num_singletons(&num_row_singletons, i);
+            let get_num_singletons =
+                |s: &Self, m: &Vec<i32>, row: i32| if HIGHS_1_15 { m[row as usize] } else { s.num_singletons(row) };
+            let mut num_singleton = get_num_singletons(self, &num_row_singletons, i);
             if lp_basis && num_singleton != 0 {
                 continue;
             }
@@ -432,9 +441,12 @@ impl Presolve<'_> {
                 self.store_row(i);
             }
             for (k, &cand) in group.iter().enumerate() {
-                last = Some(k);
+                last = Some(k - num_erased);
                 let cu = cand as usize;
-                let num_singleton_candidate = get_num_singletons(&num_row_singletons, cand);
+                if !HIGHS_1_15 && self.row_deleted[cu] != 0 {
+                    continue;
+                }
+                let num_singleton_candidate = get_num_singletons(self, &num_row_singletons, cand);
                 if lp_basis && num_singleton_candidate != 0 {
                     continue;
                 }
@@ -476,6 +488,13 @@ impl Presolve<'_> {
 
                 if num_singleton == 0 && num_singleton_candidate == 0 {
                     let feastol = self.primal_feastol;
+                    // the implied row dual bounds may no longer hold; reset
+                    // before the row dual bounds are swapped below, which
+                    // accounts for the explicit ones only (HiGHS PR #3786)
+                    if !HIGHS_1_15 {
+                        self.reset_row_dual_implied_bounds(i, -1);
+                        self.reset_row_dual_implied_bounds(cand, -1);
+                    }
                     let mut row_lower_tightened = false;
                     let mut row_upper_tightened = false;
                     let (mut new_upper, mut new_lower) = if row_scale > 0.0 {
@@ -487,7 +506,10 @@ impl Presolve<'_> {
                         if new_upper < self.row_lower[cu] - feastol {
                             return Err(Stop::PrimalInfeasible);
                         }
-                        if new_upper <= self.row_lower[cu] + feastol {
+                        // (1.15.1 also moved a side within the tolerance to
+                        // the other one, which made an equation of the rows'
+                        // small range: HiGHS PR #3520)
+                        if new_upper <= self.row_lower[cu] + if HIGHS_1_15 { feastol } else { 0.0 } {
                             new_upper = self.row_lower[cu];
                         }
                         if new_upper < self.row_upper[cu] {
@@ -508,7 +530,7 @@ impl Presolve<'_> {
                         if new_lower > self.row_upper[cu] + feastol {
                             return Err(Stop::PrimalInfeasible);
                         }
-                        if new_lower >= self.row_upper[cu] - feastol {
+                        if new_lower >= self.row_upper[cu] - if HIGHS_1_15 { feastol } else { 0.0 } {
                             new_lower = self.row_upper[cu];
                         }
                         if new_lower > self.row_lower[cu] {
@@ -525,7 +547,9 @@ impl Presolve<'_> {
                             self.row_lower[cu] = new_lower;
                         }
                     }
-                    self.reset_row_dual_implied_bounds(cand, -1);
+                    if HIGHS_1_15 {
+                        self.reset_row_dual_implied_bounds(cand, -1);
+                    }
                     self.ps.duplicate_row(cand, row_upper_tightened, row_lower_tightened, i, row_scale);
                     del_row = i;
                     self.mark_row_deleted(i);
@@ -539,15 +563,42 @@ impl Presolve<'_> {
                     let rowvector: Vec<(i32, f64)> = stored_row!(self).collect();
                     self.equality_row_addition(i, cand, -row_scale, &rowvector)?;
                     del_row = cand;
+                    // The addition presolves the candidate, which can change
+                    // or delete row i too and stores other rows: 1.15.1 went
+                    // on comparing with the entries of whatever row was
+                    // stored last (HiGHS PR #3367)
+                    if !HIGHS_1_15 {
+                        buckets.erase(h, k - num_erased);
+                        num_erased += 1;
+                        last = if k + 1 < group.len() { Some(k + 1 - num_erased) } else { None };
+                        if self.row_deleted[iu] != 0 {
+                            break;
+                        }
+                        num_singleton = self.num_singletons(i);
+                        if self.rowsize[iu] == num_singleton {
+                            break;
+                        }
+                        self.store_row(i);
+                    }
                 } else if self.is_equation(cand) {
                     let rowvector: Vec<(i32, f64)> = row_iter!(self, cand).collect();
                     let scale = -row_max[iu].0 / row_max[cu].0;
                     self.equality_row_addition(cand, i, scale, &rowvector)?;
                     del_row = i;
+                    if !HIGHS_1_15 {
+                        break;
+                    }
                 }
             }
 
-            if del_row != -1 {
+            if !HIGHS_1_15 {
+                if del_row != i && self.row_deleted[iu] == 0 && self.rowsize[iu] != self.num_singletons(i) {
+                    buckets.emplace_hint(h, last, i);
+                }
+                if del_row != -1 {
+                    self.check_limits()?;
+                }
+            } else if del_row != -1 {
                 if del_row != i {
                     if let Some(k) = last {
                         buckets.erase(h, k);

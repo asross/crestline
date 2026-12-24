@@ -373,6 +373,15 @@ pub unsafe extern "C" fn highs_rs_clique_cleanup_fixed(t: *mut CliqueTable, dom:
     Ctx::new(t, *dom).cleanup_fixed();
 }
 
+/// fixSubstitutedCols(globaldom)
+///
+/// # Safety
+/// live table, valid pointers
+#[no_mangle]
+pub unsafe extern "C" fn highs_rs_clique_fix_substituted(t: *mut CliqueTable, dom: *const CDom) {
+    Ctx::new(t, *dom).fix_substituted_cols();
+}
+
 /// runCliqueMerging(globaldomain)
 ///
 /// # Safety

@@ -266,7 +266,7 @@ extern "C" fn h_set_lifting(_: *mut c_void, _: bool) {
 extern "C" fn h_lifting_opps(_: *mut c_void, _: *mut CSlice<LiftOpp>) {
     unreachable!("MIP presolve only")
 }
-extern "C" fn h_finalise_begin(_: *mut c_void, _: bool, _: *mut CSlice<i32>, _: *mut CSlice<i32>) {
+extern "C" fn h_finalise_begin(_: *mut c_void, _: bool, _: *mut CSlice<i32>, _: *mut CSlice<i32>) -> bool {
     unreachable!("MIP presolve only")
 }
 extern "C" fn h_domain_bounds(_: *mut c_void, _: *mut CSlice<f64>, _: *mut CSlice<f64>) {

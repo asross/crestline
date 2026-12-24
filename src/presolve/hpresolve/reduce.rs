@@ -6,6 +6,14 @@ use super::*;
 use crate::mip::cuts::sort::pdqsort;
 use crate::util::hash::HighsHash;
 
+/// Whether scaling by `scale` is exact. By another factor the scaled bounds
+/// and coefficients are rounded, so the terms of the activities have to be
+/// taken out before and added again after it: 1.15.1 scaled the sums, and a
+/// term removed later left a remainder (HiGHS PR #3883)
+fn is_power_of_two(scale: f64) -> bool {
+    scale.abs().to_bits() & ((1 << 52) - 1) == 0
+}
+
 impl Presolve<'_> {
     pub(crate) fn transform_column(&mut self, col: i32, scale: f64, constant: f64) -> R {
         let c = col as usize;
@@ -45,7 +53,14 @@ impl Presolve<'_> {
             }
         }
 
-        self.implied_dual_row_bounds.sum_scaled(col, scale);
+        let exact = HIGHS_1_15 || is_power_of_two(scale);
+        if exact {
+            self.implied_dual_row_bounds.sum_scaled(col, scale);
+        } else {
+            for (row, v) in col_iter!(self, col) {
+                self.implied_row_bounds.remove(row, col, v, &rb!(self));
+            }
+        }
 
         let bound_scale = 1.0 / scale;
         self.col_lower[c] *= bound_scale;
@@ -83,6 +98,13 @@ impl Presolve<'_> {
             }
             p = self.a_next[pu];
         }
+        if !exact {
+            self.implied_dual_row_bounds.clear_sum(col);
+            for (row, v) in col_iter!(self, col) {
+                self.implied_dual_row_bounds.add(col, row, v, &db!(self));
+                self.implied_row_bounds.add(row, col, v, &rb!(self));
+            }
+        }
 
         if self.integrality[c] != CONTINUOUS {
             self.change_col_bounds(col, self.col_lower[c], self.col_upper[c])?;
@@ -93,6 +115,12 @@ impl Presolve<'_> {
 
     pub(crate) fn scale_stored_row(&mut self, row: i32, scale: f64, integral: bool) {
         let r = row as usize;
+        let exact = HIGHS_1_15 || is_power_of_two(scale);
+        if !exact {
+            for (col, v) in stored_row!(self) {
+                self.implied_dual_row_bounds.remove(col, row, v, &db!(self));
+            }
+        }
         self.row_upper[r] *= scale;
         self.row_lower[r] *= scale;
         self.impl_row_dual_lower[r] /= scale;
@@ -110,11 +138,13 @@ impl Presolve<'_> {
             let p = self.rowpositions[j];
             self.a_value[p as usize] *= scale;
             self.matrix_version += 1;
-            if self.a_value[p as usize].abs() <= self.opt.small_matrix_value {
+            if HIGHS_1_15 && self.a_value[p as usize].abs() <= self.opt.small_matrix_value {
                 self.unlink(p);
             }
         }
-        self.implied_row_bounds.sum_scaled(row, scale);
+        if exact {
+            self.implied_row_bounds.sum_scaled(row, scale);
+        }
         if scale < 0.0 {
             let (l, u) = (self.row_dual_lower[r], self.row_dual_upper[r]);
             self.row_dual_lower[r] = u;
@@ -128,6 +158,24 @@ impl Presolve<'_> {
             let (l, u) = (self.row_lower[r], self.row_upper[r]);
             self.row_lower[r] = u;
             self.row_upper[r] = l;
+        }
+        if HIGHS_1_15 {
+            return;
+        }
+        if !exact {
+            self.implied_row_bounds.clear_sum(row);
+            for (col, v) in stored_row!(self) {
+                self.implied_row_bounds.add(row, col, v, &rb!(self));
+                self.implied_dual_row_bounds.add(col, row, v, &db!(self));
+            }
+        }
+        // only once the row is scaled: an unlink takes the scaled terms out
+        // of the activities (HiGHS PR #3786)
+        for j in 0..n {
+            let p = self.rowpositions[j];
+            if self.a_value[p as usize].abs() <= self.opt.small_matrix_value {
+                self.unlink(p);
+            }
         }
     }
 
@@ -198,6 +246,18 @@ impl Presolve<'_> {
     /// scale * staycol
     pub(crate) fn substitute_cols(&mut self, substcol: i32, staycol: i32, offset: f64, scale: f64) {
         let sc = substcol as usize;
+        // an implied integer column that takes the place of an integer one
+        // is integer itself (HiGHS PR #3268): the rows that implied its
+        // integrality may do so no longer
+        let st = staycol as usize;
+        if !HIGHS_1_15 && scale != 0.0 && self.integrality[sc] == INTEGER && self.integrality[st] == IMPLICIT_INTEGER {
+            self.integrality[st] = INTEGER;
+            self.matrix_version += 1;
+            for (row, _) in col_iter!(self, staycol) {
+                self.rowsize_integer[row as usize] += 1;
+                self.rowsize_impl_int[row as usize] -= 1;
+            }
+        }
         let mut coliter = self.colhead[sc];
         while coliter != -1 {
             let cp = coliter as usize;
@@ -213,7 +273,11 @@ impl Presolve<'_> {
             if self.row_upper[cr] != INF {
                 self.row_upper[cr] = (-colval).mul_add_c(offset, self.row_upper[cr]);
             }
-            self.add_to_matrix(colrow, staycol, scale * colval);
+            // (scale 0 fixes the column at the offset: no entry, HiGHS PR
+            // #3714)
+            if HIGHS_1_15 || scale != 0.0 {
+                self.add_to_matrix(colrow, staycol, scale * colval);
+            }
             self.reinsert_equation(colrow);
         }
         if self.col_cost[sc] != 0.0 {
@@ -508,6 +572,10 @@ impl Presolve<'_> {
         }
         if self.row_lower[rr] != -INF {
             self.row_lower[rr] = (self.row_lower[rr] + CDouble::from(scale) * self.row_upper[sr]).to_f64();
+        }
+        // its size changed (HiGHS PR #3367)
+        if !HIGHS_1_15 {
+            self.reinsert_equation(removerow);
         }
         self.row_presolve(removerow)
     }
@@ -1000,6 +1068,11 @@ impl Presolve<'_> {
                     step = cmin(step, reducedcost[ci] / coefs[i]);
                 }
                 step = cmin(step, maxviolation / coverrhs);
+                // zero by rounding: the same cover again and again (HiGHS PR
+                // #3968)
+                if step <= 0.0 {
+                    break;
+                }
                 maxviolation -= step * coverrhs;
 
                 // only the cover members' reduced costs change, so only
