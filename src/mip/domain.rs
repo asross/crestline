@@ -791,6 +791,14 @@ fn max3(a: f64, b: f64, c: f64) -> f64 {
     max2(max2(a, b), c)
 }
 
+/// The term of a column in an activity, exact (HiGHS PR #3184: the
+/// updates after bound changes always were, so an activity that began with
+/// rounded terms drifted from its bounds; with bounds of 1e18 by far)
+#[inline(always)]
+fn exact_contribution(coef: f64, lb: f64, ub: f64, max: bool) -> CDouble {
+    CDouble::from(if (coef < 0.0) == max { lb } else { ub }) * coef
+}
+
 #[inline(always)]
 fn activity_contribution_min(coef: f64, lb: f64, ub: f64) -> f64 {
     if coef < 0.0 {
@@ -834,10 +842,9 @@ fn compute_delta(val: f64, oldbound: f64, newbound: f64, inf: f64, numinfs: &mut
     }
 }
 
-/// HiGHS 1.15.1's arithmetic in place of HiGHS PR #3223 (merged into
-/// `latest` 2026-10-20): coefficients below epsilon dropped outright, and
-/// several activity sums with rounded products (the cargo feature
-/// `highs_dual_proofs`, for the CI oracle)
+/// HiGHS 1.15.1's code, for the CI oracle (the cargo feature
+/// `highs_dual_proofs`), where crest has the fix of a later HiGHS PR, named
+/// at each place (docs/changes-from-highs.md, section 2), or its own
 pub(crate) const HIGHS_1_15: bool = cfg!(feature = "highs_dual_proofs");
 
 /// HighsDomain::termIsZero (PR #3223): a term val * x with x in [lb, ub]
@@ -911,8 +918,10 @@ impl<'a> Bounds<'a> {
                 };
                 if c == inf {
                     ninf += 1;
-                } else {
+                } else if HIGHS_1_15 {
                     act += c;
+                } else {
+                    act += exact_contribution(val, lb, ub, max);
                 }
             }
         } else {
@@ -926,8 +935,10 @@ impl<'a> Bounds<'a> {
                 };
                 if c == inf {
                     ninf += 1;
-                } else {
+                } else if HIGHS_1_15 {
                     act += c;
+                } else {
+                    act += exact_contribution(val, lb, ub, max);
                 }
             }
         }
@@ -1164,7 +1175,11 @@ impl<'a> Bounds<'a> {
                 if hopeless {
                     continue;
                 }
-                resact = activity - actcontribution;
+                resact = if HIGHS_1_15 {
+                    activity - actcontribution
+                } else {
+                    activity - exact_contribution(val, lb, ub, lower)
+                };
             }
 
             let bound_val = (rhs - resact) / val;
@@ -2237,7 +2252,7 @@ impl Ctx {
 
     /// setDomainChangeStack (branching = None) / setDomainChangeStack with
     /// branching positions
-    pub fn set_domain_change_stack(&mut self, stack: &[DomChg], branching: Option<&[i32]>) {
+    pub fn set_domain_change_stack(&mut self, stack: &[DomChg], branching: Option<&[i32]>, symmetry: bool) {
         {
             let mut d = self.dom();
             *d.infeasible = false;
@@ -2281,17 +2296,16 @@ impl Ctx {
                 return;
             }
 
-            // For redundant branching bound changes we need to be more
-            // careful due to symmetry handling. If these bound changes are
-            // redundant simply because the corresponding subtree was
-            // enumerated and hence the global bound updated, then we still
-            // need to keep their status as branching variables for computing
-            // correct stabilizers. They can, however, be safely dropped if
-            // they are either strictly redundant in the global domain, or if
-            // there is already a local bound change that makes the branching
-            // change redundant.
+            // With `symmetry` a redundant branching bound change keeps its
+            // status as a branching, for computing correct stabilizers.
+            // 1.15.1 dropped it if it is strictly redundant in the global
+            // domain, or if there is already a local bound change that makes
+            // it redundant: but that one may follow from an earlier entry
+            // that itself followed from this branching (the stack keeps
+            // each column's last change only), and then the symmetry
+            // handling saw no branching on the column (HiGHS PR #3357)
             let chg = stack[k];
-            {
+            if !symmetry {
                 let d = self.dom();
                 let c = chg.column as usize;
                 if chg.boundtype == LOWER {
@@ -2856,7 +2870,7 @@ pub mod ffi {
         nbranching: i32,
     ) {
         let branching = if branching.is_null() { None } else { Some(sl(branching, nbranching)) };
-        Ctx::new(d).set_domain_change_stack(sl(stack, len), branching);
+        Ctx::new(d).set_domain_change_stack(sl(stack, len), branching, false);
     }
 
     #[no_mangle]

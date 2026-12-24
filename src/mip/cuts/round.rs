@@ -22,6 +22,7 @@
 
 use crate::hvector::OwnedHVec;
 use crate::lp_data::lp_handle::LpHandle;
+use crate::mip::domain::HIGHS_1_15;
 use crate::util::fma::ClangFma;
 use crate::util::sparse_vector_sum::HighsSparseVectorSum;
 use std::ffi::c_void;
@@ -122,6 +123,8 @@ pub const K_SIMPLE_UB: u8 = 0;
 pub const K_SIMPLE_LB: u8 = 1;
 pub const K_VARIABLE_UB: u8 = 2;
 pub const K_VARIABLE_LB: u8 = 3;
+/// no transformed row of the path has used the column yet
+pub const K_UNUSED: u8 = 4;
 
 /// The per-column data of HighsTransformedLp, for the columns and then the
 /// row slacks, one cache line each. bound_dist = min(lb_dist, ub_dist), as
@@ -462,6 +465,11 @@ impl SepaRound {
             }
             if self.dom_infeasible() {
                 return;
+            }
+            // the cleanup may have tightened them (HiGHS PR #3985)
+            if !HIGHS_1_15 {
+                bestub = self.col_upper.at(c);
+                bestlb = self.col_lower.at(c);
             }
             let x = col_value[c];
             let d = &mut self.cols[c];

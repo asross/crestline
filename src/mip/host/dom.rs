@@ -17,6 +17,7 @@ use crate::mip::clique::CDom;
 use crate::mip::conflict::CConflict;
 use crate::mip::domain::poolprop_ffi as pp;
 use crate::mip::domain::{
+    HIGHS_1_15,
     self as dm, CBounds, CConfProp, CCutProp, CDomain, CSlice, ConfPropState, CutPropState, Ctx, DomChg, DomainVecs,
     PrevBound, Ptr, Reason, StdVec, LOWER, UPPER,
 };
@@ -454,9 +455,10 @@ impl DomS {
 
     /// setDomainChangeStack(stack[, branchingPositions])
     pub fn set_domain_change_stack(&mut self, stack: &[DomChg], branching: Option<&[i32]>) {
+        let symmetry = !HIGHS_1_15 && self.ms().d().sc.detect_symmetries;
         let v = self.view();
         // SAFETY: the domain's view
-        unsafe { Ctx::new(v).set_domain_change_stack(stack, branching) };
+        unsafe { Ctx::new(v).set_domain_change_stack(stack, branching, symmetry) };
     }
 
     pub fn backtrack_to_global(&mut self) {

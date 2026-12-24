@@ -7,13 +7,19 @@ use crate::mip::domain::{term_is_zero, HIGHS_1_15};
 use crate::util::cdouble::CDouble;
 
 impl SepaRound {
-    /// HighsImplications::cleanupVub(col, vubCol, vub, ub, ..., false)
+    /// HighsImplications::cleanupVub(col, vubCol, vub, ub, ..., false), and
+    /// a redundant bound (no tighter than the column's) is not used (HiGHS
+    /// PR #3177)
     fn cleanup_vub(&mut self, col: usize, ub: f64) {
         let vub = &mut self.vub[col];
         let maxub = CDouble::from(vub.max_value());
         let minub = CDouble::from(vub.min_value());
         if minub >= ub - self.feastol {
-            // redundant
+            if !HIGHS_1_15 {
+                let d = &mut self.cols[col];
+                d.vub_col = -1;
+                d.ub_dist = d.simple_ub_dist;
+            }
         } else if maxub > ub + self.epsilon {
             let newcoef = (ub - minub).to_f64();
             if vub.coef > 0.0 {
@@ -25,13 +31,17 @@ impl SepaRound {
         }
     }
 
-    /// HighsImplications::cleanupVlb(col, vlbCol, vlb, lb, ..., false)
+    /// HighsImplications::cleanupVlb, as cleanup_vub
     fn cleanup_vlb(&mut self, col: usize, lb: f64) {
         let vlb = &mut self.vlb[col];
         let maxlb = CDouble::from(vlb.max_value());
         let minlb = CDouble::from(vlb.min_value());
         if maxlb <= lb + self.feastol {
-            // redundant
+            if !HIGHS_1_15 {
+                let d = &mut self.cols[col];
+                d.vlb_col = -1;
+                d.lb_dist = d.simple_lb_dist;
+            }
         } else if minlb < lb - self.epsilon {
             let newcoef = (lb - maxlb).to_f64();
             if vlb.coef < 0.0 {
@@ -43,7 +53,24 @@ impl SepaRound {
         }
     }
 
-    /// HighsTransformedLp::transform
+    /// initMultiRowTransform (HiGHS PR #3179) for the columns of `rows`
+    /// and those of their variable bounds, which transform adds
+    pub fn forget_bound_types(&mut self, rows: &[(Vec<i32>, Vec<f64>)]) {
+        for &j in rows.iter().flat_map(|r| &r.0) {
+            let d = &mut self.cols[j as usize];
+            d.bound_type = K_UNUSED;
+            for v in [d.vub_col, d.vlb_col] {
+                if v != -1 {
+                    self.cols[v as usize].bound_type = K_UNUSED;
+                }
+            }
+        }
+    }
+
+    /// HighsTransformedLp::transform. With `same_bounds`, for several rows
+    /// that one untransform puts back, a column keeps the bound that an
+    /// earlier row used, unless this row relaxes it out (HiGHS PR #3179;
+    /// 1.15.1's path mixing did not, and its cuts could be invalid)
     #[allow(clippy::too_many_arguments)]
     pub fn transform(
         &mut self,
@@ -54,6 +81,7 @@ impl SepaRound {
         rhs: &mut f64,
         integers_positive: &mut bool,
         prefer_vbds: bool,
+        same_bounds: bool,
     ) -> bool {
         debug_assert!(self.vectorsum.nonzeroinds.is_empty());
         let mut tmp_rhs = CDouble::from(*rhs);
@@ -94,11 +122,30 @@ impl SepaRound {
             if d.vlb_col != -1 && self.vlb[col].min_value() < lb - feastol {
                 self.cleanup_vlb(col, lb);
             }
+            let d = self.cols[col];
 
             let old_bound_type = d.bound_type;
             let v = vals[i];
             let bt;
-            if d.integral {
+            if same_bounds && old_bound_type != K_UNUSED {
+                if d.integral
+                    && (ub - lb <= 1.5
+                        || d.bound_dist() != 0.0
+                        || d.simple_lb_dist == 0.0
+                        || d.simple_ub_dist == 0.0)
+                {
+                    i += 1;
+                    continue;
+                }
+                let simple = old_bound_type == K_SIMPLE_LB || old_bound_type == K_SIMPLE_UB;
+                bt = if simple && d.lb_dist < d.ub_dist && v > 0.0 {
+                    K_SIMPLE_LB
+                } else if simple && d.ub_dist < d.lb_dist && v < 0.0 {
+                    K_SIMPLE_UB
+                } else {
+                    old_bound_type
+                };
+            } else if d.integral {
                 if ub - lb <= 1.5
                     || d.bound_dist() != 0.0
                     || d.simple_lb_dist == 0.0
@@ -235,7 +282,10 @@ impl SepaRound {
         for j in 0..num_nz {
             let col = inds[j] as usize;
             let d = &self.cols[col];
-            if !d.integral {
+            if same_bounds && d.bound_type != K_UNUSED {
+                continue;
+            }
+            if !d.integral && d.bound_type != K_UNUSED {
                 continue;
             }
             if d.bound_type == K_VARIABLE_LB || d.bound_type == K_VARIABLE_UB {
@@ -412,7 +462,16 @@ impl SepaRound {
     pub fn aggr_get(&mut self, inds: &mut Vec<i32>, vals: &mut Vec<f64>, negate: bool) {
         let droptol = self.small_matrix_value;
         let num_col = self.num_col as i32;
-        self.aggr.cleanup(|col, val| col < num_col && val.abs() <= droptol);
+        if HIGHS_1_15 {
+            self.aggr.cleanup(|col, val| col < num_col && val.abs() <= droptol);
+        } else {
+            // a small value counts on a column with large bounds (HiGHS PR
+            // #3507)
+            let (lower, upper) = (self.col_lower, self.col_upper);
+            self.aggr.cleanup(|col, val| {
+                col < num_col && val.abs() <= droptol && term_is_zero(val, lower.at(col as usize), upper.at(col as usize), droptol)
+            });
+        }
         inds.clear();
         inds.extend_from_slice(&self.aggr.nonzeroinds);
         vals.clear();

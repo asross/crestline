@@ -3,6 +3,7 @@
 //! heuristic, and their postprocessing. Step for step as the C++,
 //! including where clang fuses `a + b * c`.
 
+use crate::mip::domain::HIGHS_1_15;
 use crate::util::fma::ClangFma;
 use super::integers::{frexp, integral_scale, is_integral, ldexp, nearest_integer};
 use super::round::{MinCpp, SepaRound, K_HIGHS_INF};
@@ -978,7 +979,12 @@ impl CutGeneration {
                 }
                 has_continuous = true;
             } else {
-                if self.upper[i] == K_HIGHS_INF {
+                // a term too large for doubles to hold its fraction: no cut;
+                // and bounds beyond 32 bits count as none (HiGHS PR #3267)
+                if !HIGHS_1_15 && self.upper[i] != K_HIGHS_INF && (self.vals[i] * self.upper[i]).abs() > 1.0 / f64::EPSILON {
+                    return (false, has_unbounded_ints, has_general_ints, has_continuous);
+                }
+                if self.upper[i] == K_HIGHS_INF || (!HIGHS_1_15 && self.upper[i] >= i32::MAX as f64) {
                     has_unbounded_ints = true;
                     has_general_ints = true;
                 } else if self.upper[i] != 1.0 {
@@ -1220,7 +1226,7 @@ impl CutGeneration {
         only_initial_cmir_scale: bool,
     ) -> bool {
         let mut ints_positive = true;
-        if !round.transform(vals_, &mut self.upper, &mut self.solval, inds_, rhs_, &mut ints_positive, false) {
+        if !round.transform(vals_, &mut self.upper, &mut self.solval, inds_, rhs_, &mut ints_positive, false, false) {
             return false;
         }
         std::mem::swap(&mut self.inds, inds_);

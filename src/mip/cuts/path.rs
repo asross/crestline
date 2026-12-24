@@ -4,6 +4,7 @@
 use crate::util::fma::ClangFma;
 use super::cut_generation::CutGeneration;
 use super::round::{MinCpp, SepaRound};
+use crate::mip::domain::HIGHS_1_15;
 use crate::util::cdouble::CDouble;
 use crate::util::random::HighsRandom;
 
@@ -470,10 +471,13 @@ impl PathSeparator {
                     is_integral.clear();
                     let mut rhs = [0.0f64; MAX_PATH_LEN];
                     let mut delta = 1.0f64;
+                    if !HIGHS_1_15 {
+                        lp.forget_bound_types(&aggregated_path[..path_len]);
+                    }
                     for k in 0..path_len {
                         let mut integral_positive = false;
                         let (pinds, pvals) = &mut aggregated_path[k];
-                        if !lp.transform(pvals, tmp_upper, tmp_solval, pinds, &mut rhs[k], &mut integral_positive, false)
+                        if !lp.transform(pvals, tmp_upper, tmp_solval, pinds, &mut rhs[k], &mut integral_positive, false, !HIGHS_1_15)
                         {
                             path_len = k;
                             break;

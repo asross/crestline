@@ -838,11 +838,17 @@ impl MipData {
         if self.o(op::AC_STATUS) as i32 != status::OPTIMAL {
             return;
         }
+        // without presolve, sets of equalities and redundant rows can put a
+        // valid centre close to a bound: no fixings then, and a smaller
+        // tolerance otherwise (HiGHS PR #3408)
+        if !HIGHS_1_15 && self.opts.presolve_off {
+            return;
+        }
         let gd = self.domain();
         let b = gd.bnd();
         let ac = self.analytic_center();
         let (col_lower, col_upper, integrality) = (self.col_lower(), self.col_upper(), self.integrality());
-        let feastol = self.sc().feastol;
+        let feastol = self.sc().feastol / if HIGHS_1_15 { 1.0 } else { 10.0 };
         let mut nfixed: i32 = 0;
         let mut nintfixed: i32 = 0;
         for i in 0..self.num_col as usize {
