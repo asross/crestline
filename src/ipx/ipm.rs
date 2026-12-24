@@ -2,6 +2,7 @@
 //! with the KKT systems solved by a KktSolver; plus the starting point and
 //! the optional centring steps.
 
+use crate::mip::domain::HIGHS_1_15;
 use crate::util::fma::ClangFma;
 
 use super::control::Control;
@@ -141,7 +142,10 @@ impl<'a> Ipm<'a> {
                 let dualized = iterate.model().dualized();
                 let pobjective = iterate.pobjective_after_postproc();
                 let dobjective = iterate.dobjective_after_postproc();
-                info.status_ipm = if dobjective > cmax(10.0 * pobjective.abs(), 1.0) {
+                // (the objectives alone say so near a feasible point with
+                // an objective about zero: HiGHS PR #3513)
+                let (primal_ok, dual_ok) = if HIGHS_1_15 { (false, false) } else { iterate.residuals_ok() };
+                info.status_ipm = if !primal_ok && dobjective > cmax(10.0 * pobjective.abs(), 1.0) {
                     // Dual objective tends to positive infinity. Looks like
                     // the model is dual unbounded, i.e. primal infeasible.
                     if dualized {
@@ -149,7 +153,7 @@ impl<'a> Ipm<'a> {
                     } else {
                         STATUS_PRIMAL_INFEAS
                     }
-                } else if pobjective < -cmax(10.0 * dobjective.abs(), 1.0) {
+                } else if !dual_ok && pobjective < -cmax(10.0 * dobjective.abs(), 1.0) {
                     // Primal objective tends to negative infinity. Looks like
                     // the model is primal unbounded, i.e. dual infeasible.
                     if dualized {

@@ -81,7 +81,10 @@ fn cdouble_matches_cpp() {
         h.mix((x == a) as u64);
         h.mix((x >= b) as u64);
     }
-    assert_eq!(h.0, 11651025907869496546);
+    // golden.cpp with the headers of HiGHS 1.15.1, or of 84acc16, whose
+    // division normalizes its operands first
+    let expected = if crate::mip::domain::HIGHS_1_15 { 11651025907869496546 } else { 2820727282422672669 };
+    assert_eq!(h.0, expected);
 }
 
 fn rand_double(r: &mut HighsRandom, range: i32) -> f64 {
