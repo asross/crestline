@@ -70,23 +70,23 @@ pub fn write_mps(out: &mut Out, m: &Model) {
         ),
     );
 
-    // "    %-8s  %-8s  %.15g\n"
+    // "    %-8s  %-8s  %.17g\n"
     let entry = |out: &mut Out, a: &[u8], b: &[u8], v: f64| {
         out.s(b"    ");
         pad(&mut out.buf, a, 8, true);
         out.s(b"  ");
         pad(&mut out.buf, b, 8, true);
         out.s(b"  ");
-        g(&mut out.buf, v, 15);
+        g(&mut out.buf, v, 17);
         out.s(b"\n").line();
     };
-    // "<head>%-8s  %.15g\n" or, without a value, "<head>%-8s\n"
+    // "<head>%-8s  %.17g\n" or, without a value, "<head>%-8s\n"
     let line = |out: &mut Out, head: &[u8], name: &[u8], v: Option<f64>| {
         out.s(head);
         pad(&mut out.buf, name, 8, true);
         if let Some(v) = v {
             out.s(b"  ");
-            g(&mut out.buf, v, 15);
+            g(&mut out.buf, v, 17);
         }
         out.s(b"\n").line();
     };
@@ -118,12 +118,6 @@ pub fn write_mps(out: &mut Out, m: &Model) {
     for c in 0..num_col {
         let (start, end) = (m.a_start[c] as usize, m.a_start[c + 1] as usize);
         let name = m.col_names[c];
-        if m.col_cost[c] == 0.0 && start == end {
-            // Give the column a presence by writing out a zero cost
-            num_no_cost_zero_columns += 1;
-            entry(out, name, obj, 0.0);
-            continue;
-        }
         if have_int {
             if m.integrality[c] == INTEGER && !integer_fg {
                 marker(out, &mut n_integer_mk, "INTORG");
@@ -132,6 +126,13 @@ pub fn write_mps(out: &mut Out, m: &Model) {
                 marker(out, &mut n_integer_mk, "INTEND");
                 integer_fg = false;
             }
+        }
+        if m.col_cost[c] == 0.0 && start == end {
+            // Give the column a presence by writing out a zero cost, after
+            // the integer markers so that its type is kept
+            num_no_cost_zero_columns += 1;
+            entry(out, name, obj, 0.0);
+            continue;
         }
         if m.col_cost[c] != 0.0 {
             entry(out, name, obj, m.col_cost[c]);
@@ -178,15 +179,17 @@ pub fn write_mps(out: &mut Out, m: &Model) {
             {
                 num_no_cost_zero_columns_in_bounds_section += 1;
             }
-            if lb == ub {
+            // semi-variables may be zero too: SC/SI give their type
+            let semi = have_int && (m.integrality[c] == SEMI_CONTINUOUS || m.integrality[c] == SEMI_INTEGER);
+            if lb == ub && !semi {
                 line(out, b" FX BOUND     ", name, Some(lb));
-            } else if -lb >= INF && ub >= INF {
+            } else if -lb >= INF && ub >= INF && !semi {
                 line(out, b" FR BOUND     ", name, None);
             } else if discrete(c) {
                 let t = m.integrality[c];
                 if t == INTEGER || t == SEMI_INTEGER {
-                    // Warn about non-integer bounds (static_cast<HighsInt>)
-                    if lb > -INF && lb - (lb as i32) as f64 != 0.0 {
+                    // Warn about non-integer bounds
+                    if lb > -INF && lb != lb.floor() {
                         out.msg(
                             LOG_WARNING,
                             &sprintf!(
@@ -196,7 +199,7 @@ pub fn write_mps(out: &mut Out, m: &Model) {
                             ),
                         );
                     }
-                    if ub < INF && ub - (ub as i32) as f64 != 0.0 {
+                    if ub < INF && ub != ub.floor() {
                         out.msg(
                             LOG_WARNING,
                             &sprintf!(

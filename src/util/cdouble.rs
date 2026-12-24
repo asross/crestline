@@ -2,7 +2,6 @@
 //! Every operation mirrors the C++ step by step, including where clang fuses
 //! a product into an add on arm64, so results are bit-identical.
 
-use crate::mip::domain::HIGHS_1_15;
 use crate::util::fma::ClangFma;
 
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
@@ -169,10 +168,8 @@ impl MulAssign for CDouble {
 impl DivAssign<f64> for CDouble {
     #[inline]
     fn div_assign(&mut self, v: f64) {
-        // accurate for normalized operands only (HiGHS PR #3687)
-        if !HIGHS_1_15 {
-            self.renormalize();
-        }
+        // accurate for normalized operands only
+        self.renormalize();
         let d = CDouble::new(self.hi / v, self.lo / v);
         let mut c = d * v - *self;
         c.hi /= v;
@@ -184,15 +181,12 @@ impl DivAssign<f64> for CDouble {
 impl DivAssign for CDouble {
     #[inline]
     fn div_assign(&mut self, mut v: CDouble) {
-        if !HIGHS_1_15 {
-            v.renormalize();
-            self.renormalize();
-        }
-        let vdbl = v.hi + v.lo;
-        let d = CDouble::new(self.hi / vdbl, self.lo / vdbl);
+        v.renormalize();
+        self.renormalize();
+        let d = CDouble::new(self.hi / v.hi, self.lo / v.hi);
         let mut c = d * v - *self;
-        c.hi /= vdbl;
-        c.lo /= vdbl;
+        c.hi /= v.hi;
+        c.lo /= v.hi;
         *self = d - c;
     }
 }
