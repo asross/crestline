@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Standard benchmarks: crest against HiGHS (release), SCIP and CBC on public sets.
+"""Standard benchmarks: crest against HiGHS (release), SCIP, popso and CBC on public sets.
 
-  std.py run OUT.jsonl --suite SUITE --solvers crest=BIN,highs=BIN,scip,cbc
+  std.py run OUT.jsonl --suite SUITE --solvers crest=BIN,highs=BIN,scip,popso,cbc
       [--tl 300] [--threads 1] [--shard I/N] [--select NAME...] [--opts K=V...] [--cache inst]
   std.py report RES.jsonl...
   std.py selftest
@@ -21,7 +21,8 @@ with --opts crestX:K=V is an A/B of a crest option against crest.
 run: on each instance of the shard all solvers run back to back (order
 rotating with the instance), so they see the same CPU. Wall time includes
 reading the model. MIPs: each solver's default, relative gap 1e-4 (HiGHS's
-default; set for SCIP and CBC). Every MIP result is checked against MIPLIB's
+default, and popso's; set for SCIP and CBC). popso is pinned to --threads cores
+(its --threads 1 uses about 1.6). Every MIP result is checked against MIPLIB's
 known objective (miplib2017-v31.solu): a wrong status, a bound beyond the
 optimum, or a primal value better than it prints WRONG.
 report: per arch, solved count, shifted geometric mean time (shift 10 s MIP,
@@ -149,6 +150,9 @@ def solver_cmd(solver, binary, inst, a, lp, scratch):
         return [binary, '--options_file', opts, inst]
     if solver == 'scip':
         return [sys.executable, os.path.abspath(__file__), 'scip', inst, str(a.tl), str(a.threads)]
+    if solver == 'popso':  # github.com/gozwei/popso; the profile (JSON) holds the incumbents over time
+        pin = ['taskset', '-c', f'0-{a.threads - 1}'] if shutil.which('taskset') else []
+        return pin + [binary or 'popso', inst, '--time-limit', str(a.tl), '--threads', str(a.threads), '--profile', '/dev/stdout']
     if solver == 'cbc':
         return [binary or 'cbc', inst, '-sec', str(a.tl), '-threads', str(a.threads), '-ratioGap', '1e-4', '-solve']
 
@@ -170,6 +174,11 @@ def parse(solver, out, wall):
                     iters={k: int(v) for k, v in re.findall(r'^(\w+)\s+iterations\s*:\s*(\d+)', out, re.M)}, solver_time=num(g(r'^  Timing\s+(\S+)') or g(r'^HiGHS run time\s*:\s*(\S+)')))
     if solver == 'scip':
         return json.loads(out.strip().splitlines()[-1]) if out.strip() else dict(raw=None)
+    if solver == 'popso':
+        for t, z, n, t2, z2 in re.findall(r'"time": (\S+), "objective": (\S+), "source": "[^"]*", "count": (\d+), "last_time": (\S+), "last_objective": ([^\s}]+)', out):
+            traj += [[float(t), float(z)]] + ([[float(t2), float(z2)]] if int(n) > 1 else [])
+        return dict(raw=(g(r'^Status: (\S+)') or '').replace('_', ' ') or None, primal=num(g(r'^Objective: (\S+)')), dual=num(g(r'^Bound: (\S+)')),
+                    nodes=int(g(r'^Nodes: (\d+)') or 0), traj=sorted(traj))
     if solver == 'cbc':
         for l in out.splitlines():
             if m := CBCSOL.match(l):
@@ -251,6 +260,8 @@ def run(a):
     for s, b in solvers:
         if s.startswith(('crest', 'highs')):
             ver[s] = subprocess.run([b, '--version'], capture_output=True, text=True).stdout.strip().splitlines()[0]
+        elif s == 'popso':
+            ver[s] = subprocess.run([b or 'popso', '--version'], capture_output=True, text=True).stdout.strip()
         elif s == 'cbc':
             ver[s] = (re.search(r'Version: (\S+)', subprocess.run([b or 'cbc', '-quit'], capture_output=True, text=True).stdout) or [0, '?'])[1]
     print(f'{arch} {cpu}: {a.suite} shard {a.shard}: {len(insts)} instances x {[s for s, _ in solvers]}; {ver}', flush=True)
@@ -264,7 +275,7 @@ def run(a):
                 continue
             sn = sense(path)
             for s, b in solvers[i % len(solvers):] + solvers[:i % len(solvers)]:
-                if (s, nm) in done or (lp and s in ('scip', 'cbc')):  # ponytail: SCIP/CBC on LPs left out
+                if (s, nm) in done or (lp and s in ('scip', 'popso', 'cbc')):  # ponytail: SCIP/popso/CBC on LPs left out
                     continue
                 t0 = time.perf_counter()
                 p = subprocess.Popen(solver_cmd(s, b, path, a, lp, scratch), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -426,6 +437,9 @@ def selftest():
     assert abs(primal_integral(r) - 0.025) < 1e-12, primal_integral(r)
     assert norm('Time limit reached') == 'timelimit' and norm('gaplimit') == 'optimal' and norm('Primal infeasible or unbounded') == 'infeasible_or_unbounded'
     assert abs(sgm([0, 0], 10)) < 1e-12
+    p = parse('popso', '      {"time": 1.5, "objective": 12.0, "source": "RENS", "count": 2, "last_time": 3.0, "last_objective": 10.0}\n'
+              'Status: TIME_LIMIT\nObjective: 10\nBound: 9.5\nNodes: 7\n', 5.0)
+    assert (norm(p['raw']), p['primal'], p['dual'], p['traj']) == ('timelimit', 10.0, 9.5, [[1.5, 12.0], [3.0, 10.0]]), p
     print('ok')
 
 
