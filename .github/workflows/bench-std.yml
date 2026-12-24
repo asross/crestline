@@ -1,5 +1,5 @@
 # Standard benchmarks (docs/benchmarks.md): crest against the latest HiGHS
-# release, SCIP (pyscipopt) and CBC (Ubuntu's coinor-cbc) on MIPLIB 2017
+# release, SCIP (pyscipopt), popso (PyPI) and CBC (Ubuntu's coinor-cbc) on MIPLIB 2017
 # benchmark, MIPFEAS and LP sets, downloaded at run time (actions/cache).
 # Run by hand (workflow_dispatch), or by pushing a branch bench-std-run/* whose
 # commit sets the defaults in `env`. Instances are sharded over runners; on
@@ -14,7 +14,7 @@ on:
       suite:
         description: "miplib (240), miplib-easy (66), mipfeas (233) or lp (miplib)"
       solvers:
-        description: "Comma-separated: crest, highs, highs-src (highs built with crest's flags), scip, cbc (crest,highs,scip); crestX: crest again, with options crestX:K=V; highsX likewise for the highs release (e.g. highsP:parallel=on, its parallel tree search)"
+        description: "Comma-separated: crest, highs, highs-src (highs built with crest's flags), scip, popso, cbc (crest,highs,scip); crestX: crest again, with options crestX:K=V; highsX likewise for the highs release (e.g. highsP:parallel=on, its parallel tree search)"
       time_limit:
         description: "Time limit, s (300)"
       threads:
@@ -126,6 +126,7 @@ jobs:
           a=$([ "${{ matrix.arch }}" = x64 ] && echo x86_64 || echo aarch64)
           mkdir highs && curl -sfL --retry 3 "https://github.com/ERGO-Code/HiGHS/releases/download/$TAG/highs-${TAG#v}-$a-linux-gnu-static-mit.tar.gz" | tar xz -C highs
           case ",$SOLVERS," in *,scip,*) pip install -q pyscipopt;; esac
+          case ",$SOLVERS," in *,popso,*) pip install -q popso==0.19.0;; esac
           case ",$SOLVERS," in *,cbc,*) sudo apt-get install -qq -y coinor-cbc;; esac
       - id: key
         run: echo "key=std-inst-${SUITE}-$(echo "$SELECT" | md5sum | cut -c1-8)-${{ matrix.shard }}of${SHARDS}" >> "$GITHUB_OUTPUT"

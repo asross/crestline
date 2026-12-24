@@ -1,9 +1,14 @@
-# HiGHS: dual proofs that drop tiny coefficients (fixed upstream)
+# Notes on HiGHS bugs
+
+The causes, reproducers and fixes behind the summary in
+[changes-from-highs.md](./changes-from-highs.md).
+
+# Dual proofs that drop tiny coefficients (fixed upstream)
 
 **Status.** Fixed in HiGHS by
 [PR #3223](https://github.com/ERGO-Code/HiGHS/pull/3223) ("Fix
-traininstance6 bug", Mark Turner), merged into `latest` on 2026-10-20 and
-not yet in a release (1.15.1 has the bug). Crest follows that fix by
+traininstance6 bug", Mark Turner), released in 1.16.0 (1.15.1 has the
+bug). Crest follows that fix by
 default; the cargo feature `highs_dual_proofs` keeps 1.15.1's behaviour
 for the CI oracle. We found the same bug independently and had drafted a
 report; it is no longer needed.
@@ -62,7 +67,7 @@ build (`highs_dual_proofs`) keeps 1.15.1's code.
 
 ## Not filed: four departures from HiGHS (2026-12-21)
 
-All four are in HiGHS 1.15.1 and in `latest` of 2026-12-18. The oracle's
+All four are in HiGHS 1.15.1 and in `latest` of 2026-12-23 (84acc16). The oracle's
 build (`highs_dual_proofs`) keeps HiGHS's behaviour for the first three;
 the fourth changes no run that meets no limit.
 
@@ -70,14 +75,14 @@ the fourth changes no run that meets no limit.
 |---|---|---|
 | `HighsCliqueTable::addClique`, the queued nodes of a new edge | Both ends of each literal's node range are looked up with the same key (`lower_bound` and `upper_bound` of `(val, kHighsIInf)`), so the ranges are empty and no node is ever pruned. | `NodeQueue::prune_edge` takes the nodes that fix the literal (every node id at that bound), intersects the two lists and prunes. Changes the search of 4 of 66 MIPLIB models, none of the private suite. |
 | `HighsCutPool::performAging` | A cut aged out there is removed without its `hashToCutMap` entry (`separate` erases its own). The entry then points at whichever cut takes the slot: the map grows with every such cut, and a new cut whose hash is the old one is compared with the slot's new cut (rejected as a duplicate if nearly parallel to it). | The pool keeps each row's hash and removes the entry on both paths. No path changed on either suite. |
-| `HPresolve::rowCoefficientsIntegral`, `HPresolve::doubletonEq` (two integer columns), the row integrality of `HighsMipSolverData::runSetup` | A coefficient (or its quotient by another) within 1e-9 of an integer counts as one. Times a column value of several thousand, the difference exceeds the feasibility tolerance: rows have their sides rounded, columns are declared integer or substituted, and feasible points are cut off. `tests/row_rounding.rs` has five two-column models; HiGHS 1.15.1 and crest before this get four wrong, with and without presolve (an optimum of 8194 for 8192, three "infeasible"). | The difference counts times the column's largest absolute bound, as in `termIsZero` of PR #3223 (an exact multiple always passes). No path changed on either suite; requiring exact multiples only, tried first, changed 8 of 66 MIPLIB models through coefficients that carry rounding errors. |
+| `HPresolve::rowCoefficientsIntegral`, `HPresolve::doubletonEq` (two integer columns), the row integrality of `HighsMipSolverData::runSetup` | A coefficient (or its quotient by another) within 1e-9 of an integer counts as one. Times a column value of several thousand, the difference exceeds the feasibility tolerance: rows have their sides rounded, columns are declared integer or substituted, and feasible points are cut off. `tests/row_rounding.rs` has five two-column models; HiGHS 1.15.1 and crest before this get four wrong (and so does `latest`), with and without presolve (an optimum of 8194 for 8192, three "infeasible"). | The difference counts times the column's largest absolute bound, as in `termIsZero` of PR #3223 (an exact multiple always passes). No path changed on either suite; requiring exact multiples only, tried first, changed 8 of 66 MIPLIB models through coefficients that carry rounding errors. |
 | `HighsFeasibilityJump.cpp` | No limit is checked during feasibility jump, which runs before the root LP: a time limit or an interrupt waits for it to end. | The jump polls the limits at its effort checkpoints and after each solution saved; the solve returns before the root LP when one is met. |
 
 ## Draft, not filed: bounds and substitutions through tiny coefficients cut off feasible points
 
-**Version.** HiGHS 1.15.1 (`highs/mip/HighsDomain.cpp`,
-`highs/presolve/HPresolve.cpp`); the same code in Crestline, which gives
-the same answers.
+**Version.** HiGHS 1.15.1 and `latest` of 2026-12-23
+(`highs/mip/HighsDomain.cpp`, `highs/presolve/HPresolve.cpp`); the same
+code in Crestline, which gives the same answers.
 
 **Symptom.** Differential fuzzing (docs/benchmarks.md, "Fuzzing for wrong
 answers") of small random MIPs whose rows mix coefficients of 1e-9..1e-6
@@ -91,37 +96,37 @@ covers; 5 in the family with moderate coefficients (3e-3..1e2), all of them
 feasible only within tolerance (in exact arithmetic the other solver's
 point is infeasible). Two shrunk cases:
 
-- `bench/fuzz.py make random 23` (9 integer columns, 22 rows): HiGHS says
-  infeasible, with and without presolve; optimum 45.2259.
+- One row, found later by a random search: minimize y with
+  `1e-8 x + 51.8 y + 54.9 z = 469.30000009`, x, y, z integers in 0..9.
+  The only exact solution is (9, 8, 1). HiGHS says infeasible, with and
+  without presolve. In 600 random models of this kind `latest` got 58 wrong with
+  presolve on or off.
 - `bench/fuzz.py make random 1784` (fixed charge, big-M rows with M up to
-  7e5, three rows with a coefficient of 2e-8..4e-8): HiGHS says optimal at
-  533.74; an exactly feasible solution has 150.29. Shrunk to 14 rows, 19
-  free columns: HiGHS 302.23, optimum 140.01 (enumerating the 4 binaries).
-  `presolve_rule_off = 4096` (the aggregator) or zeroing the 3.7e-8 entry
-  removes the error.
+  7e5, three rows with a coefficient of 2e-8..4e-8): HiGHS 1.15.1 says
+  optimal at 533.74; an exactly feasible solution has 150.29. `latest`
+  says 148.31, feasible within tolerance. Shrunk to 14 rows, 19 free
+  columns: HiGHS 1.15.1 302.23, optimum 140.01 (enumerating the 4
+  binaries). `presolve_rule_off = 4096` (the aggregator) or zeroing the
+  3.7e-8 entry removes the error.
 
-**Cause (random 23).** Shrunk to 3 rows and 2 free integer columns, presolve
-off: row `r15` is `-2.085e-8 c1 - 29.04 c4 + 1.299 c7 + ... >= -290.96`,
-tight at the feasible point (c4, c7) = (11, 22), its maximal activity
-short of the side by 1.9e-13 (roundoff). Propagating it, `HighsDomain`
-derives `c1 <= -1.9e-13 / 2.085e-8 = -9e-6` and rounds that with feastol
-in the column's space: `floor(-9e-6 + 1e-6) = -1 < 0 = lb(c1)`, a
-conflict. A point that violates the row by 1.9e-13 is feasible (the
-tolerance is 1e-6 on the row), but dividing by the tiny coefficient turns
-that into a bound violation of 9e-6 on the column. The column-space
-tolerance covers the row tolerance only for |a| >= 1.
-`HPresolve::updateColImpliedBounds` does the same (`c1 <= -8.2e-6`), and so
-does the bound transfer of `doubletonEq` through a coefficient of 9.4e-8.
+**Cause.** In the one-row model, (9, 8, 1) misses the row by 5.0e-14 in
+double arithmetic. With y = 8 and z = 1 fixed, `HighsDomain` divides what
+is left by 1e-8, derives `x >= 9.000005` and rounds that with feastol in
+the column's space: `ceil(9.000005 - 1e-6) = 10 > 9 = ub(x)`, a conflict.
+A point that violates the row by 5e-14 is feasible (the tolerance is 1e-6
+on the row), but dividing by the tiny coefficient turns that into a bound
+violation of 5e-6 on the column. The column-space tolerance covers the
+row tolerance only for |a| >= 1. `HPresolve::updateColImpliedBounds` does
+the same, and so does the bound transfer of `doubletonEq`.
 
 **Fix (sketch, not applied).** Derive implied bounds from the side relaxed
 by feastol when |a| < 1, so that no point violating the row by at most
 feastol is cut off. In `propagateRowUpper/Lower` and
-`updateColImpliedBounds` this fixes random 23 (45.2259 with and without
-presolve) and 7 of 11 wrong answers on 200 random models, but changes
-search paths, and 2 models then meet the same pattern elsewhere (the
-doubleton bound transfer; a solution rejected for an absolute row
-violation of 2.4e-6 on a row with side 8e5). Each place that divides a
-bound out of a row would need it.
+`updateColImpliedBounds` this fixes 7 of 11 wrong answers on 200 random
+models, but changes search paths, and 2 models then meet the same pattern
+elsewhere (the doubleton bound transfer; a solution rejected for an
+absolute row violation of 2.4e-6 on a row with side 8e5). Each place that
+divides a bound out of a row would need it.
 
 **Not seen on the private suite** (docs/benchmarks.md): its coefficients
 lie in [5.7e-3, 1.1e2] and its sides below 2e3 (no wrong answer in 216
