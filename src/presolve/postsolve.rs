@@ -11,7 +11,6 @@
 
 use crate::util::fma::ClangFma;
 
-use crate::mip::domain::HIGHS_1_15;
 use crate::util::cdouble::CDouble;
 use crate::util::printf::{sprintf, Arg};
 use std::mem::size_of;
@@ -39,12 +38,18 @@ pub(crate) const EQUALITY_ROW_ADDITIONS: u8 = 4;
 pub(crate) const SINGLETON_ROW: u8 = 5;
 pub(crate) const FIXED_COL: u8 = 6;
 pub(crate) const REDUNDANT_ROW: u8 = 7;
-pub(crate) const FORCING_ROW: u8 = 8;
-pub(crate) const FORCING_COLUMN: u8 = 9;
-pub(crate) const FORCING_COLUMN_REMOVED_ROW: u8 = 10;
-pub(crate) const DUPLICATE_ROW: u8 = 11;
-pub(crate) const DUPLICATE_COLUMN: u8 = 12;
-pub(crate) const SLACK_COL_SUBSTITUTION: u8 = 13;
+pub(crate) const IMPLIED_EQUATION: u8 = 8;
+pub(crate) const FORCING_ROW: u8 = 9;
+pub(crate) const FORCING_COLUMN: u8 = 10;
+pub(crate) const FORCING_COLUMN_REMOVED_ROW: u8 = 11;
+pub(crate) const DUPLICATE_ROW: u8 = 12;
+pub(crate) const DUPLICATE_COLUMN: u8 = 13;
+
+/// HighsPostsolveStack::OrigRowType: a row of the original model, a cut
+/// added to it on a restart, or a row that presolve added
+pub const ROW_ORIGINAL: u8 = 0;
+pub const ROW_CUT: u8 = 1;
+pub const ROW_APPENDED: u8 = 2;
 
 /// A plain-old-data record: `#[repr(C)]`, only integer and float fields, so
 /// every byte pattern is a valid value.
@@ -136,6 +141,13 @@ pub(crate) struct RedundantRow {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub(crate) struct ImpliedEquation {
+    pub(crate) row: i32,
+    pub(crate) at_lower: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct ForcingRow {
     pub(crate) side: f64,
     pub(crate) row: i32,
@@ -183,14 +195,6 @@ pub struct DuplicateColumn {
     pub(crate) duplicate_col_integral: u8,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct SlackColSubstitution {
-    pub(crate) rhs: f64,
-    pub(crate) row: i32,
-    pub(crate) col: i32,
-}
-
 // SAFETY: all are #[repr(C)] with integer and float fields only
 unsafe impl Pod for Nonzero {}
 unsafe impl Pod for LinearTransform {}
@@ -201,12 +205,12 @@ unsafe impl Pod for EqualityRowAdditions {}
 unsafe impl Pod for SingletonRow {}
 unsafe impl Pod for FixedCol {}
 unsafe impl Pod for RedundantRow {}
+unsafe impl Pod for ImpliedEquation {}
 unsafe impl Pod for ForcingRow {}
 unsafe impl Pod for ForcingColumn {}
 unsafe impl Pod for ForcingColumnRemovedRow {}
 unsafe impl Pod for DuplicateRow {}
 unsafe impl Pod for DuplicateColumn {}
-unsafe impl Pod for SlackColSubstitution {}
 unsafe impl Pod for usize {}
 
 // The sizes of the C++ structs (checked there too by static_assert)
@@ -220,12 +224,12 @@ const _: () = {
     assert!(size_of::<SingletonRow>() == 24);
     assert!(size_of::<FixedCol>() == 24);
     assert!(size_of::<RedundantRow>() == 4);
+    assert!(size_of::<ImpliedEquation>() == 8);
     assert!(size_of::<ForcingRow>() == 16);
     assert!(size_of::<ForcingColumn>() == 24);
     assert!(size_of::<ForcingColumnRemovedRow>() == 16);
     assert!(size_of::<DuplicateRow>() == 24);
     assert!(size_of::<DuplicateColumn>() == 56);
-    assert!(size_of::<SlackColSubstitution>() == 16);
 };
 
 /// std::pair<ReductionType, size_t>
@@ -284,8 +288,9 @@ pub struct Tolerances {
     pub mip_feasibility: f64,
 }
 
-/// HighsSolution's vectors, already sized to the original space (the duals
-/// only if dual_valid)
+/// HighsSolution's vectors, already sized to the rows and columns that the
+/// reductions refer to: those of the original model, then the cuts and the
+/// rows and columns that presolve added (the duals only if dual_valid)
 pub struct Solution<'a> {
     pub col_value: &'a mut [f64],
     pub row_value: &'a mut [f64],
@@ -294,14 +299,7 @@ pub struct Solution<'a> {
     pub dual_valid: bool,
 }
 
-impl Solution<'_> {
-    #[inline]
-    fn is_model_row(&self, row: i32) -> bool {
-        (row as usize) < self.row_value.len()
-    }
-}
-
-/// HighsBasis's status vectors, sized to the original space if valid
+/// HighsBasis's status vectors, sized as the solution if valid
 pub struct Basis<'a> {
     pub col_status: &'a mut [u8],
     pub row_status: &'a mut [u8],
@@ -325,9 +323,15 @@ fn fractionality(v: f64) -> f64 {
     (v - v.round()).abs()
 }
 
-fn undo_iterate_backwards<T: Copy>(values: &mut [T], index: &[i32]) {
+/// Expands `values` to the indices, `zero` elsewhere
+fn undo_iterate_backwards<T: Copy>(values: &mut [T], index: &[i32], zero: T) {
+    values[index.len()..].fill(zero);
     for i in (0..index.len()).rev() {
-        values[index[i] as usize] = values[i];
+        let to = index[i] as usize;
+        values[to] = values[i];
+        if to > i {
+            values[i] = zero;
+        }
     }
 }
 
@@ -342,15 +346,15 @@ pub fn undo(
     until: usize,
     report_col: i32,
 ) {
-    undo_iterate_backwards(sol.col_value, stack.orig_col_index);
-    undo_iterate_backwards(sol.row_value, stack.orig_row_index);
+    undo_iterate_backwards(sol.col_value, stack.orig_col_index, 0.0);
+    undo_iterate_backwards(sol.row_value, stack.orig_row_index, 0.0);
     if sol.dual_valid {
-        undo_iterate_backwards(sol.col_dual, stack.orig_col_index);
-        undo_iterate_backwards(sol.row_dual, stack.orig_row_index);
+        undo_iterate_backwards(sol.col_dual, stack.orig_col_index, 0.0);
+        undo_iterate_backwards(sol.row_dual, stack.orig_row_index, 0.0);
     }
     if basis.valid {
-        undo_iterate_backwards(basis.col_status, stack.orig_col_index);
-        undo_iterate_backwards(basis.row_status, stack.orig_row_index);
+        undo_iterate_backwards(basis.col_status, stack.orig_col_index, NONBASIC);
+        undo_iterate_backwards(basis.row_status, stack.orig_row_index, NONBASIC);
     }
 
     let mut rd = Reader { data: stack.data, pos: stack.data.len() };
@@ -409,6 +413,11 @@ pub fn undo(
                 let r: RedundantRow = rd.pop();
                 r.undo(sol, basis);
             }
+            IMPLIED_EQUATION => {
+                rd.pop_vec(&mut row_values);
+                let r: ImpliedEquation = rd.pop();
+                r.undo(&row_values, sol);
+            }
             FORCING_ROW => {
                 rd.pop_vec(&mut row_values);
                 let r: ForcingRow = rd.pop();
@@ -431,11 +440,6 @@ pub fn undo(
             DUPLICATE_COLUMN => {
                 let r: DuplicateColumn = rd.pop();
                 r.undo(tol, sol, basis);
-            }
-            SLACK_COL_SUBSTITUTION => {
-                rd.pop_vec(&mut row_values);
-                let r: SlackColSubstitution = rd.pop();
-                r.undo(&row_values, sol, basis);
             }
             _ => unreachable!("reduction type {kind}"),
         }
@@ -474,25 +478,18 @@ pub fn reduced_primal_solution(stack: &Stack, sol: &mut [f64]) {
     }
 }
 
-/// HighsPostsolveStack::compressIndexMaps; returns the new sizes of the maps
-pub fn compress_index_maps(
-    orig_row_index: &mut [i32],
-    orig_col_index: &mut [i32],
-    new_row_index: &[i32],
-    new_col_index: &[i32],
-) -> (usize, usize) {
-    fn compress(orig: &mut [i32], new: &[i32]) -> usize {
-        let mut n = orig.len();
-        for (i, &k) in new.iter().enumerate() {
-            if k == -1 {
-                n -= 1;
-            } else {
-                orig[k as usize] = orig[i];
-            }
+/// HighsPostsolveStack::compressIndexMap: `orig` for the new indices (-1:
+/// deleted)
+pub fn compress_index_map<T: Copy>(new_index: &[i32], orig: &mut Vec<T>) {
+    let mut n = orig.len();
+    for (i, &k) in new_index.iter().enumerate() {
+        if k == -1 {
+            n -= 1;
+        } else {
+            orig[k as usize] = orig[i];
         }
-        n
     }
-    (compress(orig_row_index, new_row_index), compress(orig_col_index, new_col_index))
+    orig.truncate(n);
 }
 
 fn compute_row_status(dual: f64, row_type: i32) -> u8 {
@@ -540,8 +537,8 @@ impl LinearTransform {
     }
 }
 
-/// The value of `col` making the row hold with `rhs`: sets the row value if
-/// the row is in the model; returns the coefficient of col
+/// The value of `col` making the row hold with `rhs`: sets the row value,
+/// returns the coefficient of col
 fn substitute_col(row_values: &[Nonzero], row: i32, col: i32, rhs: f64, sol: &mut Solution) -> f64 {
     let mut col_coef = 0.0;
     let mut row_value = CDouble::from(0.0);
@@ -553,9 +550,7 @@ fn substitute_col(row_values: &[Nonzero], row: i32, col: i32, rhs: f64, sol: &mu
         }
     }
     let c = col as usize;
-    if sol.is_model_row(row) {
-        sol.row_value[row as usize] = f64::from(row_value + col_coef * sol.col_value[c]);
-    }
+    sol.row_value[row as usize] = f64::from(row_value + col_coef * sol.col_value[c]);
     sol.col_value[c] = f64::from((rhs - row_value) / col_coef);
     col_coef
 }
@@ -567,24 +562,18 @@ impl FreeColSubstitution {
             return;
         }
         let row = self.row as usize;
-        if sol.is_model_row(self.row) {
-            sol.row_dual[row] = 0.0;
-            let mut dualval = CDouble::from(self.col_cost);
-            for cv in col_values {
-                if sol.is_model_row(cv.index) {
-                    dualval -= cv.value * sol.row_dual[cv.index as usize];
-                }
-            }
-            sol.row_dual[row] = f64::from(dualval / col_coef);
+        sol.row_dual[row] = 0.0;
+        let mut dualval = CDouble::from(self.col_cost);
+        for cv in col_values {
+            dualval -= cv.value * sol.row_dual[cv.index as usize];
         }
+        sol.row_dual[row] = f64::from(dualval / col_coef);
         sol.col_dual[self.col as usize] = 0.0;
         if !basis.valid {
             return;
         }
         basis.col_status[self.col as usize] = BASIC;
-        if sol.is_model_row(self.row) {
-            basis.row_status[row] = compute_row_status(sol.row_dual[row], self.row_type);
-        }
+        basis.row_status[row] = compute_row_status(sol.row_dual[row], self.row_type);
     }
 }
 
@@ -605,16 +594,12 @@ impl DoubletonEquation {
 
         let row = self.row as usize;
         let mut row_dual = CDouble::from(0.0);
-        if sol.is_model_row(self.row) {
-            sol.row_dual[row] = 0.0;
-            for cv in col_values {
-                if sol.is_model_row(cv.index) {
-                    row_dual -= cv.value * sol.row_dual[cv.index as usize];
-                }
-            }
-            row_dual /= self.coef_subst;
-            sol.row_dual[row] = f64::from(row_dual);
+        sol.row_dual[row] = 0.0;
+        for cv in col_values {
+            row_dual -= cv.value * sol.row_dual[cv.index as usize];
         }
+        row_dual /= self.coef_subst;
+        sol.row_dual[row] = f64::from(row_dual);
         sol.col_dual[col_subst] = self.subst_cost;
         sol.col_dual[col] += self.subst_cost * self.coef / self.coef_subst;
 
@@ -622,9 +607,7 @@ impl DoubletonEquation {
             || (self.lower_tightened != 0 && col_status == LOWER)
         {
             let row_dual_delta = sol.col_dual[col] / self.coef;
-            if sol.is_model_row(self.row) {
-                sol.row_dual[row] = f64::from(row_dual + row_dual_delta);
-            }
+            sol.row_dual[row] = f64::from(row_dual + row_dual_delta);
             sol.col_dual[col] = 0.0;
             sol.col_dual[col_subst] =
                 f64::from(CDouble::from(sol.col_dual[col_subst]) - row_dual_delta * self.coef_subst);
@@ -641,9 +624,7 @@ impl DoubletonEquation {
             }
         } else {
             let row_dual_delta = sol.col_dual[col_subst] / self.coef_subst;
-            if sol.is_model_row(self.row) {
-                sol.row_dual[row] = f64::from(row_dual + row_dual_delta);
-            }
+            sol.row_dual[row] = f64::from(row_dual + row_dual_delta);
             sol.col_dual[col_subst] = 0.0;
             sol.col_dual[col] = f64::from(CDouble::from(sol.col_dual[col]) - row_dual_delta * self.coef);
             if basis.valid {
@@ -651,10 +632,7 @@ impl DoubletonEquation {
             }
         }
 
-        if !basis.valid {
-            return;
-        }
-        if sol.is_model_row(self.row) {
+        if basis.valid {
             basis.row_status[row] = compute_row_status(sol.row_dual[row], self.row_type);
         }
     }
@@ -662,9 +640,6 @@ impl DoubletonEquation {
 
 impl EqualityRowAddition {
     fn undo(&self, sol: &mut Solution) {
-        if !sol.is_model_row(self.row) || !sol.is_model_row(self.added_eq_row) {
-            return;
-        }
         let (row, eq) = (self.row as usize, self.added_eq_row as usize);
         if !sol.dual_valid || sol.row_dual[row] == 0.0 {
             return;
@@ -675,15 +650,13 @@ impl EqualityRowAddition {
 
 impl EqualityRowAdditions {
     fn undo(&self, target_rows: &[Nonzero], sol: &mut Solution) {
-        if !sol.is_model_row(self.added_eq_row) || !sol.dual_valid {
+        if !sol.dual_valid {
             return;
         }
         let eq = self.added_eq_row as usize;
         let mut eq_row_dual = CDouble::from(sol.row_dual[eq]);
         for t in target_rows {
-            if sol.is_model_row(t.index) {
-                eq_row_dual += CDouble::from(t.value) * sol.row_dual[t.index as usize];
-            }
+            eq_row_dual += CDouble::from(t.value) * sol.row_dual[t.index as usize];
         }
         sol.row_dual[eq] = f64::from(eq_row_dual);
     }
@@ -696,13 +669,11 @@ impl ForcingColumn {
         let mut col_val_from_nonbasic_row = self.col_bound;
         let direction: f64 = if self.at_infinite_upper != 0 { 1.0 } else { -1.0 };
         for cv in col_values {
-            if sol.is_model_row(cv.index) {
-                let col_val_from_row = sol.row_value[cv.index as usize] / cv.value;
-                if direction * col_val_from_row > direction * col_val_from_nonbasic_row {
-                    nonbasic_row = cv.index;
-                    col_val_from_nonbasic_row = col_val_from_row;
-                    nonbasic_row_status = if direction * cv.value > 0.0 { LOWER } else { UPPER };
-                }
+            let col_val_from_row = sol.row_value[cv.index as usize] / cv.value;
+            if direction * col_val_from_row > direction * col_val_from_nonbasic_row {
+                nonbasic_row = cv.index;
+                col_val_from_nonbasic_row = col_val_from_row;
+                nonbasic_row_status = if direction * cv.value > 0.0 { LOWER } else { UPPER };
             }
         }
         if nonbasic_row != -1 && self.col_integral != 0 {
@@ -730,9 +701,6 @@ impl ForcingColumn {
 
 impl ForcingColumnRemovedRow {
     fn undo(&self, row_values: &[Nonzero], sol: &mut Solution, basis: &mut Basis) {
-        if !sol.is_model_row(self.row) {
-            return;
-        }
         let mut val = CDouble::from(self.rhs);
         for rv in row_values {
             val -= rv.value * sol.col_value[rv.index as usize];
@@ -762,27 +730,21 @@ impl SingletonRow {
         if (self.col_lower_tightened == 0 || col_status != LOWER)
             && (self.col_upper_tightened == 0 || col_status != UPPER)
         {
-            if sol.is_model_row(self.row) {
-                if basis.valid {
-                    basis.row_status[row] = BASIC;
-                }
-                sol.row_dual[row] = 0.0;
+            if basis.valid {
+                basis.row_status[row] = BASIC;
             }
+            sol.row_dual[row] = 0.0;
             return;
         }
-        if sol.is_model_row(self.row) {
-            sol.row_dual[row] = sol.col_dual[col] / self.coef;
-        }
+        sol.row_dual[row] = sol.col_dual[col] / self.coef;
         sol.col_dual[col] = 0.0;
         if !basis.valid {
             return;
         }
-        if sol.is_model_row(self.row) {
-            match col_status {
-                LOWER => basis.row_status[row] = if self.coef > 0.0 { LOWER } else { UPPER },
-                UPPER => basis.row_status[row] = if self.coef > 0.0 { UPPER } else { LOWER },
-                _ => {}
-            }
+        match col_status {
+            LOWER => basis.row_status[row] = if self.coef > 0.0 { LOWER } else { UPPER },
+            UPPER => basis.row_status[row] = if self.coef > 0.0 { UPPER } else { LOWER },
+            _ => {}
         }
         basis.col_status[col] = BASIC;
     }
@@ -797,9 +759,7 @@ impl FixedCol {
         }
         let mut reduced_cost = CDouble::from(self.col_cost);
         for cv in col_values {
-            if sol.is_model_row(cv.index) {
-                reduced_cost -= cv.value * sol.row_dual[cv.index as usize];
-            }
+            reduced_cost -= cv.value * sol.row_dual[cv.index as usize];
         }
         sol.col_dual[col] = f64::from(reduced_cost);
         if basis.valid {
@@ -813,12 +773,32 @@ impl FixedCol {
 
 impl RedundantRow {
     fn undo(&self, sol: &mut Solution, basis: &mut Basis) {
-        if !sol.is_model_row(self.row) || !sol.dual_valid {
+        if !sol.dual_valid {
             return;
         }
         sol.row_dual[self.row as usize] = 0.0;
         if basis.valid {
             basis.row_status[self.row as usize] = BASIC;
+        }
+    }
+}
+
+impl ImpliedEquation {
+    /// The dual of an inequality that was solved as an equation: one of the
+    /// sign its missing side excludes goes to the columns
+    fn undo(&self, row_values: &[Nonzero], sol: &mut Solution) {
+        if !sol.dual_valid {
+            return;
+        }
+        let row = self.row as usize;
+        let old_dual = sol.row_dual[row];
+        if if self.at_lower != 0 { old_dual < 0.0 } else { old_dual > 0.0 } {
+            sol.row_dual[row] = 0.0;
+            for rv in row_values {
+                let j = rv.index as usize;
+                // fused by clang
+                sol.col_dual[j] = rv.value.mul_add_c(old_dual, sol.col_dual[j]);
+            }
         }
     }
 }
@@ -841,18 +821,14 @@ impl ForcingRow {
         }
         if basic_col != -1 {
             let row = self.row as usize;
-            if sol.is_model_row(self.row) {
-                sol.row_dual[row] += dual_delta;
-            }
+            sol.row_dual[row] += dual_delta;
             for rv in row_values {
                 let j = rv.index as usize;
                 sol.col_dual[j] = f64::from(sol.col_dual[j] - CDouble::from(dual_delta) * rv.value);
             }
             sol.col_dual[basic_col as usize] = 0.0;
             if basis.valid {
-                if sol.is_model_row(self.row) {
-                    basis.row_status[row] = if self.row_type == GEQ { LOWER } else { UPPER };
-                }
+                basis.row_status[row] = if self.row_type == GEQ { LOWER } else { UPPER };
                 basis.col_status[basic_col as usize] = BASIC;
             }
         }
@@ -861,17 +837,14 @@ impl ForcingRow {
 
 impl DuplicateRow {
     fn undo(&self, tol: &Tolerances, sol: &mut Solution, basis: &mut Basis) {
-        if !sol.is_model_row(self.row) || !sol.dual_valid {
+        if !sol.dual_valid {
             return;
         }
         let (row, dup) = (self.row as usize, self.duplicate_row as usize);
-        let dup_in_model = sol.is_model_row(self.duplicate_row);
         let make_dup_basic = |sol: &mut Solution, basis: &mut Basis| {
-            if dup_in_model {
-                sol.row_dual[dup] = 0.0;
-                if basis.valid {
-                    basis.row_status[dup] = BASIC;
-                }
+            sol.row_dual[dup] = 0.0;
+            if basis.valid {
+                basis.row_status[dup] = BASIC;
             }
         };
         if self.row_upper_tightened == 0 && self.row_lower_tightened == 0 {
@@ -883,24 +856,17 @@ impl DuplicateRow {
         } else {
             compute_status_keep(sol.row_dual[row], &mut basis.row_status[row], tol.dual_feasibility)
         };
-        let tightened = match row_status {
-            BASIC => {
-                make_dup_basic(sol, basis);
-                return;
-            }
-            UPPER => self.row_upper_tightened != 0,
-            LOWER => self.row_lower_tightened != 0,
+        let (tightened, direction) = match row_status {
+            BASIC => (false, 1.0),
+            UPPER => (self.row_upper_tightened != 0, 1.0),
+            LOWER => (self.row_lower_tightened != 0, -1.0),
             _ => return,
         };
         if tightened {
-            if dup_in_model {
-                sol.row_dual[dup] = sol.row_dual[row] / self.duplicate_row_scale;
-                if basis.valid {
-                    basis.row_status[dup] = if self.duplicate_row_scale > 0.0 { UPPER } else { LOWER };
-                }
-            }
+            sol.row_dual[dup] = sol.row_dual[row] * self.duplicate_row_scale;
             sol.row_dual[row] = 0.0;
             if basis.valid {
+                basis.row_status[dup] = if direction * self.duplicate_row_scale > 0.0 { UPPER } else { LOWER };
                 basis.row_status[row] = BASIC;
             }
         } else {
@@ -994,8 +960,8 @@ impl DuplicateColumn {
             sol.col_value[col] = (-self.col_scale).mul_add_c(sol.col_value[dup], merge_val);
             if self.duplicate_col_integral == 0 && self.col_integral != 0 {
                 // away from the bound the duplicate column is at: rounded the
-                // other way it leaves its bounds (HiGHS PR #3285)
-                sol.col_value[col] = if HIGHS_1_15 || dup_at_upper == (self.col_scale > 0.0) {
+                // other way it leaves its bounds
+                sol.col_value[col] = if dup_at_upper == (self.col_scale > 0.0) {
                     (sol.col_value[col] - tol.mip_feasibility).ceil()
                 } else {
                     (sol.col_value[col] + tol.mip_feasibility).floor()
@@ -1204,34 +1170,6 @@ impl DuplicateColumn {
     }
 }
 
-impl SlackColSubstitution {
-    fn undo(&self, row_values: &[Nonzero], sol: &mut Solution, basis: &mut Basis) {
-        let col_coef = substitute_col(row_values, self.row, self.col, self.rhs, sol);
-        if !sol.dual_valid {
-            return;
-        }
-        let (row, col) = (self.row as usize, self.col as usize);
-        if sol.is_model_row(self.row) {
-            sol.col_dual[col] = -sol.row_dual[row] / col_coef;
-        }
-        if !basis.valid {
-            return;
-        }
-        if sol.is_model_row(self.row) {
-            if basis.row_status[row] == BASIC {
-                basis.col_status[col] = BASIC;
-                basis.row_status[row] = compute_row_status(sol.row_dual[row], EQ);
-            } else if basis.row_status[row] == LOWER {
-                basis.col_status[col] = if col_coef > 0.0 { UPPER } else { LOWER };
-            } else {
-                basis.col_status[col] = if col_coef > 0.0 { LOWER } else { UPPER };
-            }
-        } else {
-            basis.col_status[col] = NONBASIC;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,8 +1203,12 @@ mod tests {
 
     #[test]
     fn compress() {
-        let (mut r, mut c) = ([0, 1, 2], [0, 1]);
-        assert_eq!(compress_index_maps(&mut r, &mut c, &[0, -1, 1], &[-1, 0]), (2, 1));
-        assert_eq!((r[..2].to_vec(), c[0]), (vec![0, 2], 1));
+        let mut r = vec![0, 1, 2, 5];
+        compress_index_map(&[0, -1, 1, 2], &mut r);
+        assert_eq!(r, [0, 2, 5]);
+        // back in the original space, with zeros for the others
+        let mut v = [1.0, 2.0, 3.0, 9.0, 9.0, 9.0];
+        undo_iterate_backwards(&mut v, &r, 0.0);
+        assert_eq!(v, [1.0, 0.0, 2.0, 0.0, 0.0, 3.0]);
     }
 }

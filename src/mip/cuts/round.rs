@@ -35,6 +35,8 @@ pub const K_HIGHS_INF: f64 = f64::INFINITY;
 pub struct VarBound {
     pub coef: f64,
     pub constant: f64,
+    /// the row it is the only content of, -1 if none
+    pub origin: i32,
 }
 
 impl VarBound {
