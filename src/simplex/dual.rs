@@ -984,6 +984,11 @@ impl<'a> Dual<'a> {
         self.dev(msg::PHASE1_START, &[], &[]);
         // Switch to dual phase 1 bounds
         self.initialise_bound_and_values(self.solve_phase);
+        // Free variables are boxed in phase 1: the list of an earlier phase
+        // 2 is no use (HiGHS PR #3353)
+        if !crate::mip::domain::HIGHS_1_15 {
+            self.row.clear_freelist();
+        }
         // If there's no backtracking basis, save the initial basis in case
         // of backtracking
         if !x.valid_backtracking_basis.get() {

@@ -772,6 +772,13 @@ pub fn cleanup_fixed(ms: &MipSolver, globaldom: &mut DomS) {
     unsafe { cq::highs_rs_clique_cleanup_fixed(table(ms), &dom) };
 }
 
+/// cliquetable.fixSubstitutedCols(globaldom)
+pub fn fix_substituted_cols(ms: &MipSolver, globaldom: &mut DomS) {
+    let dom = globaldom.cdom();
+    // SAFETY: the solver's table and views
+    unsafe { cq::highs_rs_clique_fix_substituted(table(ms), &dom) };
+}
+
 /// cliquetable.runCliqueMerging(globaldom)
 pub fn run_clique_merging(ms: &MipSolver, globaldom: &mut DomS) {
     let dom = globaldom.cdom();

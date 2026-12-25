@@ -90,9 +90,10 @@ pub struct Host {
     pub set_lifting: extern "C" fn(Ctx, bool),
     /// the lifting opportunities collected
     pub lifting_opps: extern "C" fn(Ctx, *mut CSlice<LiftOpp>),
-    /// cleanupFixed, extractCliques, runCliqueMerging: the deleted rows and
-    /// the clique extensions (row, col, val)
-    pub finalise_begin: extern "C" fn(Ctx, bool, *mut CSlice<i32>, *mut CSlice<i32>),
+    /// cleanupFixed, extractCliques, runCliqueMerging and
+    /// fixSubstitutedCols: true if infeasible, the deleted rows and the
+    /// clique extensions (row, col, val)
+    pub finalise_begin: extern "C" fn(Ctx, bool, *mut CSlice<i32>, *mut CSlice<i32>) -> bool,
     pub domain_bounds: extern "C" fn(Ctx, *mut CSlice<f64>, *mut CSlice<f64>),
     pub mip_finish_presolve: extern "C" fn(Ctx, i32),
     pub add_cut: extern "C" fn(Ctx, *const i32, *const f64, usize, f64, bool),
@@ -216,13 +217,15 @@ impl Host {
         (self.lifting_opps)(self.ctx, &mut s);
         s.len
     }
-    /// (deleted rows, clique extensions (row, col, val))
-    pub(crate) fn finalise_begin(&self, first_call: bool) -> (Vec<i32>, Vec<(i32, i32, i32)>) {
+    /// (deleted rows, clique extensions (row, col, val)); None if infeasible
+    pub(crate) fn finalise_begin(&self, first_call: bool) -> Option<(Vec<i32>, Vec<(i32, i32, i32)>)> {
         let mut d = CSlice::empty();
         let mut e = CSlice::empty();
-        (self.finalise_begin)(self.ctx, first_call, &mut d, &mut e);
+        if (self.finalise_begin)(self.ctx, first_call, &mut d, &mut e) {
+            return None;
+        }
         let ext = e.to_vec();
-        (d.to_vec(), ext.chunks(3).map(|c| (c[0], c[1], c[2])).collect())
+        Some((d.to_vec(), ext.chunks(3).map(|c| (c[0], c[1], c[2])).collect()))
     }
     pub(crate) fn domain_bounds(&self) -> (Vec<f64>, Vec<f64>) {
         let mut l = CSlice::empty();

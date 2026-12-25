@@ -222,7 +222,9 @@ impl Presolve<'_> {
                 upper_bound = std_min(upper_bound, std_max(col_bound, worst_case_lower));
             }
         }
-        if lower_bound > self.col_lower[c] + feastol {
+        // (an infinite one means that the row cannot be met, not a bound: HiGHS PR
+        // #3285)
+        if lower_bound > self.col_lower[c] + feastol && (HIGHS_1_15 || lower_bound < INF) {
             if self.integrality[c] != CONTINUOUS {
                 lower_bound = (lower_bound - feastol).ceil();
             }
@@ -234,7 +236,7 @@ impl Presolve<'_> {
                 self.change_col_lower(col, lower_bound)?;
             }
         }
-        if upper_bound < self.col_upper[c] - feastol {
+        if upper_bound < self.col_upper[c] - feastol && (HIGHS_1_15 || upper_bound > -INF) {
             if self.integrality[c] != CONTINUOUS {
                 upper_bound = (upper_bound + feastol).floor();
             }
@@ -588,7 +590,7 @@ impl Presolve<'_> {
     /// finaliseProbing: (numVarsFixed, numBndsTightened, numVarsSubstituted,
     /// liftedNonZeros) added to the counters
     pub(crate) fn finalise_probing(&mut self, first_call: bool, counts: &mut [i32; 4]) -> R {
-        let (deleted_rows, extensions) = self.host.finalise_begin(first_call);
+        let (deleted_rows, extensions) = self.host.finalise_begin(first_call).ok_or(Stop::PrimalInfeasible)?;
         for &delrow in &deleted_rows {
             if self.row_deleted[delrow as usize] == 0 {
                 self.remove_row(delrow);
@@ -611,6 +613,14 @@ impl Presolve<'_> {
         }
 
         let (dom_lower, dom_upper) = self.host.domain_bounds();
+        // The substitutions before the fixed columns are removed, which
+        // removes the columns of a substitution with one fixed column too
+        // (HiGHS PR #3819; 1.15.1 lost those); and no limit is checked
+        // before the end: rows have been deleted that only all fixings and
+        // substitutions together make redundant (PR #3220)
+        if !HIGHS_1_15 {
+            self.apply_conflict_graph_substitutions(&mut counts[2], Some((&dom_lower, &dom_upper)))?;
+        }
         for i in 0..self.num_col {
             let iu = i as usize;
             if self.col_deleted[iu] != 0 {
@@ -636,20 +646,25 @@ impl Presolve<'_> {
                     counts[1] += 1;
                 }
             }
-            self.check_limits()?;
+            if HIGHS_1_15 {
+                self.check_limits()?;
+            }
         }
 
-        let mut num_del_col = 0;
-        let r = self.apply_conflict_graph_substitutions(&mut num_del_col);
-        counts[2] += num_del_col;
-        r?;
+        if HIGHS_1_15 {
+            self.apply_conflict_graph_substitutions(&mut counts[2], None)?;
+        }
         self.check_limits()
     }
 
-    pub(crate) fn apply_conflict_graph_substitutions(&mut self, num_del_col: &mut i32) -> R {
+    /// `domain`: the global domain's bounds when they are not in the model
+    /// yet (finaliseProbing). A substitution with a column fixed there is
+    /// skipped, as the fixing is applied after the substitutions
+    pub(crate) fn apply_conflict_graph_substitutions(&mut self, num_del_col: &mut i32, domain: Option<(&[f64], &[f64])>) -> R {
+        let fixed = |col: i32| domain.is_some_and(|(l, u)| l[col as usize] == u[col as usize]);
         let subs = self.implications().substitutions.clone();
         for s in &subs {
-            if self.col_deleted[s.substcol as usize] != 0 || self.col_deleted[s.staycol as usize] != 0 {
+            if self.col_deleted[s.substcol as usize] != 0 || self.col_deleted[s.staycol as usize] != 0 || fixed(s.substcol) {
                 continue;
             }
             *num_del_col += 1;
@@ -671,14 +686,16 @@ impl Presolve<'_> {
             );
             self.mark_col_deleted(s.substcol);
             self.substitute_cols(s.substcol, s.staycol, s.offset, s.scale);
-            self.check_limits()?;
+            if HIGHS_1_15 {
+                self.check_limits()?;
+            }
         }
         self.implications().substitutions.clear();
 
         let subs = self.cliquetable().substitutions.clone();
         for s in &subs {
             let (substcol, rcol, rval) = (s.substcol, s.replace.col(), s.replace.val());
-            if self.col_deleted[substcol as usize] != 0 || self.col_deleted[rcol as usize] != 0 {
+            if self.col_deleted[substcol as usize] != 0 || self.col_deleted[rcol as usize] != 0 || fixed(substcol) {
                 continue;
             }
             let (scale, offset) = if rval == 0 { (-1.0, 1.0) } else { (1.0, 0.0) };
@@ -701,7 +718,9 @@ impl Presolve<'_> {
             );
             self.mark_col_deleted(substcol);
             self.substitute_cols(substcol, rcol, offset, scale);
-            self.check_limits()?;
+            if HIGHS_1_15 {
+                self.check_limits()?;
+            }
         }
         self.cliquetable().substitutions.clear();
         Ok(())

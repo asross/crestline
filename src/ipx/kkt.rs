@@ -4,6 +4,8 @@
 //! kkt_solver_basis.cc (basis preconditioning, splitted_normal_matrix.cc),
 //! and conjugate_residuals.cc (the CR method).
 
+use crate::mip::domain::HIGHS_1_15;
+use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
 
 use super::basis::{BasicStatus, Basis};
@@ -160,6 +162,8 @@ pub struct SplittedNormalMatrix {
     colperm: Vec<Int>,
     rowperm_inv: Vec<Int>,
     work: Vec<f64>,
+    /// apply in double-double arithmetic, once doubles have failed
+    precise: bool,
     time_b: f64,
     time_bt: f64,
     time_nnt: f64,
@@ -226,8 +230,87 @@ impl SplittedNormalMatrix {
     }
 }
 
+/// A triangular solve with the vector in double-double precision
+fn precise_solve(a: &SparseMatrix, x: &mut [CDouble], transpose: bool, lower: bool, unit: bool) {
+    let n = a.cols() as usize;
+    for step in 0..n {
+        let j = if transpose != lower { step } else { n - 1 - step };
+        let (mut begin, mut end) = (a.begin(j), a.end(j));
+        let mut diagonal = 1.0;
+        if !unit && lower {
+            diagonal = a.value(begin);
+            begin += 1;
+        } else if !unit {
+            end -= 1;
+            diagonal = a.value(end);
+        }
+        if transpose {
+            let mut sum = CDouble::from(0.0);
+            for k in begin..end {
+                sum += x[a.index(k)] * a.value(k);
+            }
+            x[j] -= sum;
+        }
+        if !unit {
+            x[j] /= diagonal;
+        }
+        if !transpose {
+            let xj = x[j];
+            for k in begin..end {
+                x[a.index(k)] -= xj * a.value(k);
+            }
+        }
+    }
+}
+
+impl SplittedNormalMatrix {
+    /// apply in double-double precision (HiGHS PR #3513): with doubles,
+    /// cancellation can make the matrix look indefinite
+    fn apply_precise(&mut self, rhs: &[f64], lhs: &mut [f64], rhs_dot_lhs: Option<&mut f64>) {
+        let mut w: Vec<CDouble> = rhs.iter().map(|&r| CDouble::from(r)).collect();
+        let mut z = vec![CDouble::from(0.0); rhs.len()];
+        let timer = Instant::now();
+        precise_solve(&self.u, &mut w, true, false, false);
+        precise_solve(&self.l, &mut w, true, true, true);
+        self.time_bt += timer.elapsed().as_secs_f64();
+        let timer = Instant::now();
+        let n = &self.n;
+        let mut energy = CDouble::from(0.0);
+        for j in 0..n.cols() as usize {
+            let mut d = CDouble::from(0.0);
+            for k in n.begin(j)..n.end(j) {
+                d += w[n.index(k)] * n.value(k);
+            }
+            // the sum can leave high and low parts that cancel
+            d.renormalize();
+            energy += d * d;
+            for k in n.begin(j)..n.end(j) {
+                z[n.index(k)] += d * n.value(k);
+            }
+        }
+        self.time_nnt += timer.elapsed().as_secs_f64();
+        let timer = Instant::now();
+        precise_solve(&self.l, &mut z, false, true, true);
+        precise_solve(&self.u, &mut z, false, false, false);
+        self.time_b += timer.elapsed().as_secs_f64();
+        for i in 0..rhs.len() {
+            lhs[i] = (z[i] + rhs[i]).to_f64();
+            energy += CDouble::from(rhs[i]) * rhs[i];
+        }
+        for &i in &self.free_positions {
+            lhs[i] = 0.0;
+        }
+        if let Some(r) = rhs_dot_lhs {
+            *r = energy.to_f64();
+        }
+    }
+}
+
 impl LinearOperator for SplittedNormalMatrix {
     fn apply(&mut self, rhs: &[f64], lhs: &mut [f64], rhs_dot_lhs: Option<&mut f64>) {
+        if self.precise {
+            return self.apply_precise(rhs, lhs, rhs_dot_lhs);
+        }
         self.work.copy_from_slice(rhs);
         let timer = Instant::now();
         backward_solve(&self.l, &self.u, &mut self.work);
@@ -1000,6 +1083,19 @@ impl KktSolver for KktSolverBasis<'_> {
         lhs.fill(0.0);
         let mut cr = ConjugateResiduals::new(self.control);
         cr.solve(&mut self.splitted_normal_matrix, &work, tol, None, self.maxiter, &mut lhs);
+        if !HIGHS_1_15
+            && matches!(cr.errflag, ERROR_CR_MATRIX_NOT_POSDEF | ERROR_CR_ITER_LIMIT)
+            && !self.splitted_normal_matrix.precise
+        {
+            // once more from the start, and from here on, in double-double
+            // precision
+            self.splitted_normal_matrix.precise = true;
+            info.kktiter2 += cr.iter;
+            info.time_cr2 += cr.time;
+            self.iter += cr.iter;
+            lhs.fill(0.0);
+            cr.solve(&mut self.splitted_normal_matrix, &work, tol, None, self.maxiter, &mut lhs);
+        }
         info.errflag = cr.errflag;
         info.kktiter2 += cr.iter;
         info.time_cr2 += cr.time;

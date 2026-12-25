@@ -8,6 +8,7 @@
 //! model on a restart.
 
 use super::dom::DomS;
+use crate::mip::domain::HIGHS_1_15;
 use super::solver::MipSolver;
 use super::tables::{self, ObjFunc};
 use crate::lp_data::lp::Lp;
@@ -293,15 +294,28 @@ extern "C" fn h_lifting_opps(c: *mut c_void, out: *mut CSlice<LiftOpp>) {
     unsafe { *out = CSlice { ptr: x.lifting.as_ptr(), len: x.lifting.len() } };
 }
 
-extern "C" fn h_finalise_begin(c: *mut c_void, first_call: bool, deleted: *mut CSlice<i32>, extensions: *mut CSlice<i32>) {
+extern "C" fn h_finalise_begin(c: *mut c_void, first_call: bool, deleted: *mut CSlice<i32>, extensions: *mut CSlice<i32>) -> bool {
     let x = cx(c);
     let ms = msx(c);
     let d = ms.d();
+    let infeasible = || !HIGHS_1_15 && d.get_domain().infeasible;
     tables::cleanup_fixed(ms, d.get_domain());
+    if infeasible() {
+        return true;
+    }
     if !first_call {
         tables::extract_cliques(ms, false);
     }
     tables::run_clique_merging(ms, d.get_domain());
+    if infeasible() {
+        return true;
+    }
+    if !HIGHS_1_15 {
+        tables::fix_substituted_cols(ms, d.get_domain());
+        if infeasible() {
+            return true;
+        }
+    }
     let t = &mut d.cliquetable;
     x.ints = std::mem::take(&mut t.deletedrows);
     x.ints2.clear();
@@ -316,6 +330,7 @@ extern "C" fn h_finalise_begin(c: *mut c_void, first_call: bool, deleted: *mut C
         *deleted = CSlice { ptr: x.ints.as_ptr(), len: x.ints.len() };
         *extensions = CSlice { ptr: x.ints2.as_ptr(), len: x.ints2.len() };
     }
+    false
 }
 
 extern "C" fn h_domain_bounds(c: *mut c_void, lower: *mut CSlice<f64>, upper: *mut CSlice<f64>) {

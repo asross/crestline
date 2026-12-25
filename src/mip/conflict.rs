@@ -15,7 +15,7 @@
 //! pool, so the C++ refills both views after it, and no view is held across
 //! it here.
 
-use super::domain::{max2, CDomain, Dom, DomChg, Reason, INF, LOWER};
+use super::domain::{max2, CDomain, Dom, DomChg, PrevBound, Reason, HIGHS_1_15, INF, LOWER};
 use super::domain::{REASON_BRANCHING, REASON_CONFLICTING_BOUNDS, REASON_MODEL_ROW_LOWER, REASON_MODEL_ROW_UPPER};
 use super::domain::{REASON_OBJECTIVE, REASON_UNKNOWN};
 use super::nodequeue::NodeQueue;
@@ -27,6 +27,14 @@ use std::collections::{btree_map::Entry, BTreeMap, BinaryHeap};
 use std::ffi::c_void;
 
 const REASON_CLIQUE_TABLE: i32 = -5;
+
+/// Whether an activity is no use in an explanation: infinite, or so large
+/// that doubles of its size have no fractional part (kHighsInvMacheps,
+/// HiGHS PR #3267; an integer column bounded by 1e18 kept the analysis
+/// resolving without progress)
+fn act_too_large(act: f64, geq: bool) -> bool {
+    act == if geq { INF } else { -INF } || (!HIGHS_1_15 && act.abs() > 1.0 / f64::EPSILON)
+}
 
 /// The conflict analysis of a local domain against its global domain,
 /// mirrored by highs_rs::Conflict in highs/mip/HighsDomainRust.h
@@ -69,6 +77,33 @@ fn min2(a: f64, b: f64) -> f64 {
 #[inline(always)]
 fn compute_prio(val: f64, bound: f64, globalbound: f64, numnodes: i64) -> f64 {
     (val * (bound - globalbound) * (1 + numnodes) as f64).abs()
+}
+
+/// walkBoundChain (HiGHS PR #3196): from a bound change back to the first
+/// one that is needed, past those whose earlier bound still does (`enough`);
+/// false if there is none, where 1.15.1 read before the start of the stack
+fn walk_back(prev: &[PrevBound], pos: &mut i32, enough: impl Fn(f64) -> bool) -> bool {
+    while *pos != -1 && enough(prev[*pos as usize].val) {
+        *pos = prev[*pos as usize].pos;
+    }
+    *pos != -1
+}
+
+/// ConflictSet::insertIntoFrontier (HiGHS PR #3443): two bound changes
+/// relaxed to the same stack position keep the stronger bound; true if the
+/// position is new
+fn insert_into(frontier: &mut Frontier, p: i32, d: DomChg) -> bool {
+    match frontier.entry(p) {
+        Entry::Vacant(v) => {
+            v.insert(d);
+            true
+        }
+        Entry::Occupied(mut o) => {
+            let e = o.get_mut();
+            e.boundval = if d.boundtype == LOWER { max2(e.boundval, d.boundval) } else { min2(e.boundval, d.boundval) };
+            false
+        }
+    }
 }
 
 struct ConflictSet<'c> {
@@ -145,7 +180,7 @@ impl<'c> ConflictSet<'c> {
         act: f64,
         geq: bool,
     ) -> bool {
-        if act == if geq { INF } else { -INF } {
+        if act_too_large(act, geq) {
             return false;
         }
         // the coefficient of the column whose bound change is explained
@@ -288,8 +323,8 @@ impl<'c> ConflictSet<'c> {
                             self.resolved.truncate(last);
                             m -= cand.delta;
                         } else {
-                            while relax_lb <= prev[loc.0 as usize].val {
-                                loc.0 = prev[loc.0 as usize].pos;
+                            if !walk_back(prev, &mut loc.0, |v| relax_lb <= v) {
+                                return false;
                             }
                             m += vals[i] * (relax_lb - lb);
                         }
@@ -311,8 +346,8 @@ impl<'c> ConflictSet<'c> {
                             self.resolved.truncate(last);
                             m -= cand.delta;
                         } else {
-                            while relax_ub >= prev[loc.0 as usize].val {
-                                loc.0 = prev[loc.0 as usize].pos;
+                            if !walk_back(prev, &mut loc.0, |v| relax_ub >= v) {
+                                return false;
                             }
                             m += vals[i] * (relax_ub - ub);
                         }
@@ -339,7 +374,7 @@ impl<'c> ConflictSet<'c> {
         act: f64,
         geq: bool,
     ) -> bool {
-        if act == if geq { INF } else { -INF } {
+        if act_too_large(act, geq) {
             return false;
         }
         let (infeasible, _, ipos) = l.infeasibility();
@@ -383,14 +418,8 @@ impl<'c> ConflictSet<'c> {
             if pos == -1 || (if upper { bound > e.boundval } else { bound < e.boundval }) {
                 return false;
             }
-            if upper {
-                while prev[pos as usize].val <= e.boundval {
-                    pos = prev[pos as usize].pos;
-                }
-            } else {
-                while prev[pos as usize].val >= e.boundval {
-                    pos = prev[pos as usize].pos;
-                }
+            if !walk_back(prev, &mut pos, |b| if upper { b <= e.boundval } else { b >= e.boundval }) {
+                return false;
             }
             self.resolved.push((pos, *e));
         }
@@ -483,14 +512,8 @@ impl<'c> ConflictSet<'c> {
             if p == -1 || (if upper { bound > e.boundval } else { bound < e.boundval }) {
                 return false;
             }
-            if upper {
-                while prev[p as usize].val <= e.boundval {
-                    p = prev[p as usize].pos;
-                }
-            } else {
-                while prev[p as usize].val >= e.boundval {
-                    p = prev[p as usize].pos;
-                }
+            if !walk_back(prev, &mut p, |b| if upper { b <= e.boundval } else { b >= e.boundval }) {
+                return false;
             }
             self.resolved.push((p, stack[p as usize]));
         }
@@ -526,8 +549,9 @@ impl<'c> ConflictSet<'c> {
                 let (inds, vals, rhs) = l.obj_propagation_constraint(pos, domchg.column);
                 let (ninf, act) = g.bounds().compute_activity(inds, vals, false);
                 // todo (C++): treat case with a single infinite contribution
-                // that propagated a bound
-                if ninf == 1 {
+                // that propagated a bound. 1.15.1 went on with several
+                // (HiGHS PR #3275)
+                if if HIGHS_1_15 { ninf == 1 } else { ninf > 0 } {
                     return false;
                 }
                 self.explain_bound_change_linear(l, g, frontier, pos, domchg, inds, vals, rhs, act.to_f64(), false)
@@ -619,24 +643,13 @@ impl<'c> ConflictSet<'c> {
             num_resolved += 1;
             frontier.remove(&pos);
             for &(p, d) in &self.resolved {
-                match frontier.entry(p) {
-                    Entry::Vacant(v) => {
-                        v.insert(d);
-                        if increase_conflict_score {
-                            let s = stack[p as usize];
-                            self.increase_score(s.column, s.boundtype == LOWER);
-                        }
-                        if p >= start_pos && Self::resolvable(l, p) {
-                            self.queue.push(p);
-                        }
+                if insert_into(frontier, p, d) {
+                    if increase_conflict_score {
+                        let s = stack[p as usize];
+                        self.increase_score(s.column, s.boundtype == LOWER);
                     }
-                    Entry::Occupied(mut o) => {
-                        let e = o.get_mut();
-                        e.boundval = if d.boundtype == LOWER {
-                            max2(e.boundval, d.boundval)
-                        } else {
-                            min2(e.boundval, d.boundval)
-                        };
+                    if p >= start_pos && Self::resolvable(l, p) {
+                        self.queue.push(p);
                     }
                 }
             }
@@ -690,7 +703,11 @@ impl<'c> ConflictSet<'c> {
         }
 
         for &(p, d) in &self.resolved {
-            self.reason_side.entry(p).or_insert(d);
+            if HIGHS_1_15 {
+                self.reason_side.entry(p).or_insert(d);
+            } else {
+                insert_into(&mut self.reason_side, p, d);
+            }
         }
 
         let mut num_conflicts = 0;

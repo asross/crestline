@@ -255,8 +255,8 @@ impl Presolve<'_> {
                 } else {
                     -s.implied_dual_row_bounds.sum_lower_orig_off(col, cost_off)
                 };
-                if CDouble::from(bound_on_col_dual.abs())
-                    <= CDouble::from(s.opt.dual_feasibility_tolerance) / dynamism
+                if bound_on_col_dual.abs()
+                    <= super::rows::at_least_epsilon((CDouble::from(s.opt.dual_feasibility_tolerance) / dynamism).to_f64())
                 {
                     if logging_on {
                         s.start_rule_log(RULE_FORCING_COL);
@@ -777,14 +777,17 @@ impl Presolve<'_> {
                 }
                 let delta =
                     (t.multiplier as f64 * t.val) * (CDouble::from(s.col_upper[tc]) - CDouble::from(s.col_lower[tc]));
-                if a.sum_upper_finite && delta <= d * rhs - a.sum_upper + feastol {
+                // the double-double terms on one side: the tolerance is lost
+                // in a sum of large activities (HiGHS PR #3554)
+                let fits = |room: CDouble| if HIGHS_1_15 { delta <= room + feastol } else { delta - room <= feastol };
+                if a.sum_upper_finite && fits(d * rhs - a.sum_upper) {
                     num_fixed_cols += 1;
                     if t.multiplier < 0 {
                         s.fix_col_to_lower(t.col)?;
                     } else {
                         s.fix_col_to_upper(t.col)?;
                     }
-                } else if a.sum_lower_finite && delta <= a.sum_lower - d * rhs + feastol {
+                } else if a.sum_lower_finite && fits(a.sum_lower - d * rhs) {
                     num_fixed_cols += 1;
                     if -t.multiplier < 0 {
                         s.fix_col_to_lower(t.col)?;
@@ -948,7 +951,20 @@ impl Presolve<'_> {
                     return -INF.copysign(t.1);
                 }
             }
-            ((CDouble::from(rhs) - CDouble::from(residual)) / t.1).to_f64()
+            let bound = ((CDouble::from(rhs) - CDouble::from(residual)) / t.1).to_f64();
+            if HIGHS_1_15 || s.integrality[col as usize] == CONTINUOUS {
+                return bound;
+            }
+            // An implied bound of an integer column holds for every solution,
+            // so rounding it with the tolerance is safe. A worst-case bound
+            // is a value the column may be fixed at: past it by delta, the
+            // row is violated by |coefficient| * delta (HiGHS PR #3411)
+            let tol = if worst { s.primal_feastol / std_max(1.0, t.1.abs()) } else { s.primal_feastol };
+            if direction as f64 * t.1 < 0.0 {
+                (bound - tol).ceil()
+            } else {
+                (bound + tol).floor()
+            }
         };
 
         let update_bounds = |s: &Self, out: &mut [f64; 4], t: &(i32, f64, f64), rhs: f64, direction: i32| {

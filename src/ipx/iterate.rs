@@ -358,11 +358,17 @@ impl Iterate {
         self.eval().mu
     }
 
-    pub fn feasible(&self) -> bool {
+    /// Whether the primal and the dual residual are within the tolerance
+    pub fn residuals_ok(&self) -> (bool, bool) {
         let ev = self.eval();
-        let primal_feasible = ev.presidual <= self.feasibility_tol * self.bounds_measure;
-        let dual_feasible = ev.dresidual <= self.feasibility_tol * self.costs_measure;
-        primal_feasible && dual_feasible
+        (
+            ev.presidual <= self.feasibility_tol * self.bounds_measure,
+            ev.dresidual <= self.feasibility_tol * self.costs_measure,
+        )
+    }
+
+    pub fn feasible(&self) -> bool {
+        self.residuals_ok() == (true, true)
     }
 
     pub fn optimal(&self) -> bool {

@@ -15,7 +15,7 @@
 //! clang fuses `minrel - r * (minrel - 1)` of branch (and the pseudocost
 //! scores, see pseudocost.rs).
 
-use super::domain::{DomChg, LOWER, UPPER};
+use super::domain::{DomChg, HIGHS_1_15, LOWER, UPPER};
 use super::nodequeue::{ldexp1, NodeQueue};
 use super::lp_relaxation::{self, LpRelax};
 use super::pseudocost::Pseudocost;
@@ -824,7 +824,10 @@ impl Search {
                     if self.upper_limit() < cutoffbnd {
                         cb!(self, lp_set_objective_limit, self.upper_limit());
                     }
-                    if self.lp_query(2, status) {
+                    // 1.15.1 left the node here, although the LP optimum may
+                    // round to a solution that is worse than the node's
+                    // bound: the test below decides (HiGHS PR #3734)
+                    if HIGHS_1_15 && self.lp_query(2, status) {
                         cb!(self, add_bound_exceeding_conflict);
                         result = BOUND_EXCEEDING;
                     }

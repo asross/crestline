@@ -110,6 +110,11 @@ impl LinearSumBounds {
         self.sums.is_empty()
     }
 
+    /// Empties a sum, before its terms are added again
+    pub fn clear_sum(&mut self, sum: i32) {
+        self.sums[sum as usize] = Sum::default();
+    }
+
     pub fn sum_scaled(&mut self, sum: i32, scale: f64) {
         let s = &mut self.sums[sum as usize];
         s.lower_orig *= scale;

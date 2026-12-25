@@ -15,6 +15,7 @@ use super::{var_type, Log, LogType, INF};
 use crate::ipx::utils::dot_blocked;
 use crate::log_dev;
 use crate::log_user;
+use crate::mip::domain::HIGHS_1_15;
 use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
 
@@ -245,6 +246,14 @@ impl LpRef<'_> {
     }
     /// HighsLp::objectiveValue
     pub fn objective_value(&self, x: &[f64]) -> f64 {
+        if !HIGHS_1_15 {
+            // in double-double, as large terms may cancel (HiGHS PR #3513)
+            let mut f = CDouble::from(self.offset);
+            for (&c, &x) in self.col_cost[..self.num_col].iter().zip(x) {
+                f += CDouble::from(c) * x;
+            }
+            return f.to_f64();
+        }
         dot_blocked(&self.col_cost[..self.num_col], &x[..self.num_col], self.offset, 4)
     }
     /// HighsSparseMatrix::productQuad
@@ -253,13 +262,13 @@ impl LpRef<'_> {
         if self.colwise {
             for c in 0..self.num_col {
                 for k in self.start[c] as usize..self.start[c + 1] as usize {
-                    v[self.index[k] as usize] += x[c] * self.value[k];
+                    v[self.index[k] as usize] += exact_product(x[c], self.value[k]);
                 }
             }
         } else {
             for (r, vr) in v.iter_mut().enumerate() {
                 for k in self.start[r] as usize..self.start[r + 1] as usize {
-                    *vr += x[self.index[k] as usize] * self.value[k];
+                    *vr += exact_product(x[self.index[k] as usize], self.value[k]);
                 }
             }
         }
@@ -826,11 +835,31 @@ pub fn get_complementarity_violations(lp: &LpRef, sol: &SolRef, optimality_toler
     (num, max)
 }
 
+/// A product for a double-double sum: exact, where 1.15.1 rounded it (HiGHS
+/// PR #3819)
+fn exact_product(a: f64, b: f64) -> CDouble {
+    if HIGHS_1_15 {
+        CDouble::from(a * b)
+    } else {
+        CDouble::from(a) * b
+    }
+}
+
 /// computeDualObjectiveValue (with a dual solution)
 pub fn compute_dual_objective_value(gradient: Option<&[f64]>, lp: &LpRef, sol: &SolRef) -> f64 {
     let mut d = lp.offset;
+    // the sum in double-double (HiGHS PR #3513)
+    let mut dd = CDouble::from(d);
     let n = lp.num_col;
-    if let Some(g) = gradient {
+    if !HIGHS_1_15 {
+        if let Some(g) = gradient {
+            let mut q = CDouble::from(0.0);
+            for i in 0..n {
+                q += (CDouble::from(lp.col_cost[i]) - g[i]) * sol.col_value[i];
+            }
+            dd += q * 0.5;
+        }
+    } else if let Some(g) = gradient {
         // Vectorized by 8 in the C++, the tail fused
         let nb = if n >= 8 { n - n % 8 } else { 0 };
         let mut q = 0.0;
@@ -856,9 +885,17 @@ pub fn compute_dual_objective_value(gradient: Option<&[f64]>, lp: &LpRef, sol: &
                 upper
             }
         };
-        d = bound.mul_add_c(dual, d);
+        if HIGHS_1_15 {
+            d = bound.mul_add_c(dual, d);
+        } else {
+            dd += CDouble::from(bound) * dual;
+        }
     }
-    d
+    if HIGHS_1_15 {
+        d
+    } else {
+        dd.to_f64()
+    }
 }
 
 /// computeObjectiveValue

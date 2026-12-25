@@ -20,7 +20,7 @@ use crate::lp_data::lp_run::{Basis, Solution};
 use crate::lp_data::opts::{OptValue, Opts};
 use crate::lp_data::{Log, LogType};
 use crate::mip::concurrent::Pool;
-use crate::mip::domain::{DomChg, Reason};
+use crate::mip::domain::{DomChg, Reason, HIGHS_1_15};
 use crate::mip::driver::CleanupResult;
 use crate::mip::glue::{
     self, CMipFns, MipData, MipScalars, Pdi, ScratchView, SearchParts, SubMipResult, SubMipSpec, WorkerData,
@@ -692,6 +692,12 @@ unsafe extern "C" fn repair_lp(m: P, lower: *const f64, upper: *const f64, time_
     h.pass_model(fixed);
     h.set_option("solver", OptValue::Str(b"simplex"));
     h.optimize_lp();
+    // a failed solve does not mean that the solution is no good (HiGHS PR
+    // #3181)
+    if !HIGHS_1_15 && presolve && h.model_status() == crate::lp_data::run::MS_SOLVE_ERROR {
+        h.set_option("presolve", OptValue::Str(b"off"));
+        h.optimize_lp();
+    }
     let info = h.info();
     *iterations = info.simplex_iteration_count as i64;
     // kSolutionStatusFeasible

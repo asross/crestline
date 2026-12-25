@@ -315,6 +315,11 @@ impl Fj<'_> {
                 break;
             }
             let var = self.select_variable();
+            // no move has a score above -inf (weights that overflowed,
+            // HiGHS PR #3269)
+            if var == usize::MAX {
+                break;
+            }
             self.do_variable_move(var);
             step += 1;
         }
@@ -391,7 +396,6 @@ impl Fj<'_> {
                     best_var = v;
                 }
             }
-            debug_assert!(best_var != usize::MAX);
             return best_var;
         }
         self.update_weights();

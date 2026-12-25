@@ -30,10 +30,9 @@ no_fma = []
 # rather than in the dense solve's order (the same results as a dense solve)
 hyper_dfs = []
 # HiGHS 1.15.1's behaviour (for the CI oracle) where crest follows a later
-# HiGHS fix by default (docs/upstream.md): the dual proofs and activity
-# sums of before PR #3223 (proofs drop coefficients below epsilon outright,
-# which can make them invalid: traininstance6), strengthenInequalities of
-# before PRs #3234 and #3468, the symmetry refinement of before PR #3182.
+# HiGHS fix by default: the wrong answers of docs/changes-from-highs.md,
+# section 2, and the dual proofs of before PR #3223 that gave the feature
+# its name (they drop coefficients below epsilon outright).
 # Also HiGHS's behaviour where crest departs from it on its own (same
 # file): new clique edges prune no queued node, cuts aged out stay in the
 # duplicate index, rows and coefficient quotients count as integral within

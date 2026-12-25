@@ -150,7 +150,7 @@ macro_rules! db {
         }
     };
 }
-pub(crate) use rb;
+pub(crate) use {db, rb};
 
 /// The option values HPresolve reads
 #[repr(C)]
@@ -877,7 +877,19 @@ impl Presolve<'_> {
                 p = self.a_next[p as usize];
             }
         }
-        self.change_col_bounds(col, self.col_lower[c], self.col_upper[c])?;
+        let (mut lower, mut upper) = (self.col_lower[c], self.col_upper[c]);
+        // a tighter implied bound may be fractional, and the rules that rely
+        // on the integrality take it as it is: make it the column's (rounded)
+        // bound (HiGHS PR #3276)
+        if !HIGHS_1_15 {
+            if self.impl_col_lower[c] > lower + self.primal_feastol {
+                lower = self.impl_col_lower[c];
+            }
+            if self.impl_col_upper[c] < upper - self.primal_feastol {
+                upper = self.impl_col_upper[c];
+            }
+        }
+        self.change_col_bounds(col, lower, upper)?;
         Ok(true)
     }
 
@@ -1141,6 +1153,9 @@ impl Presolve<'_> {
             self.mark_changed_row(row);
             p = self.a_next[pu];
         }
+        if new_upper > old_upper {
+            self.reset_col_implied_bounds_relaxed(col, true);
+        }
         Ok(())
     }
 
@@ -1164,6 +1179,9 @@ impl Presolve<'_> {
             self.mark_changed_row(row);
             p = self.a_next[pu];
         }
+        if new_lower < old_lower {
+            self.reset_col_implied_bounds_relaxed(col, false);
+        }
         Ok(())
     }
 
@@ -1182,9 +1200,14 @@ impl Presolve<'_> {
         let c = col as usize;
         let bound_diff = self.col_upper[c] - self.col_lower[c];
         let mut fixed = false;
-        if bound_diff <= self.primal_feastol
-            && (bound_diff <= self.opt.small_matrix_value
-                || self.get_max_abs_col_val(col) * bound_diff <= self.primal_feastol)
+        // 1.15.1 also fixed a column with bounds within the tolerance. That
+        // moves its rows, and such moves add up: a feasible model could
+        // become infeasible (HiGHS PR #3772)
+        if bound_diff <= 0.0
+            || (HIGHS_1_15
+                && bound_diff <= self.primal_feastol
+                && (bound_diff <= self.opt.small_matrix_value
+                    || self.get_max_abs_col_val(col) * bound_diff <= self.primal_feastol))
         {
             if bound_diff < -self.primal_feastol {
                 return Err(Stop::PrimalInfeasible);
@@ -1315,6 +1338,11 @@ impl Presolve<'_> {
         let new_dual_implied = !self.is_dual_implied_free(row)
             && old_impl_upper > self.row_dual_upper[r] + dtol
             && new_upper <= self.row_dual_upper[r] + dtol;
+        // while the row is an implied equation, one of its sides implies
+        // column bounds as both: reset them when it no longer is (HiGHS PR
+        // #3786), after the updates
+        let lost_equation =
+            !HIGHS_1_15 && !self.is_equation(row) && self.is_implied_equation_at_upper(row) && new_upper >= -dtol;
         if old_upper_source != origin_col {
             if old_upper_source != -1 && old_upper_source != self.row_dual_lower_source[r] {
                 self.impl_row_dual_source_by_col[old_upper_source as usize].remove(&row);
@@ -1325,25 +1353,27 @@ impl Presolve<'_> {
             self.row_dual_upper_source[r] = origin_col;
         }
         self.impl_row_dual_upper[r] = new_upper;
-        if !new_dual_implied && std_min(old_impl_upper, new_upper) >= self.row_dual_upper[r] {
-            return;
-        }
-        let mut w = PreOrder::new(self.rowroot[r]);
-        while let Some(p) = w.next(&self.ar_left, &self.ar_right) {
-            let col = self.a_col[p];
-            let val = self.a_value[p];
-            self.implied_dual_row_bounds.updated_impl_var_upper(
-                col,
-                row,
-                val,
-                old_impl_upper,
-                old_upper_source,
-                &db!(self),
-            );
-            self.mark_changed_col(col);
-            if new_dual_implied && self.is_implied_free(col) {
-                self.substitution_opportunities.push((row, col));
+        if new_dual_implied || std_min(old_impl_upper, new_upper) < self.row_dual_upper[r] {
+            let mut w = PreOrder::new(self.rowroot[r]);
+            while let Some(p) = w.next(&self.ar_left, &self.ar_right) {
+                let col = self.a_col[p];
+                let val = self.a_value[p];
+                self.implied_dual_row_bounds.updated_impl_var_upper(
+                    col,
+                    row,
+                    val,
+                    old_impl_upper,
+                    old_upper_source,
+                    &db!(self),
+                );
+                self.mark_changed_col(col);
+                if new_dual_implied && self.is_implied_free(col) {
+                    self.substitution_opportunities.push((row, col));
+                }
             }
+        }
+        if lost_equation {
+            self.reset_col_implied_bounds_derived_from_row(row);
         }
     }
 
@@ -1358,6 +1388,9 @@ impl Presolve<'_> {
         let new_dual_implied = !self.is_dual_implied_free(row)
             && old_impl_lower < self.row_dual_lower[r] - dtol
             && new_lower >= self.row_dual_lower[r] - dtol;
+        // as in change_impl_row_dual_upper
+        let lost_equation =
+            !HIGHS_1_15 && !self.is_equation(row) && self.is_implied_equation_at_lower(row) && new_lower <= dtol;
         if old_lower_source != origin_col {
             if old_lower_source != -1 && old_lower_source != self.row_dual_upper_source[r] {
                 self.impl_row_dual_source_by_col[old_lower_source as usize].remove(&row);
@@ -1368,25 +1401,27 @@ impl Presolve<'_> {
             self.row_dual_lower_source[r] = origin_col;
         }
         self.impl_row_dual_lower[r] = new_lower;
-        if !new_dual_implied && std_max(old_impl_lower, new_lower) <= self.row_dual_lower[r] {
-            return;
-        }
-        let mut w = PreOrder::new(self.rowroot[r]);
-        while let Some(p) = w.next(&self.ar_left, &self.ar_right) {
-            let col = self.a_col[p];
-            let val = self.a_value[p];
-            self.implied_dual_row_bounds.updated_impl_var_lower(
-                col,
-                row,
-                val,
-                old_impl_lower,
-                old_lower_source,
-                &db!(self),
-            );
-            self.mark_changed_col(col);
-            if new_dual_implied && self.is_implied_free(col) {
-                self.substitution_opportunities.push((row, col));
+        if new_dual_implied || std_max(old_impl_lower, new_lower) > self.row_dual_lower[r] {
+            let mut w = PreOrder::new(self.rowroot[r]);
+            while let Some(p) = w.next(&self.ar_left, &self.ar_right) {
+                let col = self.a_col[p];
+                let val = self.a_value[p];
+                self.implied_dual_row_bounds.updated_impl_var_lower(
+                    col,
+                    row,
+                    val,
+                    old_impl_lower,
+                    old_lower_source,
+                    &db!(self),
+                );
+                self.mark_changed_col(col);
+                if new_dual_implied && self.is_implied_free(col) {
+                    self.substitution_opportunities.push((row, col));
+                }
             }
+        }
+        if lost_equation {
+            self.reset_col_implied_bounds_derived_from_row(row);
         }
     }
 
@@ -1538,6 +1573,42 @@ impl Presolve<'_> {
             }
         } else if row != -1 && self.row_deleted[row as usize] == 0 {
             self.col_impl_source_by_row[row as usize].remove(&col);
+        }
+    }
+
+    /// Resets the bounds of other columns that the rows imply through a
+    /// bound of `col` that was relaxed, its upper or lower one: those from
+    /// the side of a row whose activity it bounds (HiGHS PR #3786,
+    /// resetColImpliedBoundsDerivedFromRowSide). 1.15.1 kept them, e.g.
+    /// when a parallel column was merged into `col`
+    fn reset_col_implied_bounds_relaxed(&mut self, col: i32, upper: bool) {
+        if HIGHS_1_15 {
+            return;
+        }
+        let mut p = self.colhead[col as usize];
+        while p != -1 {
+            let pu = p as usize;
+            let row = self.a_row[pu];
+            let lower_side = (self.a_value[pu] > 0.0) == upper;
+            p = self.a_next[pu];
+            if self.col_impl_source_by_row[row as usize].is_empty() {
+                continue;
+            }
+            let mut w = PreOrder::new(self.rowroot[row as usize]);
+            while let Some(q) = w.next(&self.ar_left, &self.ar_right) {
+                let other = self.a_col[q];
+                let o = other as usize;
+                if other == col {
+                    continue;
+                }
+                if (self.a_value[q] > 0.0) == lower_side {
+                    if self.col_lower_source[o] == row {
+                        self.change_impl_col_lower(other, -INF, -1);
+                    }
+                } else if self.col_upper_source[o] == row {
+                    self.change_impl_col_upper(other, INF, -1);
+                }
+            }
         }
     }
 

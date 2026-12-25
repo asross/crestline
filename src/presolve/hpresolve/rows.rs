@@ -39,6 +39,16 @@ fn modular_inverse(mut a: i64, mut m: i64) -> i64 {
     x
 }
 
+/// A tolerance divided by the size of the coefficients, kept large enough
+/// for the rounding of the values it is used on (HiGHS PR #3224)
+pub(crate) fn at_least_epsilon(tolerance: f64) -> f64 {
+    if HIGHS_1_15 {
+        tolerance
+    } else {
+        std_max(tolerance, f64::EPSILON)
+    }
+}
+
 /// computeDynamism over values
 pub(crate) fn compute_dynamism(vals: impl Iterator<Item = f64>) -> CDouble {
     let mut min_abs = INF;
@@ -120,7 +130,7 @@ impl Presolve<'_> {
             }
         }
 
-        let bound_tol = feastol / std_max(1.0, val.abs());
+        let bound_tol = at_least_epsilon(feastol / std_max(1.0, val.abs()));
         let is_integral = self.integrality[c] != CONTINUOUS;
         let mut lower_tightened = new_col_lower > self.col_lower[c] + bound_tol;
         let mut upper_tightened = new_col_upper < self.col_upper[c] - bound_tol;
@@ -148,7 +158,9 @@ impl Presolve<'_> {
             if ub < lb - feastol {
                 return Err(Stop::PrimalInfeasible);
             }
-            if ub < lb || (ub > lb && (ub - lb) * std_max(val.abs(), self.get_max_abs_col_val(col)) <= feastol) {
+            // (and, in 1.15.1, bounds apart but within the tolerance: as in
+            // check_col_bounds)
+            if ub < lb || (HIGHS_1_15 && ub > lb && (ub - lb) * std_max(val.abs(), self.get_max_abs_col_val(col)) <= feastol) {
                 if lower_tightened && upper_tightened {
                     ub = 0.5 * (ub + lb);
                     lb = ub;
@@ -334,6 +346,16 @@ impl Presolve<'_> {
         {
             return Err(Stop::PrimalInfeasible);
         }
+        // checkRowDualInfeasible: a row dual with a sign that its missing
+        // side excludes (HiGHS PR #3392; 1.15.1 made an equation of the row,
+        // with an infinite side)
+        let dtol = self.opt.dual_feasibility_tolerance;
+        if !HIGHS_1_15
+            && ((self.impl_row_dual_lower[r] > dtol && self.row_lower[r] == -INF)
+                || (self.impl_row_dual_upper[r] < -dtol && self.row_upper[r] == INF))
+        {
+            return Err(Stop::DualInfeasible);
+        }
 
         if self.rowsize[r] == 1 {
             return self.singleton_row(row);
@@ -433,6 +455,13 @@ impl Presolve<'_> {
 
                     if bin_col != -1 {
                         let n = self.rp_len;
+                        // the bounds the case was found with: a substitution
+                        // may change those of the columns after it (HiGHS PR
+                        // #3260)
+                        let snapshot: Vec<(f64, f64)> = {
+                            let b = rb!(self);
+                            stored_row!(self).map(|(c, _)| (b.impl_var_lower(row, c as usize), b.impl_var_upper(row, c as usize))).collect()
+                        };
                         for k in 0..n {
                             let rowiter = self.rowpositions[k] as usize;
                             let col = self.a_col[rowiter];
@@ -440,9 +469,12 @@ impl Presolve<'_> {
                                 continue;
                             }
                             let c = col as usize;
-                            let b = rb!(self);
-                            let col_lower = b.impl_var_lower(row, c);
-                            let col_upper = b.impl_var_upper(row, c);
+                            let (col_lower, col_upper) = if HIGHS_1_15 {
+                                let b = rb!(self);
+                                (b.impl_var_lower(row, c), b.impl_var_upper(row, c))
+                            } else {
+                                snapshot[k]
+                            };
                             if self.col_lower[c] == self.col_upper[c] {
                                 self.ps.removed_fixed_col(col, self.col_lower[c], 0.0, std::iter::empty());
                                 self.remove_fixed_col_logged(col);
@@ -973,7 +1005,7 @@ impl Presolve<'_> {
         if d * row_side == -INF
             || d * implied_row_bound == INF
             || (CDouble::from(row_side) - CDouble::from(implied_row_bound)).abs()
-                > CDouble::from(self.primal_feastol) / dynamism
+                > at_least_epsilon((CDouble::from(self.primal_feastol) / dynamism).to_f64())
         {
             return Ok(());
         }
@@ -1052,7 +1084,8 @@ impl Presolve<'_> {
                 return Ok(());
             }
             self.row_presolve(eqrow)?;
-            if self.row_deleted[eqrow as usize] != 0 {
+            // (a row that became shorter is before `key`: HiGHS PR #3889)
+            if self.row_deleted[eqrow as usize] != 0 || (!HIGHS_1_15 && self.rowsize[eqrow as usize] < key.0) {
                 eq = self.equations.iter().next().copied();
             } else {
                 use std::ops::Bound::{Excluded, Unbounded};

@@ -190,7 +190,7 @@ impl BinarySemaphore {
 
     /// acquire with the mutex held (the wake-up check reads with `order`)
     fn acquire_locked(&self, mut lg: MutexGuard<'_, ()>, order: Ordering) {
-        let prev = self.count.swap(-1, Relaxed);
+        let prev = self.count.swap(-1, Acquire);
         if prev == 1 {
             self.count.store(0, Relaxed);
             return;
@@ -305,7 +305,10 @@ impl WorkerBunk {
     }
 
     fn pop_sleeper(&self, local: &Deque) -> *const Deque {
-        let mut stack_state = self.sleeper_stack.0.load(Relaxed);
+        // Acquire on every load of the state: next_sleeper of the head is
+        // then the one written before the push that put it there (HiGHS PR
+        // #3992; with weakly ordered memory, as on arm64, it could be older)
+        let mut stack_state = self.sleeper_stack.0.load(Acquire);
         let head;
         loop {
             if stack_state & INDEX_MASK == 0 {
@@ -321,7 +324,7 @@ impl WorkerBunk {
             };
             let mut new_state = (stack_state >> ABA_TAG_SHIFT) + 1;
             new_state = (new_state << ABA_TAG_SHIFT) | new_head_id as u64;
-            match self.sleeper_stack.0.compare_exchange_weak(stack_state, new_state, Acquire, Relaxed) {
+            match self.sleeper_stack.0.compare_exchange_weak(stack_state, new_state, Acquire, Acquire) {
                 Ok(_) => {
                     head = h;
                     break;

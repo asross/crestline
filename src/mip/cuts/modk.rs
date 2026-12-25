@@ -71,7 +71,7 @@ pub fn separate(lp: &mut SepaRound, cutgen: &mut CutGeneration) {
             }
         }
         let mut integral_positive = false;
-        if !lp.transform(&mut vals, &mut upper, &mut solval, &mut inds, &mut rhs, &mut integral_positive, true) {
+        if !lp.transform(&mut vals, &mut upper, &mut solval, &mut inds, &mut rhs, &mut integral_positive, true, false) {
             continue;
         }
         let rowlen = inds.len();

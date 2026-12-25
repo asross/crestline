@@ -1479,9 +1479,10 @@ impl Ctx {
 
             if t.in_presolve {
                 lists.for_each(|&id, _| {
-                    t.cliques[id as usize].num_zero_fixed += 1;
-                    if t.cliques[id as usize].num_active() <= 1 {
-                        t.remove_clique(id);
+                    let c = &mut self.t().cliques[id as usize];
+                    c.num_zero_fixed += 1;
+                    if c.num_active() <= 1 {
+                        self.fix_last_active_and_remove(id);
                     }
                 });
                 continue;
@@ -1492,10 +1493,11 @@ impl Ctx {
             debug_assert!(t.cliquehitinds.is_empty());
             let mut clq: Vec<CliqueVar> = Vec::new();
             lists.for_each(|&id, _| {
+                let t = self.t();
                 let c = &mut t.cliques[id as usize];
                 c.num_zero_fixed += 1;
                 if c.num_active() <= 1 {
-                    t.remove_clique(id);
+                    self.fix_last_active_and_remove(id);
                 } else if c.num_zero_fixed >= 10.max(c.len() >> 1) {
                     let (start, end) = (c.start as usize, c.end as usize);
                     clq.clear();
@@ -1509,6 +1511,56 @@ impl Ctx {
             });
         }
         self.propagate_and_cleanup();
+    }
+
+    /// fixLastActiveAndRemove (HiGHS PR #3220): the last literal that is
+    /// not fixed in an equality clique is true. 1.15.1 dropped the clique,
+    /// and with it the row it stands for, without fixing it
+    fn fix_last_active_and_remove(&mut self, cliqueid: i32) {
+        let c = self.t().cliques[cliqueid as usize];
+        if !HIGHS_1_15 && c.equality && c.num_active() == 1 {
+            for i in c.start..c.end {
+                let e = self.t().entries[i as usize];
+                if !self.dom.is_fixed(e.col()) {
+                    self.fix_col(e.complement(), false);
+                    break;
+                }
+            }
+        }
+        self.t().remove_clique(cliqueid);
+    }
+
+    /// fixSubstitutedCols (HiGHS PR #3819): a substituted column is in no
+    /// clique any more, so no clique passes a fixing of one column of a
+    /// substitution on to the other; until none is left (chains)
+    pub fn fix_substituted_cols(&mut self) {
+        loop {
+            let mut new_fixing = false;
+            for k in 0..self.t().substitutions.len() {
+                let s = self.t().substitutions[k];
+                let (rcol, rval) = (s.replace.col(), s.replace.val());
+                let (fixed, other) = if self.dom.is_fixed(s.substcol) {
+                    (s.substcol, rcol)
+                } else if self.dom.is_fixed(rcol) {
+                    (rcol, s.substcol)
+                } else {
+                    continue;
+                };
+                let v = self.dom.lower(fixed);
+                let val = if rval == 1 { v } else { 1.0 - v };
+                if self.dom.is_fixed(other) && self.dom.lower(other) == val {
+                    continue;
+                }
+                self.dom.fix_col(other, val);
+                if self.dom.infeasible() {
+                    return;
+                }
+                new_fixing = true;
+            }
+            if !new_fixing {
+                return;
+            }
+        }
     }
 
     fn propagate_and_cleanup(&mut self) {

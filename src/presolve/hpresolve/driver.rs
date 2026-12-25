@@ -571,7 +571,7 @@ impl<'h> Presolve<'h> {
 
                 if self.mip.is_some() {
                     let mut num_del_col = 0;
-                    self.apply_conflict_graph_substitutions(&mut num_del_col)?;
+                    self.apply_conflict_graph_substitutions(&mut num_del_col, None)?;
                 }
 
                 if self.analysis.allow_rule[RULE_AGGREGATOR] {

@@ -13,7 +13,7 @@
 
 use super::clique::CDom;
 use super::conflictpool::ConflictPool;
-use super::domain::{DomChg, LOWER, REASON_UNKNOWN, UPPER};
+use super::domain::{DomChg, HIGHS_1_15, LOWER, REASON_UNKNOWN, UPPER};
 use super::nodequeue::Ordf;
 use crate::ffi::sl;
 use crate::util::cdouble::CDouble;
@@ -96,27 +96,40 @@ impl RedcostFixing {
     #[allow(clippy::too_many_arguments)]
     fn find_lurking(
         seq: &mut u64,
-        direction: i32,
-        bound: i32,
-        other_bound: i32,
-        other_finite: bool,
+        direction: i64,
+        bound: f64,
+        other_bound: f64,
         lp_objective: f64,
         redcost: f64,
-        max_steps: i32,
+        max_steps: i64,
         max_steps_exp: i32,
         feastol: f64,
         lower_bound: f64,
         lurk: &mut Lurk,
         other: &mut Lurk,
     ) {
+        // Bounds beyond 32 bits are not handled, or count as infinite (HiGHS
+        // PRs #3241, #3481): in 1.15.1 the 32-bit arithmetic overflowed, and
+        // a step of the wrong sign never ended
+        let max_bound = i32::MAX as f64;
+        if !HIGHS_1_15 && bound.abs() >= max_bound {
+            return;
+        }
+        let other_finite = if HIGHS_1_15 { other_bound.abs() != INF } else { direction as f64 * other_bound < max_bound };
+        let (bound, other_bound) = (bound as i32 as i64, other_bound as i32 as i64);
         if direction as f64 * redcost == INF {
             lurk.clear();
             other.clear();
-            lurk.insert((Ordf(-INF), *seq), bound);
+            lurk.insert((Ordf(-INF), *seq), bound as i32);
             *seq -= 1;
             return;
         }
-        let last = if !other_finite { bound + direction * max_steps } else { other_bound - direction };
+        let last = if !other_finite {
+            let last = bound + direction * max_steps;
+            if HIGHS_1_15 { last } else { direction * (direction * last).min(i32::MAX as i64) }
+        } else {
+            other_bound - direction
+        };
         let mut step = 1;
         let range = direction * (last - bound);
         if range > max_steps {
@@ -136,17 +149,17 @@ impl RedcostFixing {
             // a better lurking bound stored already?
             let useful = lurk
                 .range((Included((Ordf(required), 0)), Unbounded))
-                .all(|(_, &b)| direction * b >= direction * (lurking + step));
+                .all(|(_, &b)| direction * b as i64 >= direction * (lurking + step));
             if !useful {
                 lurking += step;
                 continue;
             }
             let key = (Ordf(required), *seq);
             *seq -= 1;
-            lurk.insert(key, lurking);
+            lurk.insert(key, lurking as i32);
             let dominated: Vec<(Ordf, u64)> = lurk
                 .range((Unbounded, Excluded(key)))
-                .filter(|(_, &b)| direction * b >= direction * lurking)
+                .filter(|(_, &b)| direction * b as i64 >= direction * lurking)
                 .map(|(&k, _)| k)
                 .collect();
             for k in dominated {
@@ -187,16 +200,15 @@ impl RedcostFixing {
             let expshift = expshift.min(max_steps_exp);
             max_steps_exp = max_steps_exp - expshift + 5;
         }
-        let max_steps = 1i32 << max_steps_exp;
+        let max_steps = 1i64 << max_steps_exp;
         for &col in integral_cols {
             let c = col as usize;
             if redcost[c] > feastol {
                 Self::find_lurking(
                     &mut self.seq,
                     1,
-                    lower[c] as i32,
-                    upper[c] as i32,
-                    upper[c] != INF,
+                    lower[c],
+                    upper[c],
                     lp_objective,
                     redcost[c],
                     max_steps,
@@ -210,9 +222,8 @@ impl RedcostFixing {
                 Self::find_lurking(
                     &mut self.seq,
                     -1,
-                    upper[c] as i32,
-                    lower[c] as i32,
-                    lower[c] != -INF,
+                    upper[c],
+                    lower[c],
                     lp_objective,
                     redcost[c],
                     max_steps,

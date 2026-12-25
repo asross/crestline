@@ -6,6 +6,7 @@
 //! `HighsHashTree<K>` (value `()`).
 
 use super::hash::{log2i64, HighsHash};
+use crate::mip::domain::HIGHS_1_15;
 
 const BITS_PER_LEVEL: u32 = 6;
 // Up to depth 9 get_hash_chunks16 shifts right by a non-negative amount.
@@ -508,6 +509,22 @@ fn find_common_leaves<'a, K: HighsHash, V>(
                     break;
                 }
             } else {
+                // the entries of the same hash in either leaf, in any order:
+                // 1.15.1 compares them pairwise and can miss the common one
+                // (HiGHS PR #3327)
+                if !HIGHS_1_15 {
+                    let hash = leaf1.hashes[i];
+                    let run = |leaf: &InnerLeaf<K, V>, s: usize| s + leaf.hashes[s..].iter().take_while(|&&h| h == hash).count();
+                    let (ei, ej) = (run(leaf1, i), run(leaf2, j));
+                    if let Some(e) = leaf1.entries[i..ei].iter().find(|e1| leaf2.entries[j..ej].iter().any(|e2| e1.0 == e2.0)) {
+                        return Some(e);
+                    }
+                    (i, j) = (ei, ej);
+                    if run_ends(leaf1, i) || run_ends(leaf2, j) {
+                        break;
+                    }
+                    continue;
+                }
                 if leaf1.entries[i].0 == leaf2.entries[j].0 {
                     return Some(&leaf1.entries[i]);
                 }

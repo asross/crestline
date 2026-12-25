@@ -1859,6 +1859,11 @@ impl HFactor {
         }
         let max_value = cmax(cmax(m[0], m[1]), cmax(m[2], m[3]));
         self.mc_min_pivot[i_col] = max_value * self.pivot_threshold;
+        // not less than the tolerance: a pivot below it was taken for a
+        // singularity although the column had a larger entry (HiGHS PR #3354)
+        if !crate::mip::domain::HIGHS_1_15 {
+            self.mc_min_pivot[i_col] = cmax(self.mc_min_pivot[i_col], self.pivot_tolerance);
+        }
     }
     fn col_delete(&mut self, i_col: usize, i_row: i32) -> f64 {
         let start = self.mc_start[i_col] as usize;
