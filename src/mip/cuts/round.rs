@@ -42,11 +42,20 @@ pub struct VarBound {
 impl VarBound {
     #[inline]
     pub fn min_value(&self) -> f64 {
-        (crate::util::cdouble::CDouble::from(self.constant) + self.coef.min(0.0)).to_f64()
+        self.with(self.coef.min(0.0))
     }
     #[inline]
     pub fn max_value(&self) -> f64 {
-        (crate::util::cdouble::CDouble::from(self.constant) + self.coef.max(0.0)).to_f64()
+        self.with(self.coef.max(0.0))
+    }
+    /// constant + coef; the double-double sum of an infinite one (probing
+    /// found a bound for a column without one) would be NaN
+    #[inline]
+    fn with(&self, coef: f64) -> f64 {
+        if self.constant.is_infinite() || coef.is_infinite() {
+            return self.constant + coef;
+        }
+        (crate::util::cdouble::CDouble::from(self.constant) + coef).to_f64()
     }
 }
 

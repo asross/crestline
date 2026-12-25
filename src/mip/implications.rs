@@ -1035,3 +1035,16 @@ impl ICtx {
     }
 }
 
+#[test]
+fn var_bound_of_a_column_without_bound() {
+    // x <= 5 if the binary is 0, and unbounded otherwise
+    let mut vub = VarBound { coef: INF, constant: 5.0, origin: -1 };
+    assert_eq!((vub.min_value(), vub.max_value()), (5.0, INF));
+    assert!(!Implications::tighten_vub(&mut vub, INF, 1e-6, 1e-9));
+    assert!(Implications::tighten_vub(&mut vub, 8.0, 1e-6, 1e-9));
+    assert_eq!((vub.coef, vub.constant), (3.0, 5.0));
+    let mut vlb = VarBound { coef: -INF, constant: 5.0, origin: -1 };
+    assert!(!Implications::tighten_vlb(&mut vlb, -INF, 1e-6, 1e-9));
+    assert!(Implications::tighten_vlb(&mut vlb, 1.0, 1e-6, 1e-9));
+    assert_eq!((vlb.coef, vlb.constant), (-4.0, 5.0));
+}
