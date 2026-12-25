@@ -429,7 +429,7 @@ impl ImplicsS {
         let ctx = self.ctx(std::ptr::null());
         let h = self.host(&ctx);
         let d = globaldom.cdom();
-        let mut vb = crate::mip::cuts::round::VarBound { coef: 0.0, constant: 0.0 };
+        let mut vb = crate::mip::cuts::round::VarBound::default();
         // SAFETY: the views and arrays of num_col entries
         let c = unsafe {
             imf::highs_rs_implics_best_vb(

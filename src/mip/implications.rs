@@ -37,10 +37,12 @@ pub struct Substitution {
     pub offset: f64,
 }
 
-#[derive(Clone, Default)]
-struct Implics {
-    implics: Vec<DomChg>,
-    computed: bool,
+/// HighsImplications::Implication: the bounds of a column that a value of a
+/// binary column implies
+#[derive(Clone, Copy)]
+struct Implication {
+    lb: f64,
+    ub: f64,
 }
 
 /// The MIP solver's parts the implications use
@@ -79,6 +81,8 @@ pub struct CImp {
     pub clique_is_full: unsafe extern "C" fn(*mut c_void) -> bool,
     /// &cliquetable.numNeighbourhoodQueries
     pub clique_num_queries: unsafe extern "C" fn(*mut c_void) -> *mut i64,
+    /// cliquetable.cleanupFixed(globaldom)
+    pub clique_cleanup_fixed: unsafe extern "C" fn(*mut c_void),
     /// cliquetable.runCliqueMerging(globaldom)
     pub run_clique_merging: unsafe extern "C" fn(*mut c_void),
     /// mipsolver.mipdata_->numCliqueEntriesAfterFirstPresolve
@@ -115,25 +119,27 @@ fn cmin(a: f64, b: f64) -> f64 {
     }
 }
 
-/// HighsDomainChange::operator<
-fn domchg_less(a: &DomChg, b: &DomChg) -> bool {
-    if a.column != b.column {
-        return a.column < b.column;
-    }
-    if a.boundtype != b.boundtype {
-        return a.boundtype < b.boundtype;
-    }
-    a.boundval < b.boundval
+/// ImplIdx: a binary column at a value
+#[inline]
+fn impl_idx(col: i32, val: bool) -> usize {
+    2 * col as usize + val as usize
 }
 
 pub struct Implications {
     next_cleanup_call: i32,
-    implications: Vec<Implics>,
+    /// by impl_idx, for the columns that are not binary
+    implications: Vec<HighsHashTree<i32, Implication>>,
+    /// the binary columns that have an implication on a column
+    reverse_implications: Vec<HighsHashTree<i32>>,
+    has_probed: Vec<u8>,
     pub num_implications: i64,
     num_var_bounds: i64,
     max_var_bounds: i64,
     vubs: Vec<HighsHashTree<i32, VarBound>>,
     vlbs: Vec<HighsHashTree<i32, VarBound>>,
+    /// by row: the (column, binary column) of the variable bounds with that
+    /// origin, some of which may be replaced
+    row_to_var_bounds: Vec<HighsHashTree<i32, i32>>,
     pub substitutions: Vec<Substitution>,
     colsubstituted: Vec<u8>,
 }
@@ -143,27 +149,102 @@ fn calc_max_var_bounds(numcol: i32) -> i64 {
 }
 
 impl Implications {
-    pub fn new(numcol: i32, num_nonzero: i32) -> Self {
-        let n = numcol as usize;
-        Implications {
+    pub fn new(numcol: i32, numrow: i32, num_nonzero: i32) -> Self {
+        let mut t = Implications {
             next_cleanup_call: num_nonzero,
-            implications: vec![Implics::default(); 2 * n],
+            implications: Vec::new(),
+            reverse_implications: Vec::new(),
+            has_probed: Vec::new(),
             num_implications: 0,
             num_var_bounds: 0,
-            max_var_bounds: calc_max_var_bounds(numcol),
-            vubs: (0..n).map(|_| HighsHashTree::new()).collect(),
-            vlbs: (0..n).map(|_| HighsHashTree::new()).collect(),
+            max_var_bounds: 0,
+            vubs: Vec::new(),
+            vlbs: Vec::new(),
+            row_to_var_bounds: Vec::new(),
             substitutions: Vec::new(),
-            colsubstituted: vec![0; n],
-        }
+            colsubstituted: Vec::new(),
+        };
+        t.resize(numcol, numrow);
+        t
+    }
+
+    pub fn resize(&mut self, numcol: i32, numrow: i32) {
+        let (n, m) = (numcol as usize, numrow as usize);
+        self.implications.resize_with(2 * n, HighsHashTree::new);
+        self.has_probed.resize(2 * n, 0);
+        self.reverse_implications.resize_with(n, HighsHashTree::new);
+        self.colsubstituted.resize(n, 0);
+        self.vubs.resize_with(n, HighsHashTree::new);
+        self.vlbs.resize_with(n, HighsHashTree::new);
+        self.row_to_var_bounds.resize_with(m, HighsHashTree::new);
+        self.max_var_bounds = calc_max_var_bounds(numcol);
     }
 
     pub fn too_many_var_bounds(&self) -> bool {
         self.num_var_bounds >= self.max_var_bounds
     }
 
-    pub fn implications_cached(&self, col: i32, val: bool) -> bool {
-        self.implications[2 * col as usize + val as usize].computed
+    pub fn probed_before(&self, col: i32, val: bool) -> bool {
+        self.has_probed[impl_idx(col, val)] != 0
+    }
+
+    /// addImplication
+    fn add_implication(&mut self, idx: usize, col: i32, mut implic: Implication, isint: bool, feastol: f64) {
+        if isint {
+            implic.lb = (implic.lb - feastol).ceil();
+            implic.ub = (implic.ub + feastol).floor();
+        }
+        let (cur, inserted) = self.implications[idx].insert_or_get(col, implic);
+        if implic.lb != -INF && (inserted || cur.lb == -INF) {
+            self.num_implications += 1;
+        }
+        if implic.ub != INF && (inserted || cur.ub == INF) {
+            self.num_implications += 1;
+        }
+        cur.lb = cmax(implic.lb, cur.lb);
+        cur.ub = cmin(implic.ub, cur.ub);
+        self.reverse_implications[col as usize].insert((idx / 2) as i32, ());
+    }
+
+    /// rowModified: no variable bound has the row as its origin any more
+    pub fn row_modified(&mut self, row: i32) {
+        let bounds = &mut self.row_to_var_bounds[row as usize];
+        if bounds.is_empty() {
+            return;
+        }
+        for (col, bincol) in std::mem::take(bounds).entries() {
+            for vbs in [&mut self.vlbs, &mut self.vubs] {
+                if let Some(vb) = vbs[col as usize].find_mut(&bincol) {
+                    if vb.origin == row {
+                        vb.origin = -1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// reindexRows
+    pub fn reindex_rows(&mut self, numrow: i32, new_row: &[i32]) {
+        self.row_to_var_bounds.clear();
+        self.row_to_var_bounds.resize_with(numrow as usize, HighsHashTree::new);
+        let rows = &mut self.row_to_var_bounds;
+        for col in 0..self.vlbs.len() {
+            for vbs in [&mut self.vlbs, &mut self.vubs] {
+                vbs[col].for_each_mut(|&bincol, vb| {
+                    if vb.origin >= 0 {
+                        vb.origin = new_row[vb.origin as usize];
+                        if vb.origin >= 0 {
+                            rows[vb.origin as usize].insert(col as i32, bincol);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// getVlbs(col) / getVubs(col) in order
+    pub fn var_bounds(&self, col: i32, vlb: bool) -> Vec<(i32, VarBound)> {
+        if vlb { &self.vlbs } else { &self.vubs }[col as usize].entries()
     }
 
     /// strengthenVarBound
@@ -186,12 +267,14 @@ impl Implications {
         vbnd.coef = mm * (downaj + cmax(fj - f0, 0.0) / (1.0 - f0));
     }
 
-    /// addVUB(col, vubcol, coef, constant, colupperbound, colisintegral)
-    pub fn add_vub(&mut self, col: i32, vubcol: i32, coef: f64, constant: f64, colub: f64, isint: bool, feastol: f64) {
+    /// addVUB(col, vubcol, coef, constant, colupperbound, colisintegral,
+    /// origin)
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_vub(&mut self, col: i32, vubcol: i32, coef: f64, constant: f64, colub: f64, isint: bool, feastol: f64, origin: i32) {
         if self.too_many_var_bounds() {
             return;
         }
-        let mut vub = VarBound { coef, constant };
+        let mut vub = VarBound { coef, constant, origin };
         if isint {
             Self::strengthen_var_bound(&mut vub, 1);
             if vub.coef == 0.0 {
@@ -210,14 +293,19 @@ impl Implications {
         } else {
             self.num_var_bounds += 1;
         }
+        if origin >= 0 {
+            self.row_to_var_bounds[origin as usize].insert(col, vubcol);
+        }
     }
 
-    /// addVLB(col, vlbcol, coef, constant, collowerbound, colisintegral)
-    pub fn add_vlb(&mut self, col: i32, vlbcol: i32, coef: f64, constant: f64, collb: f64, isint: bool, feastol: f64) {
+    /// addVLB(col, vlbcol, coef, constant, collowerbound, colisintegral,
+    /// origin)
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_vlb(&mut self, col: i32, vlbcol: i32, coef: f64, constant: f64, collb: f64, isint: bool, feastol: f64, origin: i32) {
         if self.too_many_var_bounds() {
             return;
         }
-        let mut vlb = VarBound { coef, constant };
+        let mut vlb = VarBound { coef, constant, origin };
         if isint {
             Self::strengthen_var_bound(&mut vlb, -1);
             if vlb.coef == 0.0 {
@@ -236,20 +324,37 @@ impl Implications {
         } else {
             self.num_var_bounds += 1;
         }
+        if origin >= 0 {
+            self.row_to_var_bounds[origin as usize].insert(col, vlbcol);
+        }
     }
 
-    /// addVUB(col, vubcol, coef, constant) with the global domain's bound
-    pub fn add_vub_g(&mut self, g: &CDom, col: i32, vubcol: i32, coef: f64, constant: f64) {
-        self.add_vub(col, vubcol, coef, constant, g.upper(col), g.is_integral(col), g.feastol);
+    /// addVUB(col, vubcol, coef, constant, origin) with the global domain's
+    /// bound
+    pub fn add_vub_g(&mut self, g: &CDom, col: i32, vubcol: i32, coef: f64, constant: f64, origin: i32) {
+        self.add_vub(col, vubcol, coef, constant, g.upper(col), g.is_integral(col), g.feastol, origin);
     }
 
-    /// addVLB(col, vlbcol, coef, constant) with the global domain's bound
-    pub fn add_vlb_g(&mut self, g: &CDom, col: i32, vlbcol: i32, coef: f64, constant: f64) {
-        self.add_vlb(col, vlbcol, coef, constant, g.lower(col), g.is_integral(col), g.feastol);
+    /// addVLB(col, vlbcol, coef, constant, origin) with the global domain's
+    /// bound
+    pub fn add_vlb_g(&mut self, g: &CDom, col: i32, vlbcol: i32, coef: f64, constant: f64, origin: i32) {
+        self.add_vlb(col, vlbcol, coef, constant, g.lower(col), g.is_integral(col), g.feastol, origin);
     }
 
     pub fn column_transformed(&mut self, col: i32, scale: f64, constant: f64) {
         let c = col as usize;
+        let implications = &mut self.implications;
+        self.reverse_implications[c].for_each(|&bincol, _| {
+            for val in [false, true] {
+                if let Some(i) = implications[impl_idx(bincol, val)].find_mut(&col) {
+                    if scale < 0.0 {
+                        std::mem::swap(&mut i.lb, &mut i.ub);
+                    }
+                    i.lb = (i.lb - constant) / scale;
+                    i.ub = (i.ub - constant) / scale;
+                }
+            }
+        });
         if scale < 0.0 {
             std::mem::swap(&mut self.vubs[c], &mut self.vlbs[c]);
         }
@@ -281,7 +386,7 @@ impl Implications {
         best_ub: &mut f64,
     ) -> (i32, VarBound) {
         let feastol = imp.feastol;
-        let mut best = (-1, VarBound { coef: 0.0, constant: INF });
+        let mut best = (-1, VarBound { coef: 0.0, constant: INF, origin: -1 });
         let mut minbest_ub = *best_ub;
         let mut best_ub_dist = INF;
         let mut best_nodes: i64 = 0;
@@ -351,7 +456,7 @@ impl Implications {
         best_lb: &mut f64,
     ) -> (i32, VarBound) {
         let feastol = imp.feastol;
-        let mut best = (-1, VarBound { coef: 0.0, constant: -INF });
+        let mut best = (-1, VarBound { coef: 0.0, constant: -INF, origin: -1 });
         let mut maxbest_lb = *best_lb;
         let mut best_lb_dist = INF;
         let mut best_nodes: i64 = 0;

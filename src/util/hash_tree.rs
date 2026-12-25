@@ -706,6 +706,17 @@ impl<K: HighsHash, V> HighsHashTree<K, V> {
         });
     }
 
+    /// The entries, in for_each's order
+    pub fn entries(&self) -> Vec<(K, V)>
+    where
+        K: Copy,
+        V: Copy,
+    {
+        let mut v = Vec::new();
+        self.for_each(|k, x| v.push((*k, *x)));
+        v
+    }
+
     pub fn for_each_mut(&mut self, mut f: impl FnMut(&K, &mut V)) {
         for_each_mut_recurse(&mut self.root, &mut f);
     }
