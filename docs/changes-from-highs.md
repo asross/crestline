@@ -1,6 +1,6 @@
 # HiGHS bugs, and what Crestline changes
 
-Crestline is a port of HiGHS 1.15.1. This page sums up, as of 2026-12-24
+Crestline is a port of HiGHS 1.15.1. This page sums up, as of 2026-12-25
 (Crestline 0.1.8), the HiGHS bugs we found, the bugs HiGHS has fixed since
 1.15.1 and Crestline with it, and what Crestline does differently. "HiGHS
 today" is its `latest` branch at 84acc16 (2026-12-23, after 1.16.1). The
@@ -83,6 +83,13 @@ needed them:
   scheduler's list of idle workers on arm64 ([#3992](https://github.com/ERGO-Code/HiGHS/pull/3992));
 - since before 0.1.8: [#3223](https://github.com/ERGO-Code/HiGHS/pull/3223) (dual proofs), [#3234](https://github.com/ERGO-Code/HiGHS/pull/3234) and [#3468](https://github.com/ERGO-Code/HiGHS/pull/3468)
   (`strengthenInequalities`) and [#3182](https://github.com/ERGO-Code/HiGHS/pull/3182) (a symmetry crash).
+
+The fixes cost no speed that we can measure: against 0.1.7, MIPLIB at 300 s
+gives 93 = 93 solved on one thread (x86-64, time 0.985 [0.967, 1.002]) and
+98 = 98 on four (arm64, 1.009 [0.991, 1.029]), and the ten hardest models of
+the private suite, eight seeds each on two threads, take 1.006
+[0.997, 1.015] / 1.006 [0.996, 1.016] of the time to a 1% gap
+(arm64 / x86-64; runs 51659595838, 51659599175, 51658003806).
 
 The feature `highs_dual_proofs` restores 1.15.1's code for the CI oracle.
 What HiGHS has added since 1.15.1 to solve models faster is not here.
