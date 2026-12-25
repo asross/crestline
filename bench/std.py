@@ -169,7 +169,7 @@ def parse(solver, out, wall):
                 traj.append([float(m.group(2)), float(m.group(1))])
         raw = g(r'^  Status\s+(.*)$') or g(r'^Model status\s*:\s*(.*)$')
         primal = num(g(r'^  Primal bound\s+(\S+)')) if re.search(r'^  Primal bound', out, re.M) else num(g(r'^Objective value\s*:\s*(\S+)'))
-        return dict(raw=raw, primal=primal, dual=num(g(r'^  Dual bound\s+(\S+)')), traj=traj,
+        return dict(raw=raw, primal=primal, dual=num(g(r'^  Dual bound\s+(\S+)')), traj=traj, src=g(r'^((?:Local-MIP|Conflict search): .*)$'),
                     nodes=int(g(r'^  Nodes\s+(\d+)') or 0),
                     iters={k: int(v) for k, v in re.findall(r'^(\w+)\s+iterations\s*:\s*(\d+)', out, re.M)}, solver_time=num(g(r'^  Timing\s+(\S+)') or g(r'^HiGHS run time\s*:\s*(\S+)')))
     if solver == 'scip':
