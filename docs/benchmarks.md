@@ -27,7 +27,9 @@ kept in `actions/cache`; none are committed.
   release binary is (static, gcc), plus crest's target CPU (x86-64-v3 on
   x86_64, the default on arm64) and LTO: against `highs` it measures the
   build flags, against `crest` the algorithm alone;
+  `highs-src@COMMIT` is that HiGHS commit or tag built the same way;
 - **scip**: SCIP from the `pyscipopt` wheel (its bundled SCIP and SoPlex);
+- **popso**: version 0.19.0 from PyPI, off by default;
 - **cbc**: Ubuntu 24.04's `coinor-cbc` (2.10), off by default (slow).
 
 Default settings and relative gap 1e-4 (HiGHS's default; set for SCIP and
@@ -247,6 +249,35 @@ Triage:
   the same bookkeeping; not isolated yet). PR #3310 changes a heuristic
   and needs its own measurement.
 - perturbed private: none.
+
+## Where Crestline stands (December 2026)
+
+MIPLIB 2017 benchmark (240 models, 300 s, gap 1e-4), all solvers of a model
+back to back on the same GitHub runner. Crestline 0.1.7; 0.1.8 solves as
+many (93 and 98).
+
+| | 1 thread, x86-64: solved | sgm time | primal integral | 4 threads, arm64: solved | sgm time | primal integral |
+|---|---|---|---|---|---|---|
+| Crestline 0.1.7 | 93 | 140.1 s | 0.0849 | 98 | 133.3 s | 0.0836 |
+| HiGHS 1.16.1 | 92 | 140.2 s | 0.0813 | 101 | 133.0 s | 0.0794 |
+| [popso](https://github.com/gozwei/popso) 0.19.0 | **107** | **96.4 s** | **0.0315** | **125** | **72.4 s** | **0.0173** |
+| SCIP 10.0 | 76 | 163.5 s | 0.1445 | | | |
+
+No wrong answers. (Runs 51620055325; 51617881972 and, for popso,
+51620058967, on the same kind of runner but not back to back.)
+
+- **HiGHS** has caught up since 1.15.1 (87 and 82 solved in November, below):
+  Crestline's time is 0.999 [0.902, 1.117] of 1.16.1's on one thread and
+  1.005 [0.897, 1.132] on four, over the models either solves. What it added
+  is to be ported.
+- **popso** says it was tuned on this set, and it solves some rare kinds of
+  model by a method of their own. Without the 20 models for which, by our
+  reading of its source, it has one, it still leads: 87 against 83 (Crestline)
+  and 83 (HiGHS) on one thread, 105 against 89 and 93 on four. Six of its runs
+  on four threads stopped at its default memory limit.
+- **Commercial solvers** are not run here. On
+  [Mittelmann's tables](https://plato.asu.edu/ftp/milp.html) (12 threads,
+  2 h) COPT solves 225 of these models, HiGHS 1.16.1 187 and SCIP 10 136.
 
 ## Baseline
 
