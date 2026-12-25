@@ -250,6 +250,21 @@ Triage:
   and needs its own measurement.
 - perturbed private: none.
 
+**Third campaign** (2026-12-25, the fixes of 0.1.8, run 51809527245 on x64,
+against HiGHS 1.16.1; without the private models):
+
+| source | models | crest solves | crest flagged | of which crest-only |
+|---|---|---|---|---|
+| random | 2000 | 4000 | 135 | 19 |
+| check/instances | 75 | 150 | 0 | 0 |
+| MIPLIB collection, easy, <= 20k nonzeros | 245 | 490 | 5 | 1 |
+
+Against the last campaign on the same models (run 45402655894, 0.1.4), 19
+flags are gone and 9 are new. Of the new ones, 6 are HiGHS 1.16.1's answer
+too, one was a wrong "infeasible" before, and two are random model 1426 (off
+by 2e-5), one of the tiny-coefficient models: with presolve off HiGHS's
+latest branch calls it infeasible.
+
 ## Where Crestline stands (December 2026)
 
 MIPLIB 2017 benchmark (240 models, 300 s, gap 1e-4), all solvers of a model
