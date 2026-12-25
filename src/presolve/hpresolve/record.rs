@@ -28,6 +28,8 @@ macro_rules! record_bytes {
 pub struct Recorder {
     pub orig_col_index: Vec<i32>,
     pub orig_row_index: Vec<i32>,
+    /// ROW_ORIGINAL, ROW_CUT or ROW_APPENDED
+    pub orig_row_type: Vec<u8>,
     /// bytes not yet appended to the C++ stack
     pub buf: Vec<u8>,
     /// (type, position) of the reductions not yet appended; positions count
@@ -47,6 +49,18 @@ pub type Nz = (i32, f64);
 
 impl Recorder {
     #[inline]
+    pub fn is_cut_row(&self, row: i32) -> bool {
+        self.orig_row_type[row as usize] == ROW_CUT
+    }
+
+    /// compressIndexMaps
+    pub fn compress_index_maps(&mut self, new_row_index: &[i32], new_col_index: &[i32]) {
+        compress_index_map(new_col_index, &mut self.orig_col_index);
+        compress_index_map(new_row_index, &mut self.orig_row_index);
+        compress_index_map(new_row_index, &mut self.orig_row_type);
+    }
+
+    #[inline]
     fn added(&mut self, kind: u8) {
         self.reductions.push((kind, self.base + self.buf.len()));
         self.num_reductions += 1;
@@ -59,7 +73,6 @@ impl Recorder {
             let orig = match map {
                 Map::Col => self.orig_col_index[i as usize],
                 Map::Row => self.orig_row_index[i as usize],
-                Map::None => i,
             };
             let mut b = [0u8; 16];
             b[0..4].copy_from_slice(&orig.to_ne_bytes());
@@ -98,17 +111,6 @@ impl Recorder {
         self.push_vec(row_vec, Map::Col);
         self.push_vec(col_vec, Map::Row);
         self.added(FREE_COL_SUBSTITUTION);
-    }
-
-    pub fn slack_col_substitution(&mut self, row: i32, col: i32, rhs: f64, row_vec: impl Iterator<Item = Nz>) {
-        let b = record_bytes!(SlackColSubstitution {
-            rhs: rhs,
-            row: self.orig_row_index[row as usize],
-            col: self.orig_col_index[col as usize],
-        });
-        self.buf.extend_from_slice(&b);
-        self.push_vec(row_vec, Map::Col);
-        self.added(SLACK_COL_SUBSTITUTION);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -164,8 +166,6 @@ impl Recorder {
         self.added(EQUALITY_ROW_ADDITION);
     }
 
-    /// target rows are (row, scale) with presolved row indices: the C++
-    /// pushes them as given
     pub fn equality_row_additions(
         &mut self,
         added_eq_row: i32,
@@ -175,7 +175,7 @@ impl Recorder {
         let b = record_bytes!(EqualityRowAdditions { added_eq_row: self.orig_row_index[added_eq_row as usize] });
         self.buf.extend_from_slice(&b);
         self.push_vec(eq_row_vec, Map::Col);
-        self.push_vec(target_rows.iter().copied(), Map::None);
+        self.push_vec(target_rows.iter().copied(), Map::Row);
         self.added(EQUALITY_ROW_ADDITIONS);
     }
 
@@ -223,6 +223,13 @@ impl Recorder {
         let b = record_bytes!(RedundantRow { row: self.orig_row_index[row as usize] });
         self.buf.extend_from_slice(&b);
         self.added(REDUNDANT_ROW);
+    }
+
+    pub fn implied_equation(&mut self, row: i32, at_lower: bool, row_vec: impl Iterator<Item = Nz>) {
+        let b = record_bytes!(ImpliedEquation { row: self.orig_row_index[row as usize], at_lower: at_lower as u8 });
+        self.buf.extend_from_slice(&b);
+        self.push_vec(row_vec, Map::Col);
+        self.added(IMPLIED_EQUATION);
     }
 
     pub fn forcing_row(&mut self, row: i32, row_vec: impl Iterator<Item = Nz>, side: f64, row_type: i32) {
@@ -340,5 +347,4 @@ impl Recorder {
 enum Map {
     Col,
     Row,
-    None,
 }

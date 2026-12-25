@@ -681,10 +681,7 @@ pub fn add_clique(ms: &MipSolver, vars: &mut [CliqueVar], equality: bool, origin
 /// cliquetable.extractCliques(mipsolver, transformRows)
 pub fn extract_cliques(ms: &MipSolver, transform_rows: bool) {
     let d = ms.d();
-    // getNonCutRows
-    let orig_rows = ms.orig().num_row;
-    let rows: Vec<i32> =
-        (0..ms.num_row()).filter(|&r| d.postsolve_stack.orig_row_index[r as usize] < orig_rows).collect();
+    let rows = d.postsolve_stack.non_cut_rows();
     let r = CRows {
         rows: rows.as_ptr(),
         num_rows: rows.len() as i32,

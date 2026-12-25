@@ -580,48 +580,6 @@ impl Presolve<'_> {
         self.row_presolve(removerow)
     }
 
-    pub(crate) fn remove_slacks(&mut self) -> R {
-        for i_col in 0..self.num_col {
-            let c = i_col as usize;
-            if self.col_deleted[c] != 0 {
-                continue;
-            }
-            if self.colsize[c] != 1 {
-                continue;
-            }
-            if self.integrality[c] == INTEGER {
-                continue;
-            }
-            let coliter = self.colhead[c];
-            let i_row = self.a_row[coliter as usize];
-            if !self.is_equation(i_row) {
-                continue;
-            }
-            let r = i_row as usize;
-            let lower = self.col_lower[c];
-            let upper = self.col_upper[c];
-            let cost = self.col_cost[c];
-            let rhs = self.row_lower[r];
-            let coeff = self.a_value[coliter as usize];
-            self.row_lower[r] = if coeff > 0.0 { (-coeff).mul_add_c(upper, rhs) } else { (-coeff).mul_add_c(lower, rhs) };
-            self.row_upper[r] = if coeff > 0.0 { (-coeff).mul_add_c(lower, rhs) } else { (-coeff).mul_add_c(upper, rhs) };
-            if cost != 0.0 {
-                let multiplier = cost / coeff;
-                let mut w = PreOrder::new(self.rowroot[r]);
-                while let Some(p) = w.next(&self.ar_left, &self.ar_right) {
-                    let lc = self.a_col[p] as usize;
-                    let lv = self.a_value[p];
-                    self.col_cost[lc] = (-multiplier).mul_add_c(lv, self.col_cost[lc]);
-                }
-                self.offset = multiplier.mul_add_c(rhs, self.offset);
-            }
-            self.ps.slack_col_substitution(i_row, i_col, rhs, row_iter!(self, i_row));
-            self.mark_col_deleted(i_col);
-            self.unlink(coliter);
-        }
-        Ok(())
-    }
-
     pub(crate) fn sparsify(&mut self) -> R {
         let logging_on = self.analysis.logging_on;
         if logging_on {

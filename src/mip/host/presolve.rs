@@ -18,7 +18,7 @@ use crate::lp_data::LogType;
 use crate::presolve::hpresolve::driver::Input;
 use crate::presolve::hpresolve::ffi::{CModel, CSlice, Host, LiftOpp, MipEnv};
 use crate::presolve::hpresolve::{MipInfo, Presolve};
-use crate::presolve::postsolve::{self, compress_index_maps, Reduction, Stack, Tolerances};
+use crate::presolve::postsolve::{self, Reduction, Stack, Tolerances};
 use std::ffi::{c_char, c_void, CStr};
 
 /// HighsPresolveStatus::kNotSet
@@ -38,8 +38,8 @@ pub fn undo_primal(ms: &MipSolver, s: &PostsolveStack, sol: &mut Solution) {
         mip_feasibility: o.mip_feasibility_tolerance,
     };
     sol.dual_valid = false;
-    sol.col_value.resize(s.orig_num_col as usize, 0.0);
-    sol.row_value.resize(s.orig_num_row as usize, 0.0);
+    sol.col_value.resize(s.next_col_index as usize, 0.0);
+    sol.row_value.resize(s.next_row_index as usize, 0.0);
     let mut x = postsolve::Solution {
         col_value: &mut sol.col_value,
         row_value: &mut sol.row_value,
@@ -49,35 +49,17 @@ pub fn undo_primal(ms: &MipSolver, s: &PostsolveStack, sol: &mut Solution) {
     };
     let mut basis = postsolve::Basis { col_status: &mut [], row_status: &mut [], valid: false };
     postsolve::undo(&stack_of(s), &tol, &mut x, &mut basis, 0, -1);
+    sol.col_value.truncate(s.orig_num_col as usize);
+    sol.row_value.truncate(s.orig_num_row as usize);
 }
 
 /// getReducedPrimalSolution(origPrimalSolution)
 pub fn reduced_primal(s: &PostsolveStack, orig: &[f64]) -> Vec<f64> {
     let mut v = orig.to_vec();
+    v.resize(s.next_col_index as usize, 0.0);
     postsolve::reduced_primal_solution(&stack_of(s), &mut v);
     v.truncate(s.orig_col_index.len());
     v
-}
-
-/// appendCutsToModel(numCuts)
-pub fn append_cuts_to_model(s: &mut PostsolveStack, num_cuts: i32) {
-    for _ in 0..num_cuts {
-        s.orig_row_index.push(s.orig_num_row);
-        s.orig_num_row += 1;
-    }
-}
-
-/// removeCutsFromModel(numCuts)
-pub fn remove_cuts_from_model(s: &mut PostsolveStack, num_cuts: i32) {
-    s.orig_num_row -= num_cuts;
-    let mut size = s.orig_row_index.len();
-    for i in (1..=s.orig_row_index.len()).rev() {
-        if s.orig_row_index[i - 1] < s.orig_num_row {
-            break;
-        }
-        size -= 1;
-    }
-    s.orig_row_index.truncate(size);
 }
 
 /// The state of a presolve run (HPresolveRust.cpp's Ctx)
@@ -193,10 +175,7 @@ extern "C" fn h_shrink(c: *mut c_void, new_col: *const i32, nc: usize, new_row: 
     let d = ms.d();
     // SAFETY: the presolve's index maps of these lengths
     let (new_col, new_row) = unsafe { (sl(new_col, nc).to_vec(), sl(new_row, nr).to_vec()) };
-    let s = &mut d.postsolve_stack;
-    let (num_row, num_col) = compress_index_maps(&mut s.orig_row_index, &mut s.orig_col_index, &new_row, &new_col);
-    s.orig_row_index.truncate(num_row);
-    s.orig_col_index.truncate(num_col);
+    d.postsolve_stack.compress_index_maps(&new_row, &new_col);
     d.sc.row_matrix_set = false;
     d.objective_function = ObjFunc::new(ms);
     let fresh = DomS::new(ms);
@@ -413,7 +392,6 @@ pub fn run_mip_presolve(ms: &mut MipSolver, limit: i32) {
         feastol: d.sc.feastol,
         cliquetable: &mut *d.cliquetable,
         implications: d.implications.rs(),
-        orig_num_row: ms.orig().num_row,
         num_restarts: d.sc.num_restarts,
         submip: ms.submip,
     };
@@ -437,6 +415,7 @@ pub fn run_mip_presolve(ms: &mut MipSolver, limit: i32) {
             a_value: &lp.a.value,
             orig_col_index: &s.orig_col_index,
             orig_row_index: &s.orig_row_index,
+            orig_row_type: &s.orig_row_type,
             stack_data_size: s.data.len(),
             num_reductions: s.reductions.len(),
             presolve_reduction_limit: limit.max(-1),

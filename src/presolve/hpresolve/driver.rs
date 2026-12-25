@@ -45,6 +45,7 @@ pub struct Input<'a> {
     pub a_value: &'a [f64],
     pub orig_col_index: &'a [i32],
     pub orig_row_index: &'a [i32],
+    pub orig_row_type: &'a [u8],
     pub stack_data_size: usize,
     pub num_reductions: usize,
     pub presolve_reduction_limit: i32,
@@ -134,6 +135,7 @@ impl<'h> Presolve<'h> {
             ps: Recorder {
                 orig_col_index: inp.orig_col_index.to_vec(),
                 orig_row_index: inp.orig_row_index.to_vec(),
+                orig_row_type: inp.orig_row_type.to_vec(),
                 base: inp.stack_data_size,
                 num_reductions: inp.num_reductions,
                 ..Default::default()
@@ -390,14 +392,7 @@ impl<'h> Presolve<'h> {
 
         // postsolve stack: the records so far, then the index maps
         self.flush();
-        let (r, c) = crate::presolve::postsolve::compress_index_maps(
-            &mut self.ps.orig_row_index,
-            &mut self.ps.orig_col_index,
-            &new_row_index,
-            &new_col_index,
-        );
-        self.ps.orig_row_index.truncate(r);
-        self.ps.orig_col_index.truncate(c);
+        self.ps.compress_index_maps(&new_row_index, &new_col_index);
 
         self.implied_row_bounds.shrink(&new_row_index, nr);
         self.implied_dual_row_bounds.shrink(&new_col_index, nc);
@@ -686,9 +681,6 @@ impl<'h> Presolve<'h> {
                 break;
             }
 
-            if self.opt.presolve_remove_slacks {
-                self.remove_slacks()?;
-            }
             self.report(silent);
         } else {
             self.log_user(LOG_INFO, "\nPresolve is switched off\n");
@@ -756,7 +748,7 @@ impl<'h> Presolve<'h> {
                 let mut numcuts = 0;
                 let mut i = self.num_row - 1;
                 while i >= 0 {
-                    if self.ps.orig_row_index[i as usize] < m.orig_num_row {
+                    if !self.ps.is_cut_row(i) {
                         break;
                     }
                     numcuts += 1;

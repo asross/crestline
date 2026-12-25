@@ -170,7 +170,6 @@ pub struct Options {
     pub mip_lifting_for_probing: i32,
     pub presolve_off: bool,
     pub lp_presolve_requires_basis_postsolve: bool,
-    pub presolve_remove_slacks: bool,
     pub output_flag: bool,
     pub timeless_log: bool,
     pub use_implied_bounds_from_presolve: bool,
@@ -188,7 +187,6 @@ pub struct MipInfo {
     /// classes hold these handles)
     pub cliquetable: *mut CliqueTable,
     pub implications: *mut Implications,
-    pub orig_num_row: i32,
     pub num_restarts: i32,
     pub submip: bool,
 }
@@ -1510,10 +1508,8 @@ impl Presolve<'_> {
             if implied_bound.abs() * TINY > s.primal_feastol {
                 return Ok(());
             }
-            let use_impl_bound = match s.mip {
-                None => true,
-                Some(m) => s.ps.orig_row_index[row as usize] < m.orig_num_row,
-            };
+            // a cut can be removed: it must not make a column implied free
+            let use_impl_bound = s.mip.is_none() || !s.ps.is_cut_row(row);
             let c = col as usize;
             if direction as f64 * val > 0.0 {
                 let update_col_bound = s.mip.is_some()

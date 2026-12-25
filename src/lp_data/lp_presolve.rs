@@ -19,7 +19,7 @@ use super::sparse::Buf;
 use super::LogType;
 use crate::presolve::hpresolve::ffi::{CModel, CSlice, Host, LiftOpp, MipEnv};
 use crate::presolve::hpresolve::{Input, Options, Presolve};
-use crate::presolve::postsolve::{self, compress_index_maps, Reduction, Stack, Tolerances};
+use crate::presolve::postsolve::{self, compress_index_map, Reduction, Stack, Tolerances, ROW_APPENDED, ROW_CUT, ROW_ORIGINAL};
 use crate::simplex::lp_solver::LpSolver;
 use std::ffi::{c_char, c_void, CStr};
 
@@ -30,9 +30,16 @@ pub struct PostsolveStack {
     pub reductions: Vec<Reduction>,
     pub orig_col_index: Vec<i32>,
     pub orig_row_index: Vec<i32>,
+    /// ROW_ORIGINAL, ROW_CUT or ROW_APPENDED
+    pub orig_row_type: Vec<u8>,
     pub linearly_transformable: Vec<u8>,
     pub orig_num_col: i32,
+    /// with the cuts that are in the model
     pub orig_num_row: i32,
+    /// the index of the next row or column added to the model: the size of
+    /// the solutions that postsolve works on
+    pub next_row_index: i32,
+    pub next_col_index: i32,
 }
 
 impl Default for PostsolveStack {
@@ -42,9 +49,12 @@ impl Default for PostsolveStack {
             reductions: Vec::new(),
             orig_col_index: Vec::new(),
             orig_row_index: Vec::new(),
+            orig_row_type: Vec::new(),
             linearly_transformable: Vec::new(),
             orig_num_col: -1,
             orig_num_row: -1,
+            next_row_index: -1,
+            next_col_index: -1,
         }
     }
 }
@@ -54,27 +64,74 @@ impl PostsolveStack {
     pub fn initialize_index_maps(&mut self, num_row: i32, num_col: i32) {
         self.orig_num_row = num_row;
         self.orig_num_col = num_col;
+        self.next_row_index = num_row;
+        self.next_col_index = num_col;
         self.orig_row_index = (0..num_row).collect();
+        self.orig_row_type.resize(num_row as usize, ROW_ORIGINAL);
         self.orig_col_index = (0..num_col).collect();
         self.linearly_transformable.resize(num_col as usize, 1);
     }
 
+    /// compressIndexMaps
+    pub fn compress_index_maps(&mut self, new_row_index: &[i32], new_col_index: &[i32]) {
+        compress_index_map(new_col_index, &mut self.orig_col_index);
+        compress_index_map(new_row_index, &mut self.orig_row_index);
+        compress_index_map(new_row_index, &mut self.orig_row_type);
+    }
+
+    /// appendToModel: rows of the type at the end of the model
+    fn append_rows(&mut self, num_rows: i32, row_type: u8) {
+        self.orig_row_index.extend(self.next_row_index..self.next_row_index + num_rows);
+        self.orig_row_type.resize(self.orig_row_index.len(), row_type);
+        self.next_row_index += num_rows;
+    }
+
+    pub fn append_cuts_to_model(&mut self, num_cuts: i32) {
+        self.append_rows(num_cuts, ROW_CUT);
+        self.orig_num_row += num_cuts;
+    }
+
+    /// Rows that presolve adds to the model
+    pub fn append_rows_to_model(&mut self, num_rows: i32) {
+        self.append_rows(num_rows, ROW_APPENDED);
+    }
+
+    pub fn remove_cuts_from_model(&mut self, num_cuts: i32) {
+        if num_cuts <= 0 {
+            return;
+        }
+        self.orig_num_row -= num_cuts;
+        let types = std::mem::take(&mut self.orig_row_type);
+        let mut t = types.iter();
+        self.orig_row_index.retain(|_| *t.next().unwrap() != ROW_CUT);
+        self.orig_row_type = types.into_iter().filter(|&t| t != ROW_CUT).collect();
+    }
+
+    /// The rows of the model that are no cuts
+    pub fn non_cut_rows(&self) -> Vec<i32> {
+        (0..self.orig_row_type.len() as i32).filter(|&r| self.orig_row_type[r as usize] != ROW_CUT).collect()
+    }
+
     /// HighsPostsolveStack::undo (undoRust): the solution and basis are
-    /// expanded to the original space and the reductions undone
+    /// expanded to all rows and columns the reductions refer to, the
+    /// reductions undone, and the model's rows and columns kept
     pub fn undo(&self, tol: &Tolerances, solution: &mut Solution, basis: &mut Basis) {
-        let (nc, nr) = (self.orig_num_col as usize, self.orig_num_row as usize);
+        let (nc, nr) = (self.next_col_index as usize, self.next_row_index as usize);
         let dual_valid = solution.dual_valid;
         let valid = basis.b.valid;
-        solution.col_value.resize(nc, 0.0);
-        solution.row_value.resize(nr, 0.0);
-        if dual_valid {
-            solution.col_dual.resize(nc, 0.0);
-            solution.row_dual.resize(nr, 0.0);
-        }
-        if valid {
-            basis.b.col_status.resize(nc, 0);
-            basis.b.row_status.resize(nr, 0);
-        }
+        let sizes = |solution: &mut Solution, basis: &mut Basis, nc: usize, nr: usize| {
+            solution.col_value.resize(nc, 0.0);
+            solution.row_value.resize(nr, 0.0);
+            if dual_valid {
+                solution.col_dual.resize(nc, 0.0);
+                solution.row_dual.resize(nr, 0.0);
+            }
+            if valid {
+                basis.b.col_status.resize(nc, 0);
+                basis.b.row_status.resize(nr, 0);
+            }
+        };
+        sizes(solution, basis, nc, nr);
         let (dc, dr) = if dual_valid { (nc, nr) } else { (0, 0) };
         let (bc, br) = if valid { (nc, nr) } else { (0, 0) };
         let mut sol = postsolve::Solution {
@@ -96,6 +153,7 @@ impl PostsolveStack {
             orig_row_index: &self.orig_row_index,
         };
         postsolve::undo(&stack, tol, &mut sol, &mut bs, 0, -1);
+        sizes(solution, basis, self.orig_num_col as usize, self.orig_num_row as usize);
     }
 }
 
@@ -237,10 +295,7 @@ extern "C" fn h_shrink(ctx: *mut c_void, new_col: *const i32, nc: usize, new_row
     let d = data(ctx);
     // SAFETY: the presolve's index maps of these lengths
     let (new_col, new_row) = unsafe { (sl(new_col, nc), sl(new_row, nr)) };
-    let s = &mut d.stack;
-    let (num_row, num_col) = compress_index_maps(&mut s.orig_row_index, &mut s.orig_col_index, new_row, new_col);
-    s.orig_row_index.truncate(num_row);
-    s.orig_col_index.truncate(num_col);
+    d.stack.compress_index_maps(new_row, new_col);
     // setMatrixDimensions (the names follow the index maps at the export)
     let lp = &mut d.reduced.g;
     lp.a.num_col = lp.num_col;
@@ -457,6 +512,7 @@ impl LpMode<'_> {
                 a_value: &lp.a.value,
                 orig_col_index: &s.orig_col_index,
                 orig_row_index: &s.orig_row_index,
+                orig_row_type: &s.orig_row_type,
                 stack_data_size: s.data.len(),
                 num_reductions: s.reductions.len(),
                 presolve_reduction_limit: po.reduction_limit,

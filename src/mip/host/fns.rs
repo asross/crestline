@@ -612,6 +612,7 @@ unsafe extern "C" fn vec_ptr(m: P, which: i32, n: *mut i32) -> *const c_void {
         }
         4 => vd(&d.postsolve_stack.orig_col_index, n),
         5 => vd(&d.postsolve_stack.orig_row_index, n),
+        8 => vd(&d.postsolve_stack.orig_row_type, n),
         6 => {
             let mut len = 0;
             let p = match super::highs_fns() {
@@ -1823,10 +1824,7 @@ unsafe fn setup_op(ms: &mut MipSolver, which: i32, _w: P, i: i64, _x: f64) -> f6
             d.restart = None;
         }
         320 => {
-            let num_cuts = i as i32;
-            if num_cuts > 0 {
-                super::presolve::append_cuts_to_model(&mut d.postsolve_stack, num_cuts);
-            }
+            d.postsolve_stack.append_cuts_to_model((i as i32).max(0));
             let integrality = std::mem::take(&mut d.presolved_model.integrality);
             let offset = d.presolved_model.offset;
             let mut m = d.get_lp().get_lp_copy();
@@ -1838,12 +1836,12 @@ unsafe fn setup_op(ms: &mut MipSolver, which: i32, _w: P, i: i64, _x: f64) -> f6
         321 => d.global_orbits = None,
         322 => {
             return match i {
-                1 => d.postsolve_stack.orig_num_col as f64,
-                2 => d.postsolve_stack.orig_num_row as f64,
+                1 => d.postsolve_stack.next_col_index as f64,
+                2 => d.postsolve_stack.next_row_index as f64,
                 _ => d.postsolve_stack.reductions.len() as f64,
             }
         }
-        323 => super::presolve::remove_cuts_from_model(&mut d.postsolve_stack, i as i32),
+        323 => d.postsolve_stack.remove_cuts_from_model(i as i32),
         324 => {
             if !d.workers.is_empty() {
                 let w0 = d.worker(0);

@@ -1684,7 +1684,7 @@ pub const RECORDS: &[Meta] = &[
         type_: BOOL,
         advanced: true,
         name: "presolve_remove_slacks",
-        description: "Remove slacks after presolve",
+        description: "Remove slacks after presolve: redundant option!",
         bool_default: false,
         int: (0, 0, 0),
         dbl: (0.0, 0.0, 0.0),

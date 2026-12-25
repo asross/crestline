@@ -478,7 +478,6 @@ impl Opts {
             mip_lifting_for_probing: self.mip_lifting_for_probing,
             presolve_off: self.presolve == b"off",
             lp_presolve_requires_basis_postsolve: self.lp_presolve_requires_basis_postsolve,
-            presolve_remove_slacks: self.presolve_remove_slacks,
             output_flag: self.output_flag,
             timeless_log: self.timeless_log,
             use_implied_bounds_from_presolve: self.use_implied_bounds_from_presolve,
