@@ -1,12 +1,11 @@
-//! The boundary with the C++ (highs/presolve/HPresolveRust.cpp): the entry
-//! point `highs_rs_presolve_run` and the C++ callbacks of [`Host`].
+//! The callbacks of presolve into its host (lp_data/lp_presolve.rs, or the
+//! MIP solver's mip/host/presolve.rs): [`Host`].
 
-use super::driver::Input;
-use super::{MipInfo, Options, Presolve, RULE_COUNT};
+use super::Presolve;
 use crate::mip::clique::{CDom, CMip};
 use crate::mip::domain::CDomain;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::slice::{from_raw_parts, from_raw_parts_mut};
+use std::slice::from_raw_parts;
 
 type Ctx = *mut c_void;
 
@@ -245,102 +244,4 @@ impl Host {
     pub(crate) fn set_lower_bound_zero(&self) {
         (self.set_lower_bound_zero)(self.ctx)
     }
-}
-
-/// The model and postsolve stack state handed over by the C++
-#[repr(C)]
-pub struct CInput {
-    pub num_col: i32,
-    pub num_row: i32,
-    pub col_cost: *const f64,
-    pub col_lower: *const f64,
-    pub col_upper: *const f64,
-    pub row_lower: *const f64,
-    pub row_upper: *const f64,
-    pub integrality: *const u8,
-    pub offset: f64,
-    pub maximize: bool,
-    pub a_start: *const i32,
-    pub a_index: *const i32,
-    pub a_value: *const f64,
-    pub num_nz: usize,
-    pub orig_col_index: *const i32,
-    pub num_orig_col_index: usize,
-    pub orig_row_index: *const i32,
-    pub num_orig_row_index: usize,
-    pub stack_data_size: usize,
-    pub num_reductions: usize,
-    pub presolve_reduction_limit: i32,
-    pub model_name: *const c_char,
-}
-
-/// The results for the C++ HPresolve
-#[repr(C)]
-pub struct COut {
-    pub presolve_status: i32,
-    /// (call, col_removed, row_removed) per rule
-    pub log: [[i32; 3]; RULE_COUNT],
-}
-
-unsafe fn sl<'a, T>(p: *const T, n: usize) -> &'a [T] {
-    if n == 0 {
-        &[]
-    } else {
-        from_raw_parts(p, n)
-    }
-}
-
-/// HPresolve::run: presolves the model, writing it back to the C++ HighsLp
-/// and the reductions to its postsolve stack through `host`; returns the
-/// HighsModelStatus
-///
-/// # Safety
-/// The pointers are valid for their lengths (the model vectors for its
-/// dimensions, a_start for num_col + 1); mip may be null; host's callbacks
-/// are valid for the call
-#[no_mangle]
-pub unsafe extern "C" fn highs_rs_presolve_run(
-    host: *const Host,
-    opt: *const Options,
-    mip: *const MipInfo,
-    inp: *const CInput,
-    out: *mut COut,
-) -> i32 {
-    let host = &*host;
-    let i = &*inp;
-    let nc = i.num_col as usize;
-    let nr = i.num_row as usize;
-    let model_name =
-        if i.model_name.is_null() { String::new() } else { CStr::from_ptr(i.model_name).to_string_lossy().into_owned() };
-    let input = Input {
-        num_col: i.num_col,
-        num_row: i.num_row,
-        col_cost: sl(i.col_cost, nc),
-        col_lower: sl(i.col_lower, nc),
-        col_upper: sl(i.col_upper, nc),
-        row_lower: sl(i.row_lower, nr),
-        row_upper: sl(i.row_upper, nr),
-        integrality: sl(i.integrality, nc),
-        offset: i.offset,
-        maximize: i.maximize,
-        a_start: sl(i.a_start, nc + 1),
-        a_index: sl(i.a_index, i.num_nz),
-        a_value: sl(i.a_value, i.num_nz),
-        orig_col_index: sl(i.orig_col_index, i.num_orig_col_index),
-        orig_row_index: sl(i.orig_row_index, i.num_orig_row_index),
-        stack_data_size: i.stack_data_size,
-        num_reductions: i.num_reductions,
-        presolve_reduction_limit: i.presolve_reduction_limit,
-        model_name,
-    };
-    let mip = if mip.is_null() { None } else { Some(*mip) };
-    let mut p = Presolve::new(host, *opt, mip, &input);
-    let status = p.run();
-    let o = &mut *out;
-    o.presolve_status = p.presolve_status;
-    for (k, l) in p.analysis.log.iter().enumerate() {
-        o.log[k] = [l.0, l.1, l.2];
-    }
-    let _ = from_raw_parts_mut::<u8>;
-    status
 }
