@@ -175,10 +175,12 @@ def parse(solver, out, wall):
     if solver == 'scip':
         return json.loads(out.strip().splitlines()[-1]) if out.strip() else dict(raw=None)
     if solver == 'popso':
-        for t, z, n, t2, z2 in re.findall(r'"time": (\S+), "objective": (\S+), "source": "[^"]*", "count": (\d+), "last_time": (\S+), "last_objective": ([^\s}]+)', out):
+        src = []
+        for t, z, q, n, t2, z2 in re.findall(r'"time": (\S+), "objective": (\S+), "source": "([^"]*)", "count": (\d+), "last_time": (\S+), "last_objective": ([^\s}]+)', out):
             traj += [[float(t), float(z)]] + ([[float(t2), float(z2)]] if int(n) > 1 else [])
+            src.append([float(t), float(z), q, int(n), float(t2), float(z2)])
         return dict(raw=(g(r'^Status: (\S+)') or '').replace('_', ' ') or None, primal=num(g(r'^Objective: (\S+)')), dual=num(g(r'^Bound: (\S+)')),
-                    nodes=int(g(r'^Nodes: (\d+)') or 0), traj=sorted(traj))
+                    nodes=int(g(r'^Nodes: (\d+)') or 0), traj=sorted(traj), src=src)
     if solver == 'cbc':
         for l in out.splitlines():
             if m := CBCSOL.match(l):
@@ -297,7 +299,7 @@ def run(a):
                 r = dict(suite=a.suite + (f" [{' '.join(a.opts)}]" if a.opts else ''), solver=s, ver=res.pop('ver', None) or ver.get(s), inst=nm, lp=lp, arch=arch, cpu=cpu, tl=a.tl,
                          threads=a.threads, sense=sn, status=st, raw=res.get('raw'), primal=res.get('primal'), dual=res.get('dual'),
                          wall=round(wall, 3), solver_time=res.get('solver_time'), nodes=res.get('nodes'), iters=res.get('iters'), rc=p.returncode,
-                         traj=res.get('traj', []), ref=None if lp else ref.get(nm))
+                         traj=res.get('traj', []), src=res.get('src'), ref=None if lp else ref.get(nm))
                 r['check'] = check(r, r['ref'])
                 if st == 'error':
                     r['stderr'] = (e or '')[-2000:] + (o or '')[-1000:]
