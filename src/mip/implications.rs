@@ -37,10 +37,12 @@ pub struct Substitution {
     pub offset: f64,
 }
 
-#[derive(Clone, Default)]
-struct Implics {
-    implics: Vec<DomChg>,
-    computed: bool,
+/// HighsImplications::Implication: the bounds of a column that a value of a
+/// binary column implies
+#[derive(Clone, Copy)]
+struct Implication {
+    lb: f64,
+    ub: f64,
 }
 
 /// The MIP solver's parts the implications use
@@ -79,6 +81,8 @@ pub struct CImp {
     pub clique_is_full: unsafe extern "C" fn(*mut c_void) -> bool,
     /// &cliquetable.numNeighbourhoodQueries
     pub clique_num_queries: unsafe extern "C" fn(*mut c_void) -> *mut i64,
+    /// cliquetable.cleanupFixed(globaldom)
+    pub clique_cleanup_fixed: unsafe extern "C" fn(*mut c_void),
     /// cliquetable.runCliqueMerging(globaldom)
     pub run_clique_merging: unsafe extern "C" fn(*mut c_void),
     /// mipsolver.mipdata_->numCliqueEntriesAfterFirstPresolve
@@ -115,25 +119,27 @@ fn cmin(a: f64, b: f64) -> f64 {
     }
 }
 
-/// HighsDomainChange::operator<
-fn domchg_less(a: &DomChg, b: &DomChg) -> bool {
-    if a.column != b.column {
-        return a.column < b.column;
-    }
-    if a.boundtype != b.boundtype {
-        return a.boundtype < b.boundtype;
-    }
-    a.boundval < b.boundval
+/// ImplIdx: a binary column at a value
+#[inline]
+fn impl_idx(col: i32, val: bool) -> usize {
+    2 * col as usize + val as usize
 }
 
 pub struct Implications {
     next_cleanup_call: i32,
-    implications: Vec<Implics>,
+    /// by impl_idx, for the columns that are not binary
+    implications: Vec<HighsHashTree<i32, Implication>>,
+    /// the binary columns that have an implication on a column
+    reverse_implications: Vec<HighsHashTree<i32>>,
+    has_probed: Vec<u8>,
     pub num_implications: i64,
     num_var_bounds: i64,
     max_var_bounds: i64,
     vubs: Vec<HighsHashTree<i32, VarBound>>,
     vlbs: Vec<HighsHashTree<i32, VarBound>>,
+    /// by row: the (column, binary column) of the variable bounds with that
+    /// origin, some of which may be replaced
+    row_to_var_bounds: Vec<HighsHashTree<i32, i32>>,
     pub substitutions: Vec<Substitution>,
     colsubstituted: Vec<u8>,
 }
@@ -143,27 +149,103 @@ fn calc_max_var_bounds(numcol: i32) -> i64 {
 }
 
 impl Implications {
-    pub fn new(numcol: i32, num_nonzero: i32) -> Self {
-        let n = numcol as usize;
-        Implications {
+    pub fn new(numcol: i32, numrow: i32, num_nonzero: i32) -> Self {
+        let mut t = Implications {
             next_cleanup_call: num_nonzero,
-            implications: vec![Implics::default(); 2 * n],
+            implications: Vec::new(),
+            reverse_implications: Vec::new(),
+            has_probed: Vec::new(),
             num_implications: 0,
             num_var_bounds: 0,
-            max_var_bounds: calc_max_var_bounds(numcol),
-            vubs: (0..n).map(|_| HighsHashTree::new()).collect(),
-            vlbs: (0..n).map(|_| HighsHashTree::new()).collect(),
+            max_var_bounds: 0,
+            vubs: Vec::new(),
+            vlbs: Vec::new(),
+            row_to_var_bounds: Vec::new(),
             substitutions: Vec::new(),
-            colsubstituted: vec![0; n],
-        }
+            colsubstituted: Vec::new(),
+        };
+        t.resize(numcol, numrow);
+        t
+    }
+
+    pub fn resize(&mut self, numcol: i32, numrow: i32) {
+        let (n, m) = (numcol as usize, numrow as usize);
+        self.implications.resize_with(2 * n, HighsHashTree::new);
+        self.has_probed.resize(2 * n, 0);
+        self.reverse_implications.resize_with(n, HighsHashTree::new);
+        self.colsubstituted.resize(n, 0);
+        self.vubs.resize_with(n, HighsHashTree::new);
+        self.vlbs.resize_with(n, HighsHashTree::new);
+        self.row_to_var_bounds.resize_with(m, HighsHashTree::new);
+        self.max_var_bounds = calc_max_var_bounds(numcol);
     }
 
     pub fn too_many_var_bounds(&self) -> bool {
         self.num_var_bounds >= self.max_var_bounds
     }
 
-    pub fn implications_cached(&self, col: i32, val: bool) -> bool {
-        self.implications[2 * col as usize + val as usize].computed
+    pub fn probed_before(&self, col: i32, val: bool) -> bool {
+        self.has_probed[impl_idx(col, val)] != 0
+    }
+
+    /// addImplication
+    fn add_implication(&mut self, idx: usize, col: i32, mut implic: Implication, isint: bool, feastol: f64) {
+        if isint {
+            implic.lb = (implic.lb - feastol).ceil();
+            implic.ub = (implic.ub + feastol).floor();
+        }
+        let (cur, inserted) = self.implications[idx].insert_or_get(col, implic);
+        if implic.lb != -INF && (inserted || cur.lb == -INF) {
+            self.num_implications += 1;
+        }
+        if implic.ub != INF && (inserted || cur.ub == INF) {
+            self.num_implications += 1;
+        }
+        cur.lb = cmax(implic.lb, cur.lb);
+        cur.ub = cmin(implic.ub, cur.ub);
+        self.reverse_implications[col as usize].insert((idx / 2) as i32, ());
+    }
+
+    /// rowModified: no variable bound has the row as its origin any more
+    pub fn row_modified(&mut self, row: i32) {
+        let bounds = &mut self.row_to_var_bounds[row as usize];
+        if bounds.is_empty() {
+            return;
+        }
+        for (col, bincol) in std::mem::take(bounds).entries() {
+            for vbs in [&mut self.vlbs, &mut self.vubs] {
+                if let Some(vb) = vbs[col as usize].find_mut(&bincol) {
+                    if vb.origin == row {
+                        vb.origin = -1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// reindexRows
+    pub fn reindex_rows(&mut self, numrow: i32, new_row: &[i32]) {
+        self.row_to_var_bounds.clear();
+        self.row_to_var_bounds.resize_with(numrow as usize, HighsHashTree::new);
+        let rows = &mut self.row_to_var_bounds;
+        for col in 0..self.vlbs.len() {
+            for vbs in [&mut self.vlbs, &mut self.vubs] {
+                vbs[col].for_each_mut(|&bincol, vb| {
+                    if vb.origin >= 0 {
+                        vb.origin = new_row[vb.origin as usize];
+                        if vb.origin >= 0 {
+                            rows[vb.origin as usize].insert(col as i32, bincol);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// getVlbs(col) / getVubs(col) in order
+    pub fn var_bounds(&self, col: i32, vlb: bool) -> Vec<(i32, VarBound)> {
+        let bounds = if vlb { &self.vlbs } else { &self.vubs };
+        bounds[col as usize].entries()
     }
 
     /// strengthenVarBound
@@ -186,12 +268,14 @@ impl Implications {
         vbnd.coef = mm * (downaj + cmax(fj - f0, 0.0) / (1.0 - f0));
     }
 
-    /// addVUB(col, vubcol, coef, constant, colupperbound, colisintegral)
-    pub fn add_vub(&mut self, col: i32, vubcol: i32, coef: f64, constant: f64, colub: f64, isint: bool, feastol: f64) {
+    /// addVUB(col, vubcol, coef, constant, colupperbound, colisintegral,
+    /// origin)
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_vub(&mut self, col: i32, vubcol: i32, coef: f64, constant: f64, colub: f64, isint: bool, feastol: f64, origin: i32) {
         if self.too_many_var_bounds() {
             return;
         }
-        let mut vub = VarBound { coef, constant };
+        let mut vub = VarBound { coef, constant, origin };
         if isint {
             Self::strengthen_var_bound(&mut vub, 1);
             if vub.coef == 0.0 {
@@ -210,14 +294,19 @@ impl Implications {
         } else {
             self.num_var_bounds += 1;
         }
+        if origin >= 0 {
+            self.row_to_var_bounds[origin as usize].insert(col, vubcol);
+        }
     }
 
-    /// addVLB(col, vlbcol, coef, constant, collowerbound, colisintegral)
-    pub fn add_vlb(&mut self, col: i32, vlbcol: i32, coef: f64, constant: f64, collb: f64, isint: bool, feastol: f64) {
+    /// addVLB(col, vlbcol, coef, constant, collowerbound, colisintegral,
+    /// origin)
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_vlb(&mut self, col: i32, vlbcol: i32, coef: f64, constant: f64, collb: f64, isint: bool, feastol: f64, origin: i32) {
         if self.too_many_var_bounds() {
             return;
         }
-        let mut vlb = VarBound { coef, constant };
+        let mut vlb = VarBound { coef, constant, origin };
         if isint {
             Self::strengthen_var_bound(&mut vlb, -1);
             if vlb.coef == 0.0 {
@@ -236,20 +325,37 @@ impl Implications {
         } else {
             self.num_var_bounds += 1;
         }
+        if origin >= 0 {
+            self.row_to_var_bounds[origin as usize].insert(col, vlbcol);
+        }
     }
 
-    /// addVUB(col, vubcol, coef, constant) with the global domain's bound
-    pub fn add_vub_g(&mut self, g: &CDom, col: i32, vubcol: i32, coef: f64, constant: f64) {
-        self.add_vub(col, vubcol, coef, constant, g.upper(col), g.is_integral(col), g.feastol);
+    /// addVUB(col, vubcol, coef, constant, origin) with the global domain's
+    /// bound
+    pub fn add_vub_g(&mut self, g: &CDom, col: i32, vubcol: i32, coef: f64, constant: f64, origin: i32) {
+        self.add_vub(col, vubcol, coef, constant, g.upper(col), g.is_integral(col), g.feastol, origin);
     }
 
-    /// addVLB(col, vlbcol, coef, constant) with the global domain's bound
-    pub fn add_vlb_g(&mut self, g: &CDom, col: i32, vlbcol: i32, coef: f64, constant: f64) {
-        self.add_vlb(col, vlbcol, coef, constant, g.lower(col), g.is_integral(col), g.feastol);
+    /// addVLB(col, vlbcol, coef, constant, origin) with the global domain's
+    /// bound
+    pub fn add_vlb_g(&mut self, g: &CDom, col: i32, vlbcol: i32, coef: f64, constant: f64, origin: i32) {
+        self.add_vlb(col, vlbcol, coef, constant, g.lower(col), g.is_integral(col), g.feastol, origin);
     }
 
     pub fn column_transformed(&mut self, col: i32, scale: f64, constant: f64) {
         let c = col as usize;
+        let implications = &mut self.implications;
+        self.reverse_implications[c].for_each(|&bincol, _| {
+            for val in [false, true] {
+                if let Some(i) = implications[impl_idx(bincol, val)].find_mut(&col) {
+                    if scale < 0.0 {
+                        std::mem::swap(&mut i.lb, &mut i.ub);
+                    }
+                    i.lb = (i.lb - constant) / scale;
+                    i.ub = (i.ub - constant) / scale;
+                }
+            }
+        });
         if scale < 0.0 {
             std::mem::swap(&mut self.vubs[c], &mut self.vlbs[c]);
         }
@@ -281,7 +387,7 @@ impl Implications {
         best_ub: &mut f64,
     ) -> (i32, VarBound) {
         let feastol = imp.feastol;
-        let mut best = (-1, VarBound { coef: 0.0, constant: INF });
+        let mut best = (-1, VarBound { coef: 0.0, constant: INF, origin: -1 });
         let mut minbest_ub = *best_ub;
         let mut best_ub_dist = INF;
         let mut best_nodes: i64 = 0;
@@ -351,7 +457,7 @@ impl Implications {
         best_lb: &mut f64,
     ) -> (i32, VarBound) {
         let feastol = imp.feastol;
-        let mut best = (-1, VarBound { coef: 0.0, constant: -INF });
+        let mut best = (-1, VarBound { coef: 0.0, constant: -INF, origin: -1 });
         let mut maxbest_lb = *best_lb;
         let mut best_lb_dist = INF;
         let mut best_nodes: i64 = 0;
@@ -409,7 +515,48 @@ impl Implications {
         best
     }
 
-    /// cleanupVub; changes the bound of col in `g` if allowed
+    /// redundantVub(vub, ub)
+    pub fn redundant_vub(vub: &VarBound, ub: f64, feastol: f64) -> bool {
+        vub.min_value() >= ub - feastol
+    }
+
+    /// redundantVlb(vlb, lb)
+    pub fn redundant_vlb(vlb: &VarBound, lb: f64, feastol: f64) -> bool {
+        vlb.max_value() <= lb + feastol
+    }
+
+    /// tightenVub: whether the bound was tightened to be no weaker than ub
+    pub fn tighten_vub(vub: &mut VarBound, ub: f64, feastol: f64, epsilon: f64) -> bool {
+        if Self::redundant_vub(vub, ub, feastol) || vub.max_value() <= ub + epsilon {
+            return false;
+        }
+        let newcoef = (ub - CDouble::from(vub.min_value())).to_f64();
+        if vub.coef > 0.0 {
+            vub.coef = newcoef;
+        } else {
+            vub.constant = ub;
+            vub.coef = -newcoef;
+        }
+        true
+    }
+
+    /// tightenVlb
+    pub fn tighten_vlb(vlb: &mut VarBound, lb: f64, feastol: f64, epsilon: f64) -> bool {
+        if Self::redundant_vlb(vlb, lb, feastol) || vlb.min_value() >= lb - epsilon {
+            return false;
+        }
+        let newcoef = (lb - CDouble::from(vlb.max_value())).to_f64();
+        if vlb.coef < 0.0 {
+            vlb.coef = newcoef;
+        } else {
+            vlb.constant = lb;
+            vlb.coef = -newcoef;
+        }
+        true
+    }
+
+    /// cleanupVub; changes the bound of col in `g` if allowed: (redundant,
+    /// infeasible)
     pub fn cleanup_vub(
         g: &CDom,
         feastol: f64,
@@ -423,20 +570,11 @@ impl Implications {
         if vubcol == -1 {
             return (false, false);
         }
-        let maxub = CDouble::from(vub.max_value());
-        let minub = CDouble::from(vub.min_value());
-        if minub >= ub - feastol {
+        if Self::redundant_vub(vub, ub, feastol) {
             return (true, false);
-        } else if maxub > ub + epsilon {
-            let newcoef = (ub - minub).to_f64();
-            if vub.coef > 0.0 {
-                vub.coef = newcoef;
-            } else {
-                vub.constant = ub;
-                vub.coef = -newcoef;
-            }
-        } else if allow_bound_changes && maxub < ub - epsilon {
-            g.change_bound(UPPER, col, maxub.to_f64(), REASON_UNKNOWN, 0);
+        }
+        if !Self::tighten_vub(vub, ub, feastol, epsilon) && allow_bound_changes && vub.max_value() < ub - epsilon {
+            g.change_bound(UPPER, col, vub.max_value(), REASON_UNKNOWN, 0);
             return (false, g.infeasible());
         }
         (false, false)
@@ -456,78 +594,70 @@ impl Implications {
         if vlbcol == -1 {
             return (false, false);
         }
-        let maxlb = CDouble::from(vlb.max_value());
-        let minlb = CDouble::from(vlb.min_value());
-        if maxlb <= lb + feastol {
+        if Self::redundant_vlb(vlb, lb, feastol) {
             return (true, false);
-        } else if minlb < lb - epsilon {
-            let newcoef = (lb - maxlb).to_f64();
-            if vlb.coef < 0.0 {
-                vlb.coef = newcoef;
-            } else {
-                vlb.constant = lb;
-                vlb.coef = -newcoef;
-            }
-        } else if allow_bound_changes && minlb > lb + epsilon {
-            g.change_bound(LOWER, col, minlb.to_f64(), REASON_UNKNOWN, 0);
+        }
+        if !Self::tighten_vlb(vlb, lb, feastol, epsilon) && allow_bound_changes && vlb.min_value() > lb + epsilon {
+            g.change_bound(LOWER, col, vlb.min_value(), REASON_UNKNOWN, 0);
             return (false, g.infeasible());
         }
         (false, false)
     }
 
     /// rebuild: `transformable[col]` for the reduced columns
-    pub fn rebuild(&mut self, g: &CDom, ncols: i32, orig2reducedcol: &[i32], transformable: &[u8]) {
-        let oldvubs = std::mem::take(&mut self.vubs);
-        let oldvlbs = std::mem::take(&mut self.vlbs);
-        let n = ncols as usize;
-        self.colsubstituted = vec![0; n];
-        self.implications = vec![Implics::default(); 2 * n];
-        self.substitutions.clear();
-        self.vubs = (0..n).map(|_| HighsHashTree::new()).collect();
-        self.vlbs = (0..n).map(|_| HighsHashTree::new()).collect();
-        self.num_implications = 0;
-        self.num_var_bounds = 0;
-        self.next_cleanup_call = g.num_nonzero;
-
-        for i in 0..oldvubs.len() {
-            let newi = orig2reducedcol[i];
-            if newi == -1 || transformable[newi as usize] == 0 {
-                continue;
+    pub fn rebuild(&mut self, g: &CDom, ncols: i32, nrows: i32, orig2reducedcol: &[i32], orig2reducedrow: &[i32], transformable: &[u8]) {
+        let old = std::mem::replace(self, Implications::new(ncols, nrows, g.num_nonzero));
+        self.max_var_bounds = old.max_var_bounds;
+        // the reduced column, if it is linearly transformable
+        let reduced = |c: i32| Some(orig2reducedcol[c as usize]).filter(|&n| n != -1 && transformable[n as usize] != 0);
+        let origin = |vb: &VarBound| if vb.origin >= 0 { orig2reducedrow[vb.origin as usize] } else { -1 };
+        for i in 0..old.vubs.len() {
+            let Some(newi) = reduced(i as i32) else { continue };
+            old.vubs[i].for_each(|&vubcol, vub| {
+                if let Some(c) = reduced(vubcol).filter(|&c| g.is_binary(c)) {
+                    self.add_vub_g(g, newi, c, vub.coef, vub.constant, origin(vub));
+                }
+            });
+            old.vlbs[i].for_each(|&vlbcol, vlb| {
+                if let Some(c) = reduced(vlbcol).filter(|&c| g.is_binary(c)) {
+                    self.add_vlb_g(g, newi, c, vlb.coef, vlb.constant, origin(vlb));
+                }
+            });
+            if g.is_binary(newi) {
+                for val in [false, true] {
+                    old.implications[impl_idx(i as i32, val)].for_each(|&implcol, implic| {
+                        if let Some(c) = reduced(implcol) {
+                            self.add_implication(impl_idx(newi, val), c, *implic, g.is_integral(c), g.feastol);
+                        }
+                    });
+                }
             }
-            let keep = |c: i32| -> Option<i32> {
-                let newc = orig2reducedcol[c as usize];
-                if newc == -1 || !g.is_binary(newc) || transformable[newc as usize] == 0 {
-                    None
-                } else {
-                    Some(newc)
-                }
-            };
-            oldvubs[i].for_each(|&vubcol, vub| {
-                if let Some(c) = keep(vubcol) {
-                    self.add_vub_g(g, newi, c, vub.coef, vub.constant);
-                }
-            });
-            oldvlbs[i].for_each(|&vlbcol, vlb| {
-                if let Some(c) = keep(vlbcol) {
-                    self.add_vlb_g(g, newi, c, vlb.coef, vlb.constant);
-                }
-            });
         }
     }
 
     /// buildFrom
     pub fn build_from(&mut self, g: &CDom, init: &Implications) {
+        // (the origins are rows of both models, or of neither)
+        let nrows = self.row_to_var_bounds.len() as i32;
+        let origin = |vb: &VarBound| if vb.origin < nrows { vb.origin } else { -1 };
         for i in 0..g.num_col {
             init.vubs[i as usize].for_each(|&vubcol, vub| {
                 if g.is_binary(vubcol) {
-                    self.add_vub_g(g, i, vubcol, vub.coef, vub.constant);
+                    self.add_vub_g(g, i, vubcol, vub.coef, vub.constant, origin(vub));
                 }
             });
             init.vlbs[i as usize].for_each(|&vlbcol, vlb| {
                 if g.is_binary(vlbcol) {
-                    self.add_vlb_g(g, i, vlbcol, vlb.coef, vlb.constant);
+                    self.add_vlb_g(g, i, vlbcol, vlb.coef, vlb.constant, origin(vlb));
                 }
             });
+            if g.is_binary(i) {
+                for val in [false, true] {
+                    init.implications[impl_idx(i, val)].for_each(|&implcol, implic| {
+                        self.add_implication(impl_idx(i, val), implcol, *implic, g.is_integral(implcol), g.feastol);
+                    });
+                }
+            }
         }
     }
 
@@ -539,31 +669,29 @@ impl Implications {
     /// mutably
     pub unsafe fn apply_implications(t: *const Implications, dom: &CDom, col: i32, val: i32) {
         let implications = &*std::ptr::addr_of!((*t).implications);
-        let im = &implications[2 * col as usize + val as usize];
-        if !im.computed {
-            return;
-        }
         let reason = 2 * col + val;
-        for d in &im.implics {
-            if dom.is_fixed(d.column) {
-                continue;
+        implications[impl_idx(col, val != 0)].find_map(|&implcol, implic| {
+            if dom.is_fixed(implcol) {
+                return None;
             }
-            let isint = dom.is_integral(d.column);
-            if d.boundtype == LOWER {
-                if (!isint && d.boundval > dom.upper(d.column) - dom.feastol)
-                    || (isint && d.boundval > dom.lower(d.column) + dom.feastol)
-                {
-                    dom.change_bound(LOWER, d.column, d.boundval, REASON_CLIQUE_TABLE, reason);
-                }
-            } else if (!isint && d.boundval < dom.lower(d.column) + dom.feastol)
-                || (isint && d.boundval < dom.upper(d.column) - dom.feastol)
+            // continuous columns only when it fixes them: a small tightening
+            // could keep the propagation from finding a larger one
+            let isint = dom.is_integral(implcol);
+            if (!isint && implic.lb > dom.upper(implcol) - dom.feastol)
+                || (isint && implic.lb > dom.lower(implcol) + dom.feastol)
             {
-                dom.change_bound(UPPER, d.column, d.boundval, REASON_CLIQUE_TABLE, reason);
+                dom.change_bound(LOWER, implcol, implic.lb, REASON_CLIQUE_TABLE, reason);
+                if dom.infeasible() {
+                    return Some(());
+                }
             }
-            if dom.infeasible() {
-                break;
+            if (!isint && implic.ub < dom.lower(implcol) + dom.feastol)
+                || (isint && implic.ub < dom.upper(implcol) - dom.feastol)
+            {
+                dom.change_bound(UPPER, implcol, implic.ub, REASON_CLIQUE_TABLE, reason);
             }
-        }
+            dom.infeasible().then_some(())
+        });
     }
 }
 
@@ -589,12 +717,13 @@ impl ICtx {
         unsafe { &mut *self.t }
     }
 
-    /// computeImplications: true if infeasible
-    fn compute_implications(&mut self, col: i32, val: bool) -> bool {
+    /// computeImplications: None if infeasible or the column is fixed,
+    /// otherwise the implications on columns that are not binary, by column
+    fn compute_implications(&mut self, col: i32, val: bool) -> Option<Vec<DomChg>> {
         let (g, imp) = (self.g, self.imp);
         g.propagate();
         if g.infeasible() || g.is_fixed(col) {
-            return true;
+            return None;
         }
         cb!(imp, lifting_begin);
         let changedend = cb!(imp, changed_cols_len);
@@ -615,11 +744,11 @@ impl ICtx {
             true
         };
         if is_infeasible() {
-            return true;
+            return None;
         }
         g.propagate();
         if is_infeasible() {
-            return true;
+            return None;
         }
         let stackimplicend = g.domchg_len() as i32;
         num_implications += stackimplicend;
@@ -640,68 +769,68 @@ impl ICtx {
         cb!(imp, backtrack, changedend);
 
         let binstart = partition(&mut implics, |a| !g.is_binary(a.column));
-        pdqsort(&mut implics[..binstart], domchg_less);
-
         let mut clique = [CliqueVar::new(col, val as i32), CliqueVar::default()];
-        for i in binstart..implics.len() {
-            let d = implics[i];
+        for d in &implics[binstart..] {
             clique[1] = CliqueVar::new(d.column, if d.boundtype == LOWER { 0 } else { 1 });
             cb!(imp, add_clique2, clique.as_mut_ptr());
             if g.infeasible() || g.is_fixed(col) {
-                return true;
+                return None;
             }
         }
+        implics.truncate(binstart);
 
         let t = self.t();
-        for d in &implics[..binstart] {
+        for d in &implics {
             let c = d.column;
+            // (an infinite global bound: with val = 0 the variable bound can
+            // still be tightened once a finite one is known)
             if d.boundtype == LOWER {
-                if val {
-                    if g.lower(c) != -INF {
-                        t.add_vlb_g(&g, c, col, d.boundval - g.lower(c), g.lower(c));
-                    }
-                } else {
-                    t.add_vlb_g(&g, c, col, g.lower(c) - d.boundval, d.boundval);
+                if !val {
+                    t.add_vlb_g(&g, c, col, g.lower(c) - d.boundval, d.boundval, -1);
+                } else if g.lower(c) != -INF {
+                    t.add_vlb_g(&g, c, col, d.boundval - g.lower(c), g.lower(c), -1);
                 }
-            } else if val {
-                if g.upper(c) != INF {
-                    t.add_vub_g(&g, c, col, d.boundval - g.upper(c), g.upper(c));
-                }
-            } else {
-                t.add_vub_g(&g, c, col, g.upper(c) - d.boundval, d.boundval);
+            } else if !val {
+                t.add_vub_g(&g, c, col, g.upper(c) - d.boundval, d.boundval, -1);
+            } else if g.upper(c) != INF {
+                t.add_vub_g(&g, c, col, d.boundval - g.upper(c), g.upper(c), -1);
             }
         }
 
-        let loc = 2 * col as usize + val as usize;
-        t.implications[loc].computed = true;
-        implics.truncate(binstart);
-        if !implics.is_empty() {
-            t.num_implications += implics.len() as i64;
-            t.implications[loc].implics = implics;
+        let idx = impl_idx(col, val);
+        t.has_probed[idx] = 1;
+        for d in &implics {
+            let implic = if d.boundtype == LOWER {
+                Implication { lb: d.boundval, ub: INF }
+            } else {
+                Implication { lb: -INF, ub: d.boundval }
+            };
+            t.add_implication(idx, d.column, implic, g.is_integral(d.column), g.feastol);
         }
-        false
+        pdqsort(&mut implics, |a, b| a.column < b.column);
+        Some(implics)
     }
 
     /// runProbing
     pub fn run_probing(&mut self, col: i32, num_reductions: &mut i32) -> bool {
         let (g, imp) = (self.g, self.imp);
         if !(g.is_binary(col)
-            && !self.t().implications_cached(col, true)
-            && !self.t().implications_cached(col, false)
+            && !self.t().probed_before(col, true)
+            && !self.t().probed_before(col, false)
             && !cb!(imp, clique_substituted, col))
         {
             return false;
         }
+        let mut implics = [Vec::new(), Vec::new()];
         for val in [true, false] {
-            let infeasible = self.compute_implications(col, val);
-            if g.infeasible() || infeasible || cb!(imp, clique_substituted, col) {
+            let i = self.compute_implications(col, val);
+            if g.infeasible() || i.is_none() || cb!(imp, clique_substituted, col) {
                 return true;
             }
+            implics[val as usize] = i.unwrap();
         }
 
-        let t = self.t();
-        let implicsdown = t.implications[2 * col as usize].implics.clone();
-        let implicsup = t.implications[2 * col as usize + 1].implics.clone();
+        let [implicsdown, implicsup] = implics;
         let (nd, nu) = (implicsdown.len(), implicsup.len());
         let (mut u, mut d) = (0, 0);
         while u < nu && d < nd {
@@ -756,10 +885,16 @@ impl ICtx {
                     if lb > g.lower(implcol) {
                         g.change_bound(LOWER, implcol, lb, REASON_UNKNOWN, 0);
                         *num_reductions += 1;
+                        if g.infeasible() {
+                            return true;
+                        }
                     }
                     if ub < g.upper(implcol) {
                         g.change_bound(UPPER, implcol, ub, REASON_UNKNOWN, 0);
                         *num_reductions += 1;
+                        if g.infeasible() {
+                            return true;
+                        }
                     }
                 }
             }
@@ -829,7 +964,7 @@ impl ICtx {
             for &(col, _) in fracints {
                 if dom.lower(col) != 0.0
                     || dom.upper(col) != 1.0
-                    || (self.t().implications_cached(col, false) && self.t().implications_cached(col, true))
+                    || (self.t().probed_before(col, false) && self.t().probed_before(col, true))
                 {
                     continue;
                 }
@@ -847,6 +982,12 @@ impl ICtx {
             self.t().next_cleanup_call -= num_new_entries.max(0);
             if self.t().next_cleanup_call < 0 {
                 if !cb!(imp, parallel_lock_active) {
+                    // the merging needs the fixings (e.g. of the probing)
+                    // processed
+                    cb!(imp, clique_cleanup_fixed);
+                    if dom.infeasible() {
+                        return;
+                    }
                     cb!(imp, run_clique_merging);
                 }
                 self.t().next_cleanup_call =
@@ -858,50 +999,37 @@ impl ICtx {
             }
         }
 
-        let mut inds = [0i32; 2];
-        let mut vals = [0f64; 2];
-        let viol = |inds: &[i32; 2], vals: &[f64; 2], rhs: f64| {
-            sol[inds[0] as usize].mul_add_c(vals[0], sol[inds[1] as usize] * vals[1]) - rhs
+        // lhs coefficient of implcol, coefficient of the binary column, rhs
+        let try_add_cut = |implcol: i32, col: i32, a: f64, b: f64, rhs: f64| {
+            let viol = sol[implcol as usize].mul_add_c(a, sol[col as usize] * b) - rhs;
+            if viol > feastol {
+                let (mut inds, mut vals) = ([implcol, col], [a, b]);
+                cb!(imp, add_cut, inds.as_mut_ptr(), vals.as_mut_ptr(), 2, rhs, dom.is_integral(implcol), false);
+            }
         };
+        let t = self.t();
         for &(col, _) in fracints {
             if dom.lower(col) != 0.0 || dom.upper(col) != 1.0 {
                 continue;
             }
-            for val in [true, false] {
-                if !self.t().implications_cached(col, val) {
-                    continue;
-                }
-                // getImplications(col, val, infeas): cached, so feasible
-                if dom.infeasible() {
-                    return;
-                }
-                let implics = self.t().implications[2 * col as usize + val as usize].implics.clone();
-                for d in &implics {
-                    let c = d.column;
-                    let rhs;
-                    if d.boundtype == UPPER {
-                        if d.boundval + feastol >= dom.upper(c) {
-                            continue;
+            for val in [false, true] {
+                t.implications[impl_idx(col, val)].for_each(|&c, implic| {
+                    let (glb, gub) = (dom.lower(c), dom.upper(c));
+                    if implic.ub + feastol < gub {
+                        if val {
+                            try_add_cut(c, col, 1.0, gub - implic.ub, gub);
+                        } else {
+                            try_add_cut(c, col, 1.0, implic.ub - gub, implic.ub);
                         }
-                        vals[0] = 1.0;
-                        inds[0] = c;
-                        vals[1] = if val { dom.upper(c) - d.boundval } else { d.boundval - dom.upper(c) };
-                        inds[1] = col;
-                        rhs = if val { dom.upper(c) } else { d.boundval };
-                    } else {
-                        if d.boundval - feastol <= dom.lower(c) {
-                            continue;
+                    }
+                    if implic.lb - feastol > glb {
+                        if val {
+                            try_add_cut(c, col, -1.0, implic.lb - glb, -glb);
+                        } else {
+                            try_add_cut(c, col, -1.0, glb - implic.lb, -implic.lb);
                         }
-                        vals[0] = -1.0;
-                        inds[0] = c;
-                        vals[1] = if val { d.boundval - dom.lower(c) } else { dom.lower(c) - d.boundval };
-                        inds[1] = col;
-                        rhs = if val { -dom.lower(c) } else { -d.boundval };
                     }
-                    if viol(&inds, &vals, rhs) > feastol {
-                        cb!(imp, add_cut, inds.as_mut_ptr(), vals.as_mut_ptr(), 2, rhs, dom.is_integral(c), false);
-                    }
-                }
+                });
             }
         }
     }

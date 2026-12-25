@@ -204,7 +204,7 @@ extern "C" fn h_shrink(c: *mut c_void, new_col: *const i32, nc: usize, new_row: 
     drop(fresh);
     let lp_num_col = d.presolved_model.num_col;
     tables::rebuild_cliques(ms, lp_num_col, &new_col);
-    d.implications.rebuild(lp_num_col, &new_col);
+    d.implications.rebuild(lp_num_col, d.presolved_model.num_row, &new_col, &new_row);
     let (age, soft) = (ms.opts.mip_pool_age_limit, ms.opts.mip_pool_soft_limit);
     let ncol = ms.num_col();
     d.get_cut_pool().replace(ncol, age, soft, 0);
@@ -406,6 +406,7 @@ pub fn run_mip_presolve(ms: &mut MipSolver, limit: i32) {
         upper_limit: h_upper_limit,
         set_lower_bound_zero: h_set_lower_bound_zero,
     };
+    d.implications.imp().resize(ms.num_col(), ms.num_row());
     let opts = ms.opts.presolve();
     let mi = MipInfo {
         epsilon: d.sc.epsilon,

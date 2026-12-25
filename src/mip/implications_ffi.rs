@@ -8,8 +8,8 @@ use crate::mip::cuts::round::VarBound;
 use std::ffi::c_void;
 
 #[no_mangle]
-pub extern "C" fn highs_rs_implics_new(numcol: i32, num_nonzero: i32) -> *mut Implications {
-    Box::into_raw(Box::new(Implications::new(numcol, num_nonzero)))
+pub extern "C" fn highs_rs_implics_new(numcol: i32, numrow: i32, num_nonzero: i32) -> *mut Implications {
+    Box::into_raw(Box::new(Implications::new(numcol, numrow, num_nonzero)))
 }
 
 /// # Safety
@@ -69,9 +69,9 @@ pub unsafe extern "C" fn highs_rs_implics_add_vb(
     feastol: f64,
 ) {
     if vlb {
-        (*t).add_vlb(col, vbcol, coef, constant, bound, isint, feastol);
+        (*t).add_vlb(col, vbcol, coef, constant, bound, isint, feastol, -1);
     } else {
-        (*t).add_vub(col, vbcol, coef, constant, bound, isint, feastol);
+        (*t).add_vub(col, vbcol, coef, constant, bound, isint, feastol, -1);
     }
 }
 
@@ -205,11 +205,14 @@ pub unsafe extern "C" fn highs_rs_implics_rebuild(
     t: *mut Implications,
     g: *const CDom,
     ncols: i32,
+    nrows: i32,
     orig2reducedcol: *const i32,
     norig: i32,
+    orig2reducedrow: *const i32,
+    norigrow: i32,
     transformable: *const u8,
 ) {
-    (*t).rebuild(&*g, ncols, sl(orig2reducedcol, norig), sl(transformable, ncols));
+    (*t).rebuild(&*g, ncols, nrows, sl(orig2reducedcol, norig), sl(orig2reducedrow, norigrow), sl(transformable, ncols));
 }
 
 /// # Safety

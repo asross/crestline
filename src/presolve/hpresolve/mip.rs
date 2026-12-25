@@ -1018,11 +1018,13 @@ impl Presolve<'_> {
             }
             let vb_coef = -bin_coef / v;
             let is_int = self.integrality[c] != CONTINUOUS;
+            // a one-sided row of the two columns only can be rewritten
+            let origin = if self.rowsize[r] == 2 && !self.is_ranged(row) { row } else { -1 };
             if vlb_constant != -INF {
-                self.implications().add_vlb(ci, bin_col, vb_coef, vlb_constant, self.col_lower[c], is_int, feastol);
+                self.implications().add_vlb(ci, bin_col, vb_coef, vlb_constant, self.col_lower[c], is_int, feastol, origin);
             }
             if vub_constant != INF {
-                self.implications().add_vub(ci, bin_col, vb_coef, vub_constant, self.col_upper[c], is_int, feastol);
+                self.implications().add_vub(ci, bin_col, vb_coef, vub_constant, self.col_upper[c], is_int, feastol, origin);
             }
             if !use_lhs && !use_rhs {
                 break;

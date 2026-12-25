@@ -341,7 +341,7 @@ struct ImpCtx {
 impl ImplicsS {
     pub fn new(ms: &MipSolver) -> ImplicsS {
         ImplicsS {
-            rs: Box::new(Implications::new(ms.num_col(), ms.num_nonzero())),
+            rs: Box::new(Implications::new(ms.num_col(), ms.num_row(), ms.num_nonzero())),
             mipsolver: ms as *const MipSolver as *mut MipSolver,
             store_lifting: std::ptr::null_mut(),
         }
@@ -380,6 +380,7 @@ impl ImplicsS {
             parallel_lock_active: imp_parallel_lock,
             clique_is_full: imp_clique_is_full,
             clique_num_queries: imp_clique_num_queries,
+            clique_cleanup_fixed: imp_clique_cleanup_fixed,
             run_clique_merging: imp_run_clique_merging,
             num_clique_entries_after_first_presolve: imp_entries_after_first_presolve,
             probing_clock: imp_probing_clock,
@@ -429,7 +430,7 @@ impl ImplicsS {
         let ctx = self.ctx(std::ptr::null());
         let h = self.host(&ctx);
         let d = globaldom.cdom();
-        let mut vb = crate::mip::cuts::round::VarBound { coef: 0.0, constant: 0.0 };
+        let mut vb = crate::mip::cuts::round::VarBound::default();
         // SAFETY: the views and arrays of num_col entries
         let c = unsafe {
             imf::highs_rs_implics_best_vb(
@@ -456,7 +457,7 @@ impl ImplicsS {
         unsafe { imf::highs_rs_implics_run_probing(self.rs(), &g, &h, col, num_reductions) }
     }
     /// rebuild(ncols, orig2reducedcol, orig2reducedrow)
-    pub fn rebuild(&self, ncols: i32, orig2reducedcol: &[i32]) {
+    pub fn rebuild(&self, ncols: i32, nrows: i32, orig2reducedcol: &[i32], orig2reducedrow: &[i32]) {
         let ms = self.ms();
         let st = &ms.d().postsolve_stack;
         let transformable: Vec<u8> = (0..ncols).map(|c| col_linearly_transformable(st, c) as u8).collect();
@@ -467,8 +468,11 @@ impl ImplicsS {
                 self.rs(),
                 &g,
                 ncols,
+                nrows,
                 orig2reducedcol.as_ptr(),
                 orig2reducedcol.len() as i32,
+                orig2reducedrow.as_ptr(),
+                orig2reducedrow.len() as i32,
                 transformable.as_ptr(),
             )
         };
@@ -552,7 +556,9 @@ unsafe extern "C" fn imp_lifting_store(p: *mut c_void, col: i32, val: bool) {
         let rows: Vec<i32> = gd.redundant_rows.iter().map(|(&r, _)| r).collect();
         for row in rows {
             let coef = if val { -1.0 } else { 1.0 } * gd.get_redundant_row_value(row);
-            store.push(LiftOpp { row, col, val: val as i32, coef });
+            if coef != 0.0 {
+                store.push(LiftOpp { row, col, val: val as i32, coef });
+            }
         }
         gd.redundant_rows.clear();
         gd.record_redundant_rows = false;
@@ -596,6 +602,10 @@ unsafe extern "C" fn imp_clique_is_full(p: *mut c_void) -> bool {
 }
 unsafe extern "C" fn imp_clique_num_queries(p: *mut c_void) -> *mut i64 {
     &mut imp_ctx(p).1.d().cliquetable.num_neighbourhood_queries
+}
+unsafe extern "C" fn imp_clique_cleanup_fixed(p: *mut c_void) {
+    let ms = imp_ctx(p).1;
+    cleanup_fixed(ms, ms.d().get_domain());
 }
 unsafe extern "C" fn imp_run_clique_merging(p: *mut c_void) {
     let ms = imp_ctx(p).1;
