@@ -276,7 +276,7 @@ fn fractionality(x: f64) -> f64 {
 
 /// solutionSourceToString
 pub fn solution_source_to_string(source: i32, code: bool) -> &'static str {
-    const T: [(&str, &str); 21] = [
+    const T: [(&str, &str); 22] = [
         ("B", "Branching"),
         ("C", "Central rounding"),
         ("F", "Feasibility pump"),
@@ -298,6 +298,7 @@ pub fn solution_source_to_string(source: i32, code: bool) -> &'static str {
         ("u", "Trivial upper"),
         ("z", "Trivial zero"),
         (" ", ""),
+        ("M", "Local-MIP"),
     ];
     if source == src::NONE {
         return if code { " " } else { "None" };

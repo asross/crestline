@@ -1724,8 +1724,35 @@ fn feasibility_jump(ms: &MipSolver) -> i32 {
         };
         log.dev(t, msg);
     };
-    if crate::mip::feasjump::solve_with_limits(&inp, &mut col_value, logging_on, &mut cb, &mut || md.check_limits_rs(0)) {
+    if ms.opts.mip_heuristic_run_feasibility_jump
+        && crate::mip::feasjump::solve_with_limits(&inp, &mut col_value, logging_on, &mut cb, &mut || md.check_limits_rs(0))
+    {
         try_solution(ms, &col_value, crate::mip::glue::source::FEASIBILITY_JUMP);
+    }
+    if ms.opts.mip_heuristic_run_local_mip && !ms.submip && !md.check_limits_rs(0) {
+        // from the best solution, if there is one
+        let incumbent = d.vecs.incumbent.as_slice().to_vec();
+        let lim = crate::mip::local_mip::Limits {
+            effort: ms.opts.mip_local_mip_effort as i64,
+            stall_effort: (ms.opts.mip_local_mip_effort / 4.0) as i64,
+            start: (!incumbent.is_empty()).then_some(&incumbent),
+            cutoff: d.sc.upper_bound,
+        };
+        let t0 = md.timer_read();
+        let st = crate::mip::local_mip::solve(&inp, &lim, &mut || md.check_limits_rs(0), &mut |x, _| {
+            try_solution(ms, x, crate::mip::glue::source::LOCAL_MIP);
+        });
+        crate::log_user!(
+            ms.log,
+            LogType::Info,
+            "Local-MIP: %d solutions, the first at effort %lld; effort %lld, %lld steps, %.2fs; at least %d rows violated\n",
+            st.solutions,
+            st.first_effort,
+            st.effort,
+            st.steps,
+            md.timer_read() - t0,
+            if st.solutions > 0 { 0 } else { st.min_violated.min(i32::MAX as usize) as i32 }
+        );
     }
     MODEL_STATUS_NOTSET
 }

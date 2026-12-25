@@ -14,6 +14,7 @@ pub mod cuts;
 pub mod domain;
 pub mod driver;
 pub mod feasjump;
+pub mod local_mip;
 pub mod glue;
 pub mod graph_lns;
 pub mod host;

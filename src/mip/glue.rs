@@ -63,6 +63,7 @@ pub mod source {
     pub const EVALUATE_NODE: i32 = 11;
     pub const UNBOUNDED: i32 = 12;
     pub const ZI_ROUND: i32 = 15;
+    pub const LOCAL_MIP: i32 = 21;
 }
 
 /// The handles of a heuristic's HighsSearch (with its own copy of the

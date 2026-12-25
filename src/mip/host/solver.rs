@@ -408,7 +408,7 @@ impl MipSolver {
                 run_rins: o.mip_heuristic_run_rins,
                 mip_allow_restart: o.mip_allow_restart,
                 presolve_off: o.presolve.as_slice() == b"off",
-                run_feasibility_jump: o.mip_heuristic_run_feasibility_jump,
+                run_feasibility_jump: o.mip_heuristic_run_feasibility_jump || o.mip_heuristic_run_local_mip,
                 output_flag_option: o.output_flag,
                 mip_max_stall_nodes: o.mip_max_stall_nodes,
                 small_matrix_value: o.small_matrix_value,
