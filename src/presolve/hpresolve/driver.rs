@@ -1,6 +1,6 @@
-//! Setup (okSetInput / okFromCSC), the presolve loop, run, shrinkProblem,
-//! the transfers of the model to the C++ HighsLp, and the presolve rule
-//! log.
+//! Setup (setInput / okSetupPresolveDataStructures / okFromCSC), the choice
+//! of the rules, the presolve loop, run, shrinkProblem, the transfers of the
+//! model to the host, and the presolve rule log.
 
 use super::*;
 use crate::util::printf::sprintf;
@@ -11,10 +11,10 @@ const RULE_NAMES: [&str; RULE_COUNT] = [
     "Redundant row",
     "Empty column",
     "Fixed column",
-    "Dominated col",
+    "Dominated column",
     "Forcing row",
-    "Forcing col",
-    "Free col substitution",
+    "Forcing column",
+    "Free column substitution",
     "Doubleton equation",
     "Dependent equations",
     "Dependent free columns",
@@ -24,8 +24,13 @@ const RULE_NAMES: [&str; RULE_COUNT] = [
     "Probing",
     "Enumeration",
     "Dual fixing",
-    "Col stuffing",
+    "Zero cost singleton",
+    "Column stuffing",
+    "Dual-fixing probing",
     "Initial sweep",
+    "Fourier-Motzkin",
+    "Weakly dominated column",
+    "Knapsack strengthening",
 ];
 
 /// The model handed over by the C++ (HighsLp after okSetInput)
@@ -84,6 +89,7 @@ impl<'h> Presolve<'h> {
             rowsize: Vec::new(),
             rowsize_integer: Vec::new(),
             rowsize_impl_int: Vec::new(),
+            rowsize_singleton: Vec::new(),
             colsize: Vec::new(),
             rowpositions: Vec::new(),
             rp_len: 0,
@@ -120,7 +126,10 @@ impl<'h> Presolve<'h> {
             singleton_columns: Vec::new(),
             row_deleted: vec![0; nr],
             col_deleted: vec![0; nc],
-            single_equation_checked: vec![0; nr],
+            row_checked: vec![0; nr],
+            col_in_checked_row: vec![0; nc],
+            row_has_dual_subst_candidate: vec![1; nr],
+            clique_table: Default::default(),
             num_probes: Vec::new(),
             probing_contingent: 0,
             probing_num_del_col: 0,
@@ -131,6 +140,8 @@ impl<'h> Presolve<'h> {
             old_num_row: 0,
             probing_early_abort: false,
             presolve_status: PS_NOT_SET,
+            crossed_bounds: false,
+            may_require_basis_postsolve: false,
             analysis: Analysis::default(),
             ps: Recorder {
                 orig_col_index: inp.orig_col_index.to_vec(),
@@ -146,7 +157,27 @@ impl<'h> Presolve<'h> {
             p.probing_num_del_col = 0;
             p.num_probed = 0;
             p.num_probes = vec![0; nc];
+            p.clique_table.rebuild(nc);
         }
+        p.choose_rules();
+        p.analysis_setup();
+        p.reduction_limit =
+            if inp.presolve_reduction_limit < 0 { usize::MAX } else { inp.presolve_reduction_limit as usize };
+        if !p.opt.presolve_off && p.reduction_limit < usize::MAX {
+            let msg = sprintf("HPresolve::setInput reductionLimit = %d\n", &[(p.reduction_limit as i32).into()]);
+            p.log_dev(LOG_INFO, &msg);
+        }
+
+        // checkOriginalModelBounds: the bounds are only judged in presolve
+        for i in 0..nc {
+            if mip.is_some() && p.integrality[i] != CONTINUOUS {
+                p.col_lower[i] = (p.col_lower[i] - p.primal_feastol).ceil();
+                p.col_upper[i] = (p.col_upper[i] + p.primal_feastol).floor();
+            }
+            p.crossed_bounds |= p.col_lower[i] > p.col_upper[i];
+        }
+        p.crossed_bounds |= p.row_lower.iter().zip(&p.row_upper).any(|(l, u)| l > u);
+
         for i in 0..nr {
             if p.row_lower[i] == -INF {
                 p.row_dual_upper[i] = 0.0;
@@ -167,13 +198,97 @@ impl<'h> Presolve<'h> {
                 }
             }
         }
-        p.reduction_limit =
-            if inp.presolve_reduction_limit < 0 { usize::MAX } else { inp.presolve_reduction_limit as usize };
-        if !p.opt.presolve_off && p.reduction_limit < usize::MAX {
-            let msg = sprintf("HPresolve::okSetInput reductionLimit = %d\n", &[(p.reduction_limit as i32).into()]);
-            p.log_dev(LOG_INFO, &msg);
-        }
         p
+    }
+
+    /// chooseRules
+    fn choose_rules(&mut self) {
+        let silent = self.silent_log();
+        let dev = !silent && self.opt.log_dev_level != 0;
+        // (HiGHS can only switch these off in its initial sweep of an LP)
+        let only_in_sweep = |rule: usize| rule <= RULE_FIXED_COL;
+        let log_rule = |s: &Self, rule: usize| {
+            let msg = sprintf(
+                " %1s Rule %2d (set bit %2d = %7d): %s\n",
+                &[
+                    (if only_in_sweep(rule) { "*" } else { " " }).into(),
+                    (rule as i32).into(),
+                    (rule as i32).into(),
+                    (1i32 << rule).into(),
+                    RULE_NAMES[rule].into(),
+                ],
+            );
+            s.log_user(LOG_INFO, &msg);
+        };
+        let footnote = " * Only in initial sweep\n";
+        if dev {
+            self.log_user(LOG_INFO, "Permitted suppression of presolve rules via presolve_rule_off option:\n");
+            (0..RULE_COUNT).for_each(|rule| log_rule(self, rule));
+            self.log_user(LOG_INFO, footnote);
+        }
+
+        self.analysis.allow_rule = [true; RULE_COUNT];
+        if self.opt.pdlp {
+            // light presolve
+            for rule in [
+                RULE_DOMINATED_COL,
+                RULE_DEPENDENT_EQUATIONS,
+                RULE_DEPENDENT_FREE_COLS,
+                RULE_AGGREGATOR,
+                RULE_PARALLEL_ROWS_AND_COLS,
+                RULE_SPARSIFY,
+                RULE_PROBING,
+                RULE_ENUMERATION,
+                RULE_DUAL_FIXING,
+                RULE_ZERO_COST_SINGLETON,
+                RULE_COL_STUFFING,
+                RULE_FOURIER_MOTZKIN,
+                RULE_KNAPSACK,
+            ] {
+                self.analysis.allow_rule[rule] = false;
+            }
+        }
+        if self.opt.presolve_rule_off != 0 {
+            if !silent {
+                self.log_user(LOG_INFO, "Presolve rules switched off:\n");
+            }
+            let off: Vec<usize> = (0..RULE_COUNT).filter(|&r| self.opt.presolve_rule_off & (1 << r) != 0).collect();
+            for &rule in &off {
+                self.analysis.allow_rule[rule] = false;
+                if !silent {
+                    log_rule(self, rule);
+                }
+            }
+            if !silent && off.iter().any(|&r| only_in_sweep(r)) {
+                self.log_user(LOG_INFO, footnote);
+            }
+        }
+
+        // the rules whose reductions have no dual or basis postsolve
+        if self.mip.is_none() {
+            self.may_require_basis_postsolve = self.opt.lp_presolve_requires_basis_postsolve;
+            let mut off_for = |postsolve: &str, rule: usize| {
+                if std::mem::take(&mut self.analysis.allow_rule[rule]) && dev {
+                    let msg = format!("May require {postsolve} postsolve, so switched off \"{}\" rule\n", RULE_NAMES[rule]);
+                    self.host.log(0, LOG_WARNING, &msg);
+                }
+            };
+            if self.opt.may_require_dual_postsolve {
+                off_for("dual", RULE_WEAKLY_DOMINATED_COL);
+                off_for("dual", RULE_DUAL_FIXING);
+                off_for("dual", RULE_ZERO_COST_SINGLETON);
+            }
+            if self.may_require_basis_postsolve {
+                off_for("basis", RULE_SPARSIFY);
+            }
+            if self.opt.may_require_dual_postsolve || self.may_require_basis_postsolve {
+                off_for("dual or basis", RULE_DOMINATED_COL);
+            }
+        }
+        // (weak domination is only looked for with it)
+        if !self.analysis.allow_rule[RULE_DOMINATED_COL] {
+            self.analysis.allow_rule[RULE_WEAKLY_DOMINATED_COL] = false;
+        }
     }
 
     /// okFromCSC
@@ -190,6 +305,7 @@ impl<'h> Presolve<'h> {
         self.rowsize = vec![0; nr];
         self.rowsize_integer = vec![0; nr];
         self.rowsize_impl_int = vec![0; nr];
+        self.rowsize_singleton = vec![0; nr];
         self.implied_row_bounds = Default::default();
         self.implied_dual_row_bounds = Default::default();
         self.implied_row_bounds.set_num_sums(nr);
@@ -210,6 +326,9 @@ impl<'h> Presolve<'h> {
         self.ar_right = vec![0; nnz];
         for pos in 0..nnz {
             self.link(pos as i32);
+            let (row, col, val) = (self.a_row[pos], self.a_col[pos], self.a_value[pos]);
+            self.implied_row_bounds.add(row, col, val, &rb!(self));
+            self.implied_dual_row_bounds.add(col, row, val, &db!(self));
         }
         if self.equations.is_empty() {
             self.eqsize = vec![-1; nr];
@@ -297,6 +416,7 @@ impl<'h> Presolve<'h> {
                     self.colhead[n] = self.colhead[i];
                     self.colsize[n] = self.colsize[i];
                     self.changed_col_flag[n] = self.changed_col_flag[i];
+                    self.col_in_checked_row[n] = self.col_in_checked_row[i];
                 }
             }
         }
@@ -314,6 +434,7 @@ impl<'h> Presolve<'h> {
         self.colhead.truncate(nc);
         self.colsize.truncate(nc);
         self.changed_col_flag.truncate(nc);
+        self.col_in_checked_row.truncate(nc);
         self.num_deleted_cols = 0;
 
         let old_num_row = self.num_row as usize;
@@ -340,8 +461,10 @@ impl<'h> Presolve<'h> {
                     self.rowsize[n] = self.rowsize[i];
                     self.rowsize_integer[n] = self.rowsize_integer[i];
                     self.rowsize_impl_int[n] = self.rowsize_impl_int[i];
+                    self.rowsize_singleton[n] = self.rowsize_singleton[i];
                     self.changed_row_flag[n] = self.changed_row_flag[i];
-                    self.single_equation_checked[n] = self.single_equation_checked[i];
+                    self.row_checked[n] = self.row_checked[i];
+                    self.row_has_dual_subst_candidate[n] = self.row_has_dual_subst_candidate[i];
                 }
             }
         }
@@ -386,8 +509,10 @@ impl<'h> Presolve<'h> {
         self.rowsize.truncate(nr);
         self.rowsize_integer.truncate(nr);
         self.rowsize_impl_int.truncate(nr);
+        self.rowsize_singleton.truncate(nr);
         self.changed_row_flag.truncate(nr);
-        self.single_equation_checked.truncate(nr);
+        self.row_checked.truncate(nr);
+        self.row_has_dual_subst_candidate.truncate(nr);
         self.num_deleted_rows = 0;
 
         // postsolve stack: the records so far, then the index maps
@@ -453,6 +578,9 @@ impl<'h> Presolve<'h> {
         // data structures and the matrix dimensions
         self.host.sync_model(self);
         self.host.shrink(&new_col_index, &new_row_index);
+        if self.mip.is_some() {
+            self.clique_table.rebuild(nc);
+        }
 
         // analysis_.resetNumDeleted()
         self.analysis.num_deleted_rows0 = 0;
@@ -471,9 +599,6 @@ impl<'h> Presolve<'h> {
             let c = col as usize;
             if self.col_deleted[c] != 0 {
                 continue;
-            }
-            if self.integrality[c] != CONTINUOUS {
-                self.change_col_bounds(col, self.col_lower[c], self.col_upper[c])?;
             }
             self.col_presolve(col)?;
             self.changed_col_flag[c] = 0;
@@ -496,20 +621,18 @@ impl<'h> Presolve<'h> {
         Ok(())
     }
 
-    fn report(&self, silent: bool) {
-        if silent {
+    fn reduced_to_empty(&self) -> bool {
+        self.num_deleted_cols == self.num_col && self.num_deleted_rows == self.num_row
+    }
+
+    fn report(&self, time: f64) {
+        if self.silent_log() {
             return;
         }
         let num_col = self.num_col - self.num_deleted_cols;
         let num_row = self.num_row - self.num_deleted_rows;
         let num_nonz = self.num_nonzeros();
-        let time_str = if self.opt.output_flag && !self.opt.timeless_log {
-            self.host.time_string(self.host.timer_read())
-        } else if self.opt.timeless_log {
-            String::new()
-        } else {
-            self.host.time_string(0.0)
-        };
+        let time_str = if self.opt.timeless_log { String::new() } else { self.host.time_string(time) };
         let msg = sprintf("%d rows, %d cols, %d nonzeros %s\n", &[num_row.into(), num_col.into(), num_nonz.into(), (&time_str).into()]);
         self.log_user(LOG_INFO, &msg);
     }
@@ -530,11 +653,17 @@ impl<'h> Presolve<'h> {
             self.offset = -self.offset;
             self.maximize = false;
         }
-        let silent = self.silent_log();
-        if !self.opt.presolve_off && !silent {
+        const REPORT_INTERVAL: f64 = 10.0;
+        let mut current_time = self.host.timer_read();
+        let mut last_report_time = current_time;
+        let mut last_report_size = self.num_col + self.num_row;
+        if !self.opt.presolve_off && !self.silent_log() {
             self.log_user(LOG_INFO, "Presolving model\n");
+            self.report(current_time);
         }
-        self.analysis_setup(silent);
+        if self.crossed_bounds {
+            return Err(Stop::PrimalInfeasible);
+        }
 
         if !self.opt.presolve_off {
             if self.opt.presolve_rule_test != 0 {
@@ -544,18 +673,23 @@ impl<'h> Presolve<'h> {
             self.initial_row_and_col_presolve()?;
 
             let mut num_parallel_row_col_calls = 0;
-            let mut try_sparsify = self.mip.is_some() || !self.opt.lp_presolve_requires_basis_postsolve;
+            let mut try_sparsify = !self.may_require_basis_postsolve;
             let mut try_probing = self.mip.is_some();
             let mut num_cliques_before_probing = -1;
             let mut domcol_after_probing_called = false;
             let mut dependent_equations_called = self.mip.is_some();
-            let mut last_print_size = IINF;
 
             loop {
-                let curr_size = self.num_col - self.num_deleted_cols + self.num_row - self.num_deleted_rows;
-                if (curr_size as f64) < 0.85 * last_print_size as f64 {
-                    last_print_size = curr_size;
-                    self.report(silent);
+                if self.opt.output_flag {
+                    let size = self.num_col - self.num_deleted_cols + self.num_row - self.num_deleted_rows;
+                    current_time = self.host.timer_read();
+                    if (size as f64) < 0.85 * last_report_size as f64
+                        || current_time > last_report_time + REPORT_INTERVAL
+                    {
+                        last_report_size = size;
+                        last_report_time = current_time;
+                        self.report(current_time);
+                    }
                 }
 
                 self.fast_presolve_loop()?;
@@ -564,6 +698,10 @@ impl<'h> Presolve<'h> {
                 if self.mip.is_some() {
                     let mut num_del_col = 0;
                     self.apply_conflict_graph_substitutions(&mut num_del_col, None)?;
+                }
+
+                if self.reduced_to_empty() {
+                    break;
                 }
 
                 if self.analysis.allow_rule[RULE_AGGREGATOR] {
@@ -614,7 +752,10 @@ impl<'h> Presolve<'h> {
 
                 self.fast_presolve_loop()?;
 
-                if self.mip.is_some() && num_cliques_before_probing == -1 {
+                if self.mip.is_some()
+                    && self.analysis.allow_rule[RULE_DOMINATED_COL]
+                    && num_cliques_before_probing == -1
+                {
                     num_cliques_before_probing = self.cliquetable().num_cliques_total();
                     self.store_current_problem_size();
                     self.dominated_columns()?;
@@ -665,6 +806,7 @@ impl<'h> Presolve<'h> {
                 }
 
                 if self.mip.is_some()
+                    && self.analysis.allow_rule[RULE_DOMINATED_COL]
                     && self.cliquetable().num_cliques_total() > num_cliques_before_probing
                     && !domcol_after_probing_called
                 {
@@ -681,7 +823,9 @@ impl<'h> Presolve<'h> {
                 break;
             }
 
-            self.report(silent);
+            if !self.reduced_to_empty() {
+                self.report(current_time);
+            }
         } else {
             self.log_user(LOG_INFO, "\nPresolve is switched off\n");
         }
@@ -743,38 +887,7 @@ impl<'h> Presolve<'h> {
             let nnz = self.num_nonzeros();
             self.host.mip_finish_presolve(nnz);
             if m.num_restarts != 0 {
-                let mut cutinds: Vec<i32> = Vec::with_capacity(self.num_col as usize);
-                let mut cutvals: Vec<f64> = Vec::with_capacity(self.num_col as usize);
-                let mut numcuts = 0;
-                let mut i = self.num_row - 1;
-                while i >= 0 {
-                    if !self.ps.is_cut_row(i) {
-                        break;
-                    }
-                    numcuts += 1;
-                    self.store_row(i);
-                    cutinds.clear();
-                    cutvals.clear();
-                    for k in 0..self.rp_len {
-                        let j = self.rowpositions[k] as usize;
-                        cutinds.push(self.a_col[j]);
-                        cutvals.push(self.a_value[j]);
-                    }
-                    let iu = i as usize;
-                    let integral =
-                        self.rowsize_integer[iu] + self.rowsize_impl_int[iu] == self.rowsize[iu]
-                            && self.row_coefficients_divisible_by(i, 1.0);
-                    self.host.add_cut(&cutinds, &cutvals, self.row_upper[iu], integral);
-                    self.mark_row_deleted(i);
-                    for k in 0..self.rp_len {
-                        let j = self.rowpositions[k];
-                        self.unlink(j);
-                    }
-                    i -= 1;
-                }
-                self.num_row -= numcuts;
-                self.row_lower.truncate(self.num_row as usize);
-                self.row_upper.truncate(self.num_row as usize);
+                self.move_cuts_to_pool();
             }
         }
 
@@ -807,11 +920,46 @@ impl<'h> Presolve<'h> {
             self.presolve_status = PS_NOT_REDUCED;
         }
 
-        if self.mip.is_none() && self.opt.use_implied_bounds_from_presolve {
-            self.set_relaxed_implied_bounds();
-        }
         self.sync_model();
         MS_NOTSET
+    }
+
+    /// moveCutsToPool: the cuts that a restart added to the model as rows
+    fn move_cuts_to_pool(&mut self) {
+        let cuts: Vec<i32> = (0..self.num_row).rev().filter(|&r| self.ps.is_cut_row(r)).collect();
+        if cuts.is_empty() {
+            return;
+        }
+        for i in cuts {
+            let iu = i as usize;
+            self.store_row(i);
+            let (inds, vals): (Vec<i32>, Vec<f64>) = stored_row!(self).unzip();
+            let integral = self.rowsize_integer[iu] + self.rowsize_impl_int[iu] == self.rowsize[iu]
+                && self.row_coefficients_divisible_by(i, 1.0);
+            self.host.add_cut(&inds, &vals, self.row_upper[iu], integral);
+            self.remove_row(i);
+        }
+
+        // (shrink_problem would empty the cut pool)
+        let mut new_row = vec![-1; self.num_row as usize];
+        let mut n = 0;
+        for i in 0..new_row.len() {
+            if self.row_deleted[i] == 0 {
+                new_row[i] = n as i32;
+                self.row_lower[n] = self.row_lower[i];
+                self.row_upper[n] = self.row_upper[i];
+                n += 1;
+            }
+        }
+        self.num_row = n as i32;
+        self.row_lower.truncate(n);
+        self.row_upper.truncate(n);
+        for i in 0..self.a_value.len() {
+            if self.a_value[i] != 0.0 {
+                self.a_row[i] = new_row[self.a_row[i] as usize];
+            }
+        }
+        self.implications().reindex_rows(self.num_row, &new_row);
     }
 
     fn zero_row_activity_feasible(&self) -> bool {
@@ -823,69 +971,10 @@ impl<'h> Presolve<'h> {
         true
     }
 
-    fn set_relaxed_implied_bounds(&mut self) {
-        let huge_bound = self.primal_feastol / TINY;
-        for i in 0..self.num_col {
-            let iu = i as usize;
-            if self.col_lower[iu] >= self.impl_col_lower[iu] && self.col_upper[iu] <= self.impl_col_upper[iu] {
-                continue;
-            }
-            if self.impl_col_lower[iu].abs() <= huge_bound {
-                let nz_pos = self.find_nonzero(self.col_lower_source[iu], i);
-                let bound_relax = std_max(1000.0, self.impl_col_lower[iu].abs()) * self.primal_feastol
-                    / std_min(1.0, self.a_value[nz_pos as usize].abs());
-                let new_lb = self.impl_col_lower[iu] - bound_relax;
-                if new_lb > self.col_lower[iu] + bound_relax {
-                    self.col_lower[iu] = new_lb;
-                }
-            }
-            if self.impl_col_upper[iu].abs() <= huge_bound {
-                let nz_pos = self.find_nonzero(self.col_upper_source[iu], i);
-                let bound_relax = std_max(1000.0, self.impl_col_upper[iu].abs()) * self.primal_feastol
-                    / std_min(1.0, self.a_value[nz_pos as usize].abs());
-                let new_ub = self.impl_col_upper[iu] + bound_relax;
-                if new_ub < self.col_upper[iu] - bound_relax {
-                    self.col_upper[iu] = new_ub;
-                }
-            }
-        }
-    }
-
     // ------------------------------------------------- HPresolveAnalysis
 
-    /// HPresolveAnalysis::setup: the rules presolve_rule_off allows, with
-    /// their log, and whether to log the rules
-    fn analysis_setup(&mut self, silent: bool) {
-        let rule_off = self.opt.presolve_rule_off;
-        let dev = self.opt.log_dev_level != 0;
-        self.analysis.allow_rule = [true; RULE_COUNT];
-        if rule_off != 0 || dev {
-            if !silent {
-                self.log_user(
-                    LOG_INFO,
-                    if rule_off != 0 {
-                        "Presolve rules not allowed:\n"
-                    } else {
-                        "Permitted suppression of presolve rules via presolve_rule_off option:\n"
-                    },
-                );
-            }
-            let mut bit: i32 = 1;
-            for rule in 0..RULE_COUNT {
-                let allow = rule_off & bit == 0;
-                let args = || [(rule as i32).into(), (rule as i32).into(), bit.into(), RULE_NAMES[rule].into()];
-                if rule >= RULE_FORCING_ROW {
-                    // kPresolveRuleFirstAllowOff: this rule can be off
-                    self.analysis.allow_rule[rule] = allow;
-                    if !silent && (!allow || (rule_off == 0 && dev)) {
-                        self.log_user(LOG_INFO, &sprintf("   Rule %2d (set bit %2d = %5d): %s\n", &args()));
-                    }
-                } else if !allow && !silent {
-                    self.log_user(LOG_WARNING, &sprintf("Cannot disallow rule %2d (bit %2d = %5d): %s\n", &args()));
-                }
-                bit = bit.wrapping_mul(2);
-            }
-        }
+    /// HPresolveAnalysis::setup
+    fn analysis_setup(&mut self) {
         // Logging if the option is set and the model is not a MIP
         let allow_logging = self.opt.presolve_rule_logging && !self.integrality.iter().any(|&t| t != 0);
         self.analysis.allow_logging = allow_logging;

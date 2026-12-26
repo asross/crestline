@@ -8,7 +8,6 @@
 //! model on a restart.
 
 use super::dom::DomS;
-use crate::mip::domain::HIGHS_1_15;
 use super::solver::MipSolver;
 use super::tables::{self, ObjFunc};
 use crate::lp_data::lp::Lp;
@@ -204,20 +203,18 @@ extern "C" fn h_profiling(c: *mut c_void, start: bool, clock: i32) {
     }
 }
 
-/// the C++ part of prepareProbing; true if infeasible
-extern "C" fn h_probing_prepare(c: *mut c_void, _nnz: i32, first_call: *mut bool) -> bool {
+/// The part of prepareProbing on the solver's domain and clique table; true
+/// if infeasible
+extern "C" fn h_probing_prepare(c: *mut c_void, first_call: bool) -> bool {
     let ms = msx(c);
     let d = ms.d();
     ms.mip_data().setup_domain_propagation();
-    let fc = !d.sc.cliques_extracted;
-    // SAFETY: the caller's output
-    unsafe { *first_call = fc };
     let gd = d.get_domain();
     gd.propagate();
     if gd.infeasible {
         return true;
     }
-    if fc {
+    if first_call {
         d.sc.cliques_extracted = true;
         tables::extract_cliques(ms, true);
         if d.get_domain().infeasible {
@@ -277,7 +274,7 @@ extern "C" fn h_finalise_begin(c: *mut c_void, first_call: bool, deleted: *mut C
     let x = cx(c);
     let ms = msx(c);
     let d = ms.d();
-    let infeasible = || !HIGHS_1_15 && d.get_domain().infeasible;
+    let infeasible = || d.get_domain().infeasible;
     tables::cleanup_fixed(ms, d.get_domain());
     if infeasible() {
         return true;
@@ -289,11 +286,10 @@ extern "C" fn h_finalise_begin(c: *mut c_void, first_call: bool, deleted: *mut C
     if infeasible() {
         return true;
     }
-    if !HIGHS_1_15 {
-        tables::fix_substituted_cols(ms, d.get_domain());
-        if infeasible() {
-            return true;
-        }
+    // (for the substitutions with one fixed column, applied next)
+    tables::fix_substituted_cols(ms, d.get_domain());
+    if infeasible() {
+        return true;
     }
     let t = &mut d.cliquetable;
     x.ints = std::mem::take(&mut t.deletedrows);
@@ -394,6 +390,7 @@ pub fn run_mip_presolve(ms: &mut MipSolver, limit: i32) {
         implications: d.implications.rs(),
         num_restarts: d.sc.num_restarts,
         submip: ms.submip,
+        cliques_extracted: d.sc.cliques_extracted,
     };
     let mut p = {
         // the presolve copies its input: the borrows end before the

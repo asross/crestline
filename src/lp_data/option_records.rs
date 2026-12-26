@@ -1666,7 +1666,7 @@ pub const RECORDS: &[Meta] = &[
         name: "presolve_rule_test",
         description: "Presolve rule to test - DEV only!",
         bool_default: false,
-        int: (0, 0, 19),
+        int: (0, 0, 24),
         dbl: (0.0, 0.0, 0.0),
         str_default: "",
     },

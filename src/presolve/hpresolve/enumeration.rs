@@ -21,14 +21,27 @@ const MAX_NUM_FAILS: i32 = 6;
 
 const BRANCHING: Reason = Reason { kind: REASON_BRANCHING, index: 0 };
 
-/// A candidate row: (-score, -score2, random, row, signature)
+/// A candidate row: (-score, -score2, random, row), a hash signature of its
+/// n columns and how many of them share a bit of it with another one
 #[derive(Clone, Copy)]
 struct CandidateRow {
     score: f64,
     score2: f64,
     random: i32,
     row: i32,
-    signature: u32,
+    signature: u64,
+    n: usize,
+    coincidences: usize,
+}
+
+impl CandidateRow {
+    /// mayBeSimilar: false if the signatures show that the rows do not
+    /// overlap by more than MAX_PERCENTAGE_ROW_OVERLAP
+    fn may_be_similar(&self, other: &CandidateRow) -> bool {
+        let common = (self.signature & other.signature).count_ones() as usize;
+        common + self.coincidences.min(other.coincidences)
+            >= ((MAX_PERCENTAGE_ROW_OVERLAP + 1) * self.n.min(other.n)).div_ceil(100)
+    }
 }
 
 /// getBinaryRow: the unfixed columns of a row (sorted) if they are at most
@@ -87,12 +100,12 @@ impl Presolve<'_> {
                 continue;
             }
             let (mut score, mut score2) = (0i64, 0i32);
-            let mut signature = 0u32;
+            let mut signature = 0u64;
             for &col in &binvars[..numnzs] {
                 let s = self.probing_score(self.cliquetable(), col);
                 score += s.0;
                 score2 += s.1;
-                signature |= 1 << (col.highs_hash() >> 59);
+                signature |= 1 << (col.highs_hash() >> 58);
             }
             rows.push(CandidateRow {
                 score: -(score as f64 / numnzs as f64),
@@ -100,6 +113,8 @@ impl Presolve<'_> {
                 random: random.integer(),
                 row: i,
                 signature,
+                n: numnzs,
+                coincidences: numnzs - signature.count_ones() as usize,
             });
         }
         // std::tuple's operator<; the keys are distinct (by row)
@@ -110,7 +125,6 @@ impl Presolve<'_> {
                 .then(a.score2.partial_cmp(&b.score2).unwrap())
                 .then(a.random.cmp(&b.random))
                 .then(a.row.cmp(&b.row))
-                .then(a.signature.cmp(&b.signature))
         });
 
         // remove rows that overlap more than half with a better one
@@ -137,7 +151,7 @@ impl Presolve<'_> {
                     continue;
                 }
                 num_rows_active += 1;
-                if rows[i].signature & rows[ii].signature == 0 {
+                if !rows[i].may_be_similar(&rows[ii]) {
                     continue;
                 }
                 let (_, numnzs2) = binary_row(d, rows[ii].row, &mut binvars2);
