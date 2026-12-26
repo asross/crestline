@@ -597,7 +597,8 @@ options! {
     mip_heuristic_effort: double = 0.05;
     mip_heuristic_run_feasibility_jump: bool = true;
     mip_heuristic_run_local_mip: bool = false;
-    mip_local_mip_effort: double = 3e8;
+    mip_local_mip_effort: double = 4096.0;
+    mip_local_mip_polish: bool = true;
     mip_heuristic_run_rins: bool = true;
     mip_heuristic_run_rens: bool = true;
     mip_heuristic_run_graph_lns: bool = true;
@@ -788,7 +789,7 @@ mod tests {
     #[test]
     fn names_set_and_get() {
         let mut o = Opts::default();
-        assert_eq!(NAMES.len(), 180);
+        assert_eq!(NAMES.len(), 181);
         assert!(o.set("presolve", OptValue::Str(b"off")));
         assert_eq!(o.presolve, b"off");
         assert!(o.set("time_limit", OptValue::Int(3)));

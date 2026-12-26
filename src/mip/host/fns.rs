@@ -1732,26 +1732,43 @@ fn feasibility_jump(ms: &MipSolver) -> i32 {
     if ms.opts.mip_heuristic_run_local_mip && !ms.submip && !md.check_limits_rs(0) {
         // from the best solution, if there is one
         let incumbent = d.vecs.incumbent.as_slice().to_vec();
+        let effort = (nnz as f64 * ms.opts.mip_local_mip_effort).clamp(1e7, 1e9) as i64;
         let lim = crate::mip::local_mip::Limits {
-            effort: ms.opts.mip_local_mip_effort as i64,
-            stall_effort: (ms.opts.mip_local_mip_effort / 4.0) as i64,
+            effort,
+            stall_effort: effort / 4,
             start: (!incumbent.is_empty()).then_some(&incumbent),
             cutoff: d.sc.upper_bound,
         };
         let t0 = md.timer_read();
+        let mut best = Vec::new();
         let st = crate::mip::local_mip::solve(&inp, &lim, &mut || md.check_limits_rs(0), &mut |x, _| {
             try_solution(ms, x, crate::mip::glue::source::LOCAL_MIP);
+            best = x.to_vec();
         });
+        let t1 = md.timer_read();
+        // the best values of the continuous columns for its integers: an LP
+        if ms.opts.mip_local_mip_polish && !best.is_empty() && !d.vecs.continuous_cols.is_empty() && !md.check_limits_rs(0) {
+            let w = crate::mip::glue::Worker::new(d.worker(0) as *mut WorkerS as P);
+            for col in 0..n {
+                if integer[col] != 0 {
+                    lo[col] = best[col];
+                    up[col] = best[col];
+                }
+            }
+            d.heuristics.solve_sub_mip(&md, &w, None, 1.0, &lo, &up, 500, 1, 1, None, INF);
+        }
         crate::log_user!(
             ms.log,
             LogType::Info,
-            "Local-MIP: %d solutions, the first at effort %lld; effort %lld, %lld steps, %.2fs; at least %d rows violated\n",
+            "Local-MIP: %d solutions, the first at effort %lld; effort %lld, %lld steps, %.2fs; at least %d rows violated; %d nonzeros; LP %.2fs\n",
             st.solutions,
             st.first_effort,
             st.effort,
             st.steps,
-            md.timer_read() - t0,
-            if st.solutions > 0 { 0 } else { st.min_violated.min(i32::MAX as usize) as i32 }
+            t1 - t0,
+            if st.solutions > 0 { 0 } else { st.min_violated.min(i32::MAX as usize) as i32 },
+            nnz as i32,
+            md.timer_read() - t1
         );
     }
     MODEL_STATUS_NOTSET
