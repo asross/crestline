@@ -21,7 +21,9 @@
 //! column and a splay tree per row (keyed by the column), whose shapes
 //! decide the orders in which rows are scanned.
 
+mod clique_table;
 mod cols;
+mod dominated;
 pub mod ffi;
 mod mip;
 mod parallel;
@@ -33,7 +35,7 @@ pub use driver::Input;
 mod enumeration;
 mod probing;
 
-use crate::mip::clique::CliqueTable;
+use crate::mip::clique::{CliqueTable, CliqueVar};
 use crate::mip::domain::{term_is_zero, HIGHS_1_15};
 use crate::mip::implications::Implications;
 use crate::util::cdouble::CDouble;
@@ -77,8 +79,14 @@ pub(crate) const RULE_PARALLEL_ROWS_AND_COLS: usize = 13;
 pub(crate) const RULE_SPARSIFY: usize = 14;
 pub(crate) const RULE_PROBING: usize = 15;
 pub(crate) const RULE_ENUMERATION: usize = 16;
-pub(crate) const RULE_COL_STUFFING: usize = 18;
-pub(crate) const RULE_COUNT: usize = 20;
+pub(crate) const RULE_DUAL_FIXING: usize = 17;
+pub(crate) const RULE_ZERO_COST_SINGLETON: usize = 18;
+pub(crate) const RULE_COL_STUFFING: usize = 19;
+pub(crate) const RULE_DUAL_FIX_PROBING: usize = 20;
+pub(crate) const RULE_FOURIER_MOTZKIN: usize = 22;
+pub(crate) const RULE_WEAKLY_DOMINATED_COL: usize = 23;
+pub(crate) const RULE_KNAPSACK: usize = 24;
+pub(crate) const RULE_COUNT: usize = 25;
 pub(crate) const RULE_ILLEGAL: i32 = -1;
 
 /// The non-ok outcomes of HPresolve::Result
@@ -490,6 +498,8 @@ pub struct Presolve<'h> {
     pub(crate) rowsize: Vec<i32>,
     pub(crate) rowsize_integer: Vec<i32>,
     pub(crate) rowsize_impl_int: Vec<i32>,
+    /// the number of singleton columns in a row
+    pub(crate) rowsize_singleton: Vec<i32>,
     pub(crate) colsize: Vec<i32>,
     /// the positions of a stored row: entries past rp_len keep stale values
     /// as the C++ vector's capacity does
@@ -543,8 +553,16 @@ pub struct Presolve<'h> {
     pub(crate) singleton_columns: Vec<i32>,
     pub(crate) row_deleted: Vec<u8>,
     pub(crate) col_deleted: Vec<u8>,
-    pub(crate) single_equation_checked: Vec<u8>,
+    /// singleEquationChecks: the single equations handled by dual fixing
+    /// since the row or one of its columns changed, and the columns that may
+    /// be in one
+    pub(crate) row_checked: Vec<u8>,
+    pub(crate) col_in_checked_row: Vec<u8>,
+    /// the rows that may have a binary column that dual fixing can
+    /// substitute with: cleared when a scan finds none
+    pub(crate) row_has_dual_subst_candidate: Vec<u8>,
 
+    pub(crate) clique_table: clique_table::PresolveCliqueTable,
     pub(crate) num_probes: Vec<u16>,
     pub(crate) probing_contingent: i64,
     pub(crate) probing_num_del_col: i32,
@@ -557,6 +575,9 @@ pub struct Presolve<'h> {
     pub(crate) probing_early_abort: bool,
 
     pub(crate) presolve_status: i32,
+    /// checkOriginalModelBounds found bounds or sides that cross
+    pub(crate) crossed_bounds: bool,
+    pub(crate) may_require_basis_postsolve: bool,
     pub(crate) analysis: Analysis,
     pub(crate) ps: Recorder,
 }
@@ -624,12 +645,32 @@ impl Presolve<'_> {
         a.num_deleted_cols0 = self.num_deleted_cols;
     }
 
+    /// Runs `f` with its removals logged for the rule
+    pub(crate) fn logged(&mut self, rule: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        let logging_on = self.analysis.logging_on;
+        if logging_on {
+            self.start_rule_log(rule);
+        }
+        f(self)?;
+        self.analysis.logging_on = logging_on;
+        if logging_on {
+            self.stop_rule_log(rule);
+        }
+        Ok(())
+    }
+
     // ---------------------------------------------------- simple predicates
 
     #[inline]
     pub(crate) fn is_lower_implied(&self, col: i32) -> bool {
+        self.lower_implied_by(col, self.impl_col_lower[col as usize])
+    }
+
+    /// isLowerImplied(col, implLower)
+    #[inline]
+    fn lower_implied_by(&self, col: i32, impl_lower: f64) -> bool {
         let c = col as usize;
-        self.col_lower[c] == -INF || self.impl_col_lower[c] >= self.col_lower[c] - self.primal_feastol
+        self.col_lower[c] == -INF || impl_lower >= self.col_lower[c] - self.primal_feastol
     }
 
     #[inline]
@@ -640,14 +681,39 @@ impl Presolve<'_> {
 
     #[inline]
     pub(crate) fn is_upper_implied(&self, col: i32) -> bool {
+        self.upper_implied_by(col, self.impl_col_upper[col as usize])
+    }
+
+    /// isUpperImplied(col, implUpper)
+    #[inline]
+    fn upper_implied_by(&self, col: i32, impl_upper: f64) -> bool {
         let c = col as usize;
-        self.col_upper[c] == INF || self.impl_col_upper[c] <= self.col_upper[c] + self.primal_feastol
+        self.col_upper[c] == INF || impl_upper <= self.col_upper[c] + self.primal_feastol
     }
 
     #[inline]
     pub(crate) fn is_upper_strictly_implied(&self, col: i32, tol: Option<f64>) -> bool {
         let c = col as usize;
         self.col_upper[c] == INF || self.impl_col_upper[c] < self.col_upper[c] - tol.unwrap_or(self.primal_feastol)
+    }
+
+    /// isStrictlyImpliedForDual: the rows strictly imply the column's lower
+    /// (upper) bound, so its reduced cost cannot be positive (negative); for
+    /// a singleton column an implied bound within the tolerance suffices
+    #[inline]
+    fn is_strictly_implied_for_dual(&self, col: i32, lower: bool) -> bool {
+        let margin = if self.colsize[col as usize] != 1 { self.primal_feastol } else { -self.primal_feastol };
+        if lower {
+            self.is_lower_strictly_implied(col, Some(margin))
+        } else {
+            self.is_upper_strictly_implied(col, Some(margin))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_binary(&self, col: i32) -> bool {
+        let c = col as usize;
+        self.integrality[c] == INTEGER && self.col_lower[c] == 0.0 && self.col_upper[c] == 1.0
     }
 
     #[inline]
@@ -659,8 +725,21 @@ impl Presolve<'_> {
     pub(crate) fn is_dual_implied_free(&self, row: i32) -> bool {
         let r = row as usize;
         self.is_equation(row)
-            || (self.row_upper[r] != INF && self.impl_row_dual_upper[r] <= self.opt.dual_feasibility_tolerance)
-            || (self.row_lower[r] != -INF && self.impl_row_dual_lower[r] >= -self.opt.dual_feasibility_tolerance)
+            || self.is_dual_implied_leq(row, self.impl_row_dual_upper[r])
+            || self.is_dual_implied_geq(row, self.impl_row_dual_lower[r])
+    }
+
+    /// isDualImpliedLeq(row, implUpper): the row has an upper side and its
+    /// dual is not positive
+    #[inline]
+    fn is_dual_implied_leq(&self, row: i32, impl_upper: f64) -> bool {
+        self.row_upper[row as usize] != INF && impl_upper <= self.opt.dual_feasibility_tolerance
+    }
+
+    /// isDualImpliedGeq(row, implLower)
+    #[inline]
+    fn is_dual_implied_geq(&self, row: i32, impl_lower: f64) -> bool {
+        self.row_lower[row as usize] != -INF && impl_lower >= -self.opt.dual_feasibility_tolerance
     }
 
     /// dualImpliedFreeGetRhsAndRowType: (rhs, row type)
@@ -669,7 +748,7 @@ impl Presolve<'_> {
         let r = row as usize;
         if self.is_equation(row) {
             (self.row_upper[r], EQ)
-        } else if self.row_upper[r] != INF && self.impl_row_dual_upper[r] <= self.opt.dual_feasibility_tolerance {
+        } else if self.is_dual_implied_leq(row, self.impl_row_dual_upper[r]) {
             let rhs = self.row_upper[r];
             if relax_row_dual_bounds {
                 self.change_row_dual_upper(row, INF);
@@ -714,12 +793,24 @@ impl Presolve<'_> {
 
     #[inline]
     pub(crate) fn is_implied_equation_at_lower(&self, row: i32) -> bool {
-        self.impl_row_dual_lower[row as usize] > self.opt.dual_feasibility_tolerance
+        self.implied_equation_at_lower_by(row, self.impl_row_dual_lower[row as usize])
+    }
+
+    /// isImpliedEquationAtLower(row, implDualLower)
+    #[inline]
+    fn implied_equation_at_lower_by(&self, row: i32, impl_dual_lower: f64) -> bool {
+        self.row_lower[row as usize] != -INF && impl_dual_lower > self.opt.dual_feasibility_tolerance
     }
 
     #[inline]
     pub(crate) fn is_implied_equation_at_upper(&self, row: i32) -> bool {
-        self.impl_row_dual_upper[row as usize] < -self.opt.dual_feasibility_tolerance
+        self.implied_equation_at_upper_by(row, self.impl_row_dual_upper[row as usize])
+    }
+
+    /// isImpliedEquationAtUpper(row, implDualUpper)
+    #[inline]
+    fn implied_equation_at_upper_by(&self, row: i32, impl_dual_upper: f64) -> bool {
+        self.row_upper[row as usize] != INF && impl_dual_upper < -self.opt.dual_feasibility_tolerance
     }
 
     pub(crate) fn row_coefficients_divisible_by(&self, row: i32, divisor: f64) -> bool {
@@ -784,15 +875,13 @@ impl Presolve<'_> {
             if self.row_upper[r] != INF {
                 let r_upper = val.abs() * (self.row_upper[r].mul_add_c(scale.abs(), self.primal_feastol)).floor();
                 if (self.row_upper[r] - r_upper).abs() > self.opt.small_matrix_value {
-                    self.row_upper[r] = r_upper;
-                    self.mark_changed_row(row);
+                    self.change_row_upper(row, r_upper);
                 }
             }
             if self.row_lower[r] != -INF {
                 let r_lower = val.abs() * (self.row_lower[r].mul_add_c(scale.abs(), -self.primal_feastol)).ceil();
                 if (self.row_lower[r] - r_lower).abs() > self.opt.small_matrix_value {
-                    self.row_lower[r] = r_lower;
-                    self.mark_changed_row(row);
+                    self.change_row_lower(row, r_lower);
                 }
             }
             p = self.a_next[pu];
@@ -878,14 +967,12 @@ impl Presolve<'_> {
         let (mut lower, mut upper) = (self.col_lower[c], self.col_upper[c]);
         // a tighter implied bound may be fractional, and the rules that rely
         // on the integrality take it as it is: make it the column's (rounded)
-        // bound (HiGHS PR #3276)
-        if !HIGHS_1_15 {
-            if self.impl_col_lower[c] > lower + self.primal_feastol {
-                lower = self.impl_col_lower[c];
-            }
-            if self.impl_col_upper[c] < upper - self.primal_feastol {
-                upper = self.impl_col_upper[c];
-            }
+        // bound
+        if self.impl_col_lower[c] > lower + self.primal_feastol {
+            lower = self.impl_col_lower[c];
+        }
+        if self.impl_col_upper[c] < upper - self.primal_feastol {
+            upper = self.impl_col_upper[c];
         }
         self.change_col_bounds(col, lower, upper)?;
         Ok(true)
@@ -920,14 +1007,16 @@ impl Presolve<'_> {
         self.row_tree().link(pos, &mut root);
         self.rowroot[r] = root;
 
-        let val = self.a_value[p];
-        self.implied_row_bounds.add(row, col, val, &rb!(self));
-        self.implied_dual_row_bounds.add(col, row, val, &db!(self));
         self.rowsize[r] += 1;
         if self.integrality[c] == INTEGER {
             self.rowsize_integer[r] += 1;
         } else if self.integrality[c] == IMPLICIT_INTEGER {
             self.rowsize_impl_int[r] += 1;
+        }
+        if self.colsize[c] == 1 {
+            self.rowsize_singleton[r] += 1;
+        } else if self.colsize[c] == 2 {
+            self.rowsize_singleton[self.a_row[self.a_next[p] as usize] as usize] -= 1;
         }
     }
 
@@ -957,8 +1046,6 @@ impl Presolve<'_> {
             } else {
                 self.mark_changed_col(col);
             }
-            let val = self.a_value[p];
-            self.implied_dual_row_bounds.remove(col, row, val, &db!(self));
         }
 
         let mut root = self.rowroot[r];
@@ -970,6 +1057,11 @@ impl Presolve<'_> {
         } else if self.integrality[c] == IMPLICIT_INTEGER {
             self.rowsize_impl_int[r] -= 1;
         }
+        if self.colsize[c] == 0 {
+            self.rowsize_singleton[r] -= 1;
+        } else if self.colsize[c] == 1 {
+            self.rowsize_singleton[self.a_row[self.colhead[c] as usize] as usize] += 1;
+        }
 
         if self.row_deleted[r] == 0 {
             if self.rowsize[r] == 1 {
@@ -977,13 +1069,10 @@ impl Presolve<'_> {
             } else {
                 self.mark_changed_row(row);
             }
-            let val = self.a_value[p];
-            self.implied_row_bounds.remove(row, col, val, &rb!(self));
         }
 
-        self.reset_row_dual_implied_bounds_derived_from_col(col);
-        self.reset_col_implied_bounds_derived_from_row(row);
-        self.lifting.clear_row(row);
+        let val = self.a_value[p];
+        self.matrix_nonzero_changed(row, col, val, 0.0, self.row_deleted[r] != 0, self.col_deleted[c] != 0);
 
         self.a_value[p] = 0.0;
         self.freeslots.push(pos);
@@ -996,7 +1085,8 @@ impl Presolve<'_> {
             self.changed_row_indices.push(row);
             self.changed_row_flag[r] = 1;
         }
-        self.single_equation_checked[r] = 0;
+        self.row_checked[r] = 0;
+        self.row_has_dual_subst_candidate[r] = 1;
     }
 
     #[inline]
@@ -1005,6 +1095,12 @@ impl Presolve<'_> {
         if self.changed_col_flag[c] == 0 {
             self.changed_col_indices.push(col);
             self.changed_col_flag[c] = 1;
+        }
+        if self.col_in_checked_row[c] != 0 {
+            for (row, _) in col_iter!(self, col) {
+                self.row_checked[row as usize] = 0;
+            }
+            self.col_in_checked_row[c] = 0;
         }
     }
 
@@ -1064,6 +1160,8 @@ impl Presolve<'_> {
         self.changed_row_flag[r] = 1;
         self.row_deleted[r] = 1;
         self.num_deleted_rows += 1;
+        self.row_checked[r] = 0;
+        self.row_has_dual_subst_candidate[r] = 1;
     }
 
     pub(crate) fn mark_col_deleted(&mut self, col: i32) {
@@ -1072,6 +1170,7 @@ impl Presolve<'_> {
         self.changed_col_flag[c] = 1;
         self.col_deleted[c] = 1;
         self.num_deleted_cols += 1;
+        self.eliminate_clique_col(col);
     }
 
     pub(crate) fn reinsert_equation(&mut self, row: i32) {
@@ -1106,26 +1205,135 @@ impl Presolve<'_> {
                 self.ar_right.push(-1);
             }
             self.link(pos);
-            self.reset_row_dual_implied_bounds_derived_from_col(col);
-            self.reset_col_implied_bounds_derived_from_row(row);
-            self.lifting.clear_row(row);
+            self.matrix_nonzero_changed(row, col, 0.0, val, false, false);
         } else {
             let p = pos as usize;
             let sum = self.a_value[p] + val;
             if sum.abs() <= self.opt.small_matrix_value {
                 self.unlink(pos);
             } else {
-                self.reset_row_dual_implied_bounds_derived_from_col(col);
-                self.reset_col_implied_bounds_derived_from_row(row);
-                self.lifting.clear_row(row);
+                // stored before the activities are updated: the resets there
+                // may update implied bounds in a cascade
                 let old = self.a_value[p];
-                self.implied_row_bounds.remove(row, col, old, &rb!(self));
-                self.implied_dual_row_bounds.remove(col, row, old, &db!(self));
                 self.a_value[p] = sum;
                 self.matrix_version += 1;
-                self.implied_row_bounds.add(row, col, sum, &rb!(self));
-                self.implied_dual_row_bounds.add(col, row, sum, &db!(self));
+                self.matrix_nonzero_changed(row, col, old, sum, false, false);
             }
+        }
+    }
+
+    /// matrixNonZeroChanged: updates the activities for a changed
+    /// coefficient (0 for none), and only then resets the implied bounds that
+    /// may no longer hold, which may change others in a cascade
+    fn matrix_nonzero_changed(
+        &mut self,
+        row: i32,
+        col: i32,
+        old_coef: f64,
+        new_coef: f64,
+        row_is_deleted: bool,
+        col_is_deleted: bool,
+    ) {
+        let (r, c) = (row as usize, col as usize);
+        let reset_from_col = col_is_deleted
+            || !self.implied_dual_row_bounds.impl_bnds_valid_after_coef_change(col, row, old_coef, new_coef, &db!(self));
+        let reset_from_row = row_is_deleted
+            || !self.implied_row_bounds.impl_bnds_valid_after_coef_change(row, col, old_coef, new_coef, &rb!(self));
+
+        if reset_from_col {
+            self.reset_row_dual_implied_bounds_derived_from_col(col);
+        } else if self.row_dual_lower_source[r] == col || self.row_dual_upper_source[r] == col {
+            self.reset_row_dual_implied_bounds(row, col);
+        }
+        if reset_from_row {
+            self.reset_col_implied_bounds_derived_from_row(row);
+        } else if self.col_lower_source[c] == row || self.col_upper_source[c] == row {
+            self.reset_col_implied_bounds(col, row);
+        }
+        self.lifting.clear_row(row);
+        if self.mip.is_some() {
+            self.implications().row_modified(row);
+        }
+    }
+
+    // ------------------------------------------------------- the row sides
+
+    pub(crate) fn change_row_lower(&mut self, row: i32, new_lower: f64) {
+        self.change_row_lower_dual(row, new_lower, true);
+    }
+
+    /// changeRowLower; `update_dual`: with the bounds of the row's dual
+    pub(crate) fn change_row_lower_dual(&mut self, row: i32, new_lower: f64, update_dual: bool) {
+        let r = row as usize;
+        let old_lower = self.row_lower[r];
+        if old_lower == new_lower {
+            return;
+        }
+        self.row_lower[r] = new_lower;
+        if !update_dual {
+        } else if old_lower == -INF {
+            // the dual's upper bound is no longer 0: implied dual bounds
+            // derived through the columns of the row may be too tight
+            self.change_row_dual_upper(row, INF);
+            let mut w = PreOrder::new(self.rowroot[r]);
+            while let Some(p) = w.next(&self.ar_left, &self.ar_right) {
+                self.reset_row_dual_implied_bounds_derived_from_col(self.a_col[p]);
+            }
+        } else if new_lower == -INF {
+            self.change_row_dual_upper(row, 0.0);
+        }
+        // relaxed (an implied equation uses the side for both of the row's)
+        if new_lower < old_lower {
+            self.reset_col_implied_bounds_derived_from_row(row);
+        }
+        if self.mip.is_some() {
+            self.implications().row_modified(row);
+        }
+        self.mark_changed_row(row);
+    }
+
+    pub(crate) fn change_row_upper(&mut self, row: i32, new_upper: f64) {
+        self.change_row_upper_dual(row, new_upper, true);
+    }
+
+    /// changeRowUpper, as change_row_lower_dual
+    pub(crate) fn change_row_upper_dual(&mut self, row: i32, new_upper: f64, update_dual: bool) {
+        let r = row as usize;
+        let old_upper = self.row_upper[r];
+        if old_upper == new_upper {
+            return;
+        }
+        self.row_upper[r] = new_upper;
+        if !update_dual {
+        } else if old_upper == INF {
+            self.change_row_dual_lower(row, -INF);
+            let mut w = PreOrder::new(self.rowroot[r]);
+            while let Some(p) = w.next(&self.ar_left, &self.ar_right) {
+                self.reset_row_dual_implied_bounds_derived_from_col(self.a_col[p]);
+            }
+        } else if new_upper == INF {
+            self.change_row_dual_lower(row, 0.0);
+        }
+        if new_upper > old_upper {
+            self.reset_col_implied_bounds_derived_from_row(row);
+        }
+        if self.mip.is_some() {
+            self.implications().row_modified(row);
+        }
+        self.mark_changed_row(row);
+    }
+
+    pub(crate) fn add_to_row_lower(&mut self, row: i32, delta: CDouble) {
+        let lower = self.row_lower[row as usize];
+        if lower != -INF {
+            self.change_row_lower(row, (lower + delta).to_f64());
+        }
+    }
+
+    pub(crate) fn add_to_row_upper(&mut self, row: i32, delta: CDouble) {
+        let upper = self.row_upper[row as usize];
+        if upper != INF {
+            self.change_row_upper(row, (upper + delta).to_f64());
         }
     }
 
@@ -1151,10 +1359,13 @@ impl Presolve<'_> {
             self.mark_changed_row(row);
             p = self.a_next[pu];
         }
+        // after the activities: the resets may change implied bounds of the
+        // column in a cascade
         if new_upper > old_upper {
             self.reset_col_implied_bounds_relaxed(col, true);
         }
-        Ok(())
+        self.reset_row_dual_implied_bounds_if_dual_side_lost(col, false);
+        self.update_clique_table_if_fixed(col)
     }
 
     pub(crate) fn change_col_lower(&mut self, col: i32, mut new_lower: f64) -> R {
@@ -1180,7 +1391,8 @@ impl Presolve<'_> {
         if new_lower < old_lower {
             self.reset_col_implied_bounds_relaxed(col, false);
         }
-        Ok(())
+        self.reset_row_dual_implied_bounds_if_dual_side_lost(col, true);
+        self.update_clique_table_if_fixed(col)
     }
 
     pub(crate) fn change_col_bounds(&mut self, col: i32, new_lower: f64, new_upper: f64) -> R {
@@ -1198,15 +1410,9 @@ impl Presolve<'_> {
         let c = col as usize;
         let bound_diff = self.col_upper[c] - self.col_lower[c];
         let mut fixed = false;
-        // 1.15.1 also fixed a column with bounds within the tolerance. That
-        // moves its rows, and such moves add up: a feasible model could
-        // become infeasible (HiGHS PR #3772)
-        if bound_diff <= 0.0
-            || (HIGHS_1_15
-                && bound_diff <= self.primal_feastol
-                && (bound_diff <= self.opt.small_matrix_value
-                    || self.get_max_abs_col_val(col) * bound_diff <= self.primal_feastol))
-        {
+        // not one with bounds within the tolerance: fixing it moves its rows,
+        // and such moves add up
+        if bound_diff <= 0.0 {
             if bound_diff < -self.primal_feastol {
                 return Err(Stop::PrimalInfeasible);
             }
@@ -1256,9 +1462,8 @@ impl Presolve<'_> {
         {
             self.mark_changed_col(col);
         }
-        let new_implied_free = self.is_lower_implied(col)
-            && old_impl_upper > self.col_upper[c] + self.primal_feastol
-            && new_upper <= self.col_upper[c] + self.primal_feastol;
+        let new_implied_free =
+            self.is_lower_implied(col) && !self.is_upper_implied(col) && self.upper_implied_by(col, new_upper);
         if old_upper_source != origin_row {
             if old_upper_source != -1 && old_upper_source != self.col_lower_source[c] {
                 self.col_impl_source_by_row[old_upper_source as usize].remove(&col);
@@ -1269,21 +1474,28 @@ impl Presolve<'_> {
             self.col_upper_source[c] = origin_row;
         }
         self.impl_col_upper[c] = new_upper;
-        if !new_implied_free && std_min(old_impl_upper, new_upper) >= self.col_upper[c] {
-            return;
-        }
-        let mut p = self.colhead[c];
-        while p != -1 {
-            let pu = p as usize;
-            let row = self.a_row[pu];
-            let val = self.a_value[pu];
-            self.implied_row_bounds.updated_impl_var_upper(row, col, val, old_impl_upper, old_upper_source, &rb!(self));
-            if new_implied_free && self.is_dual_implied_free(row) {
-                self.substitution_opportunities.push((row, col));
+        if new_implied_free || std_min(old_impl_upper, new_upper) < self.col_upper[c] {
+            let mut p = self.colhead[c];
+            while p != -1 {
+                let pu = p as usize;
+                let row = self.a_row[pu];
+                let val = self.a_value[pu];
+                self.implied_row_bounds.updated_impl_var_upper(
+                    row,
+                    col,
+                    val,
+                    old_impl_upper,
+                    old_upper_source,
+                    &rb!(self),
+                );
+                if new_implied_free && self.is_dual_implied_free(row) {
+                    self.substitution_opportunities.push((row, col));
+                }
+                self.mark_changed_row(row);
+                p = self.a_next[pu];
             }
-            self.mark_changed_row(row);
-            p = self.a_next[pu];
         }
+        self.reset_row_dual_implied_bounds_if_dual_side_lost(col, false);
     }
 
     pub(crate) fn change_impl_col_lower(&mut self, col: i32, new_lower: f64, origin_row: i32) {
@@ -1295,9 +1507,8 @@ impl Presolve<'_> {
         {
             self.mark_changed_col(col);
         }
-        let new_implied_free = self.is_upper_implied(col)
-            && old_impl_lower < self.col_lower[c] - self.primal_feastol
-            && new_lower >= self.col_lower[c] - self.primal_feastol;
+        let new_implied_free =
+            self.is_upper_implied(col) && !self.is_lower_implied(col) && self.lower_implied_by(col, new_lower);
         if old_lower_source != origin_row {
             if old_lower_source != -1 && old_lower_source != self.col_upper_source[c] {
                 self.col_impl_source_by_row[old_lower_source as usize].remove(&col);
@@ -1308,21 +1519,28 @@ impl Presolve<'_> {
             self.col_lower_source[c] = origin_row;
         }
         self.impl_col_lower[c] = new_lower;
-        if !new_implied_free && std_max(old_impl_lower, new_lower) <= self.col_lower[c] {
-            return;
-        }
-        let mut p = self.colhead[c];
-        while p != -1 {
-            let pu = p as usize;
-            let row = self.a_row[pu];
-            let val = self.a_value[pu];
-            self.implied_row_bounds.updated_impl_var_lower(row, col, val, old_impl_lower, old_lower_source, &rb!(self));
-            if new_implied_free && self.is_dual_implied_free(row) {
-                self.substitution_opportunities.push((row, col));
+        if new_implied_free || std_max(old_impl_lower, new_lower) > self.col_lower[c] {
+            let mut p = self.colhead[c];
+            while p != -1 {
+                let pu = p as usize;
+                let row = self.a_row[pu];
+                let val = self.a_value[pu];
+                self.implied_row_bounds.updated_impl_var_lower(
+                    row,
+                    col,
+                    val,
+                    old_impl_lower,
+                    old_lower_source,
+                    &rb!(self),
+                );
+                if new_implied_free && self.is_dual_implied_free(row) {
+                    self.substitution_opportunities.push((row, col));
+                }
+                self.mark_changed_row(row);
+                p = self.a_next[pu];
             }
-            self.mark_changed_row(row);
-            p = self.a_next[pu];
         }
+        self.reset_row_dual_implied_bounds_if_dual_side_lost(col, true);
     }
 
     pub(crate) fn change_impl_row_dual_upper(&mut self, row: i32, new_upper: f64, origin_col: i32) {
@@ -1333,14 +1551,13 @@ impl Presolve<'_> {
         if old_impl_upper >= -dtol && new_upper < -dtol {
             self.mark_changed_row(row);
         }
-        let new_dual_implied = !self.is_dual_implied_free(row)
-            && old_impl_upper > self.row_dual_upper[r] + dtol
-            && new_upper <= self.row_dual_upper[r] + dtol;
+        let new_dual_implied = !self.is_dual_implied_free(row) && self.is_dual_implied_leq(row, new_upper);
         // while the row is an implied equation, one of its sides implies
-        // column bounds as both: reset them when it no longer is (HiGHS PR
-        // #3786), after the updates
-        let lost_equation =
-            !HIGHS_1_15 && !self.is_equation(row) && self.is_implied_equation_at_upper(row) && new_upper >= -dtol;
+        // column bounds as both: reset them when it no longer is, after the
+        // updates
+        let lost_equation = !self.is_equation(row)
+            && self.is_implied_equation_at_upper(row)
+            && !self.implied_equation_at_upper_by(row, new_upper);
         if old_upper_source != origin_col {
             if old_upper_source != -1 && old_upper_source != self.row_dual_lower_source[r] {
                 self.impl_row_dual_source_by_col[old_upper_source as usize].remove(&row);
@@ -1383,12 +1600,11 @@ impl Presolve<'_> {
         if old_impl_lower <= dtol && new_lower > dtol {
             self.mark_changed_row(row);
         }
-        let new_dual_implied = !self.is_dual_implied_free(row)
-            && old_impl_lower < self.row_dual_lower[r] - dtol
-            && new_lower >= self.row_dual_lower[r] - dtol;
+        let new_dual_implied = !self.is_dual_implied_free(row) && self.is_dual_implied_geq(row, new_lower);
         // as in change_impl_row_dual_upper
-        let lost_equation =
-            !HIGHS_1_15 && !self.is_equation(row) && self.is_implied_equation_at_lower(row) && new_lower <= dtol;
+        let lost_equation = !self.is_equation(row)
+            && self.is_implied_equation_at_lower(row)
+            && !self.implied_equation_at_lower_by(row, new_lower);
         if old_lower_source != origin_col {
             if old_lower_source != -1 && old_lower_source != self.row_dual_upper_source[r] {
                 self.impl_row_dual_source_by_col[old_lower_source as usize].remove(&row);
@@ -1427,12 +1643,9 @@ impl Presolve<'_> {
 
     /// checkUpdateRowDualImpliedBounds: (ok, dualRowLower, dualRowUpper)
     pub(crate) fn check_update_row_dual_implied_bounds(&self, col: i32) -> (bool, f64, f64) {
-        let c = col as usize;
-        let implied_margin = if self.colsize[c] != 1 { self.primal_feastol } else { -self.primal_feastol };
-        let dual_row_lower =
-            if self.is_lower_strictly_implied(col, Some(implied_margin)) { self.col_cost[c] } else { -INF };
-        let dual_row_upper =
-            if self.is_upper_strictly_implied(col, Some(implied_margin)) { self.col_cost[c] } else { INF };
+        let cost = self.col_cost[col as usize];
+        let dual_row_lower = if self.is_strictly_implied_for_dual(col, true) { cost } else { -INF };
+        let dual_row_upper = if self.is_strictly_implied_for_dual(col, false) { cost } else { INF };
         let ok = (dual_row_lower != -INF && self.implied_dual_row_bounds.num_inf_sum_upper_orig(col) <= 1)
             || (dual_row_upper != INF && self.implied_dual_row_bounds.num_inf_sum_lower_orig(col) <= 1);
         (ok, dual_row_lower, dual_row_upper)
@@ -1574,13 +1787,9 @@ impl Presolve<'_> {
 
     /// Resets the bounds of other columns that the rows imply through a
     /// bound of `col` that was relaxed, its upper or lower one: those from
-    /// the side of a row whose activity it bounds (HiGHS PR #3786,
-    /// resetColImpliedBoundsDerivedFromRowSide). 1.15.1 kept them, e.g.
-    /// when a parallel column was merged into `col`
+    /// the side of a row whose activity it bounds
+    /// (resetColImpliedBoundsDerivedFromRowSide)
     fn reset_col_implied_bounds_relaxed(&mut self, col: i32, upper: bool) {
-        if HIGHS_1_15 {
-            return;
-        }
         let mut p = self.colhead[col as usize];
         while p != -1 {
             let pu = p as usize;
@@ -1629,7 +1838,10 @@ impl Presolve<'_> {
         }
         let affected = std::mem::take(&mut self.col_impl_source_by_row[r]);
         for &col in &affected {
-            self.reset_col_implied_bounds(col, row);
+            // (reset already in the cascade of an earlier one?)
+            if self.col_lower_source[col as usize] == row || self.col_upper_source[col as usize] == row {
+                self.reset_col_implied_bounds(col, row);
+            }
         }
     }
 
@@ -1640,8 +1852,105 @@ impl Presolve<'_> {
         }
         let affected = std::mem::take(&mut self.impl_row_dual_source_by_col[c]);
         for &row in &affected {
-            self.reset_row_dual_implied_bounds(row, col);
+            if self.row_dual_lower_source[row as usize] == col || self.row_dual_upper_source[row as usize] == col {
+                self.reset_row_dual_implied_bounds(row, col);
+            }
         }
+    }
+
+    /// resetRowDualImpliedBoundsIfDualSideLost: while the rows strictly imply
+    /// the column's lower (upper) bound, its dual constraint has the side
+    /// >= (<=) cost, which implies bounds of the row duals: they are reset
+    /// when it no longer has
+    fn reset_row_dual_implied_bounds_if_dual_side_lost(&mut self, col: i32, lower: bool) {
+        let c = col as usize;
+        if self.impl_row_dual_source_by_col[c].is_empty() || self.is_strictly_implied_for_dual(col, lower) {
+            return;
+        }
+        let mut p = self.colhead[c];
+        while p != -1 {
+            let pu = p as usize;
+            let row = self.a_row[pu];
+            if (self.a_value[pu] > 0.0) == lower {
+                if self.row_dual_lower_source[row as usize] == col {
+                    self.change_impl_row_dual_lower(row, -INF, -1);
+                }
+            } else if self.row_dual_upper_source[row as usize] == col {
+                self.change_impl_row_dual_upper(row, INF, -1);
+            }
+            p = self.a_next[pu];
+        }
+    }
+
+    // ---------------------------------------------------- the clique table
+
+    /// The MIP solver's clique table, if it has cliques, and what presolve
+    /// keeps about it
+    fn active_clique_table(&mut self) -> Option<(&mut clique_table::PresolveCliqueTable, &mut CliqueTable)> {
+        // SAFETY: as in cliquetable
+        let table = unsafe { &mut *self.mip?.cliquetable };
+        (table.num_cliques_total() != 0).then_some((&mut self.clique_table, table))
+    }
+
+    pub(crate) fn eliminate_clique_col(&mut self, col: i32) {
+        if let Some((p, table)) = self.active_clique_table() {
+            p.eliminate_col(table, col);
+        }
+    }
+
+    fn update_clique_table_if_fixed(&mut self, col: i32) -> R {
+        let c = col as usize;
+        if self.mip.is_some() && self.col_lower[c] == self.col_upper[c] {
+            self.update_clique_table_fixed_col(col, self.col_lower[c])?;
+        }
+        Ok(())
+    }
+
+    /// updateCliqueTableFixedCol: also fixes the columns that follow
+    pub(crate) fn update_clique_table_fixed_col(&mut self, col: i32, val: f64) -> R {
+        if self.integrality[col as usize] == CONTINUOUS || (val != 0.0 && val != 1.0) {
+            return Ok(());
+        }
+        let mut implied = Vec::new();
+        if let Some((p, table)) = self.active_clique_table() {
+            if !p.fix_col(table, col, val != 0.0, &mut implied) {
+                return Err(Stop::PrimalInfeasible);
+            }
+        }
+        self.apply_clique_fixings(&implied)
+    }
+
+    /// updateCliqueTableSubstituteCol: subst = offset + scale * stay
+    pub(crate) fn update_clique_table_substitute_col(&mut self, subst: i32, stay: i32, offset: f64, scale: f64) -> R {
+        let binary = |c: usize| self.integrality[c] != CONTINUOUS && self.col_lower[c] == 0.0 && self.col_upper[c] == 1.0;
+        if !binary(subst as usize)
+            || !binary(stay as usize)
+            || !((offset == 0.0 && scale == 1.0) || (offset == 1.0 && scale == -1.0))
+        {
+            return Ok(());
+        }
+        let mut implied = Vec::new();
+        if let Some((p, table)) = self.active_clique_table() {
+            if !p.substitute_col(table, subst, CliqueVar::new(stay, (scale == 1.0) as i32), &mut implied) {
+                return Err(Stop::PrimalInfeasible);
+            }
+        }
+        self.apply_clique_fixings(&implied)
+    }
+
+    fn apply_clique_fixings(&mut self, fixings: &[CliqueVar]) -> R {
+        for v in fixings {
+            let c = v.col() as usize;
+            let val = v.val() as f64;
+            if self.col_deleted[c] != 0 {
+                continue;
+            }
+            if val < self.col_lower[c] - self.primal_feastol || val > self.col_upper[c] + self.primal_feastol {
+                return Err(Stop::PrimalInfeasible);
+            }
+            self.change_col_bounds(v.col(), val, val)?;
+        }
+        Ok(())
     }
 
     /// checkLimits
