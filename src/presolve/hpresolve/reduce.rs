@@ -8,8 +8,8 @@ use crate::util::hash::HighsHash;
 
 /// Whether scaling by `scale` is exact. By another factor the scaled bounds
 /// and coefficients are rounded, so the terms of the activities have to be
-/// taken out before and added again after it: 1.15.1 scaled the sums, and a
-/// term removed later left a remainder (HiGHS PR #3883)
+/// taken out before and added again after it: in a scaled sum, a term
+/// removed later would leave a remainder
 fn is_power_of_two(scale: f64) -> bool {
     scale.abs().to_bits() & ((1 << 52) - 1) == 0
 }
@@ -19,6 +19,10 @@ impl Presolve<'_> {
         let c = col as usize;
         if self.mip.is_some() {
             self.implications().column_transformed(col, scale, constant);
+        }
+        // (its literals would be those of the old column)
+        if self.is_binary(col) {
+            self.eliminate_clique_col(col);
         }
         self.ps.linear_transform(col, scale, constant);
 
@@ -53,7 +57,7 @@ impl Presolve<'_> {
             }
         }
 
-        let exact = HIGHS_1_15 || is_power_of_two(scale);
+        let exact = is_power_of_two(scale);
         if exact {
             self.implied_dual_row_bounds.sum_scaled(col, scale);
         } else {
@@ -89,6 +93,7 @@ impl Presolve<'_> {
             self.a_value[pu] *= scale;
             self.matrix_version += 1;
             let row = self.a_row[pu] as usize;
+            self.row_has_dual_subst_candidate[row] = 1;
             let row_constant = val * constant;
             if self.row_lower[row] != -INF {
                 self.row_lower[row] -= row_constant;
@@ -115,7 +120,7 @@ impl Presolve<'_> {
 
     pub(crate) fn scale_stored_row(&mut self, row: i32, scale: f64, integral: bool) {
         let r = row as usize;
-        let exact = HIGHS_1_15 || is_power_of_two(scale);
+        let exact = is_power_of_two(scale);
         if !exact {
             for (col, v) in stored_row!(self) {
                 self.implied_dual_row_bounds.remove(col, row, v, &db!(self));
@@ -125,22 +130,12 @@ impl Presolve<'_> {
         self.row_lower[r] *= scale;
         self.impl_row_dual_lower[r] /= scale;
         self.impl_row_dual_upper[r] /= scale;
-        if integral {
-            if self.row_upper[r] != INF {
-                self.row_upper[r] = self.row_upper[r].round();
-            }
-            if self.row_lower[r] != -INF {
-                self.row_lower[r] = self.row_lower[r].round();
-            }
-        }
+        self.row_dual_lower[r] /= 1f64.copysign(scale);
+        self.row_dual_upper[r] /= 1f64.copysign(scale);
         let n = self.rp_len;
         for j in 0..n {
-            let p = self.rowpositions[j];
-            self.a_value[p as usize] *= scale;
+            self.a_value[self.rowpositions[j] as usize] *= scale;
             self.matrix_version += 1;
-            if HIGHS_1_15 && self.a_value[p as usize].abs() <= self.opt.small_matrix_value {
-                self.unlink(p);
-            }
         }
         if exact {
             self.implied_row_bounds.sum_scaled(row, scale);
@@ -159,9 +154,6 @@ impl Presolve<'_> {
             self.row_lower[r] = u;
             self.row_upper[r] = l;
         }
-        if HIGHS_1_15 {
-            return;
-        }
         if !exact {
             self.implied_row_bounds.clear_sum(row);
             for (col, v) in stored_row!(self) {
@@ -170,11 +162,20 @@ impl Presolve<'_> {
             }
         }
         // only once the row is scaled: an unlink takes the scaled terms out
-        // of the activities (HiGHS PR #3786)
+        // of the activities
         for j in 0..n {
             let p = self.rowpositions[j];
             if self.a_value[p as usize].abs() <= self.opt.small_matrix_value {
                 self.unlink(p);
+            }
+        }
+        // (may relax a side within the tolerance)
+        if integral {
+            if self.row_upper[r] != INF {
+                self.change_row_upper(row, (self.row_upper[r] + self.primal_feastol).floor());
+            }
+            if self.row_lower[r] != -INF {
+                self.change_row_lower(row, (self.row_lower[r] - self.primal_feastol).ceil());
             }
         }
     }
@@ -201,13 +202,8 @@ impl Presolve<'_> {
             }
             self.unlink(colpos);
             let scale = colval * substrowscale;
-            let cr = colrow as usize;
-            if self.row_lower[cr] != -INF {
-                self.row_lower[cr] = scale.mul_add_c(rhs, self.row_lower[cr]);
-            }
-            if self.row_upper[cr] != INF {
-                self.row_upper[cr] = scale.mul_add_c(rhs, self.row_upper[cr]);
-            }
+            self.add_to_row_lower(colrow, CDouble::from(scale) * rhs);
+            self.add_to_row_upper(colrow, CDouble::from(scale) * rhs);
             let n = self.rp_len;
             for k in 0..n {
                 let rowiter = self.rowpositions[k] as usize;
@@ -221,7 +217,7 @@ impl Presolve<'_> {
         }
 
         if self.col_cost[c] != 0.0 {
-            let objscale = CDouble::from(self.col_cost[c] * substrowscale);
+            let objscale = CDouble::from(self.col_cost[c]) * substrowscale;
             self.offset = (self.offset - objscale * rhs).to_f64();
             let n = self.rp_len;
             for k in 0..n {
@@ -242,20 +238,32 @@ impl Presolve<'_> {
         }
     }
 
-    /// substitute(substcol, staycol, offset, scale): substcol = offset +
-    /// scale * staycol
-    pub(crate) fn substitute_cols(&mut self, substcol: i32, staycol: i32, offset: f64, scale: f64) {
-        let sc = substcol as usize;
+    /// substitute(substcol, staycol, offset, scale, row): substcol = offset +
+    /// scale * staycol; `row` is the row that says so, which is removed, or
+    /// -1
+    pub(crate) fn substitute_cols(&mut self, substcol: i32, staycol: i32, offset: f64, scale: f64, row: i32) -> R {
+        if scale == 0.0 {
+            if row != -1 {
+                self.remove_row(row);
+            }
+            return self.remove_fixed_col(substcol, offset);
+        }
+        self.update_clique_table_substitute_col(substcol, staycol, offset, scale)?;
+        self.mark_col_deleted(substcol);
+        if row != -1 {
+            self.remove_row(row);
+        }
         // an implied integer column that takes the place of an integer one
-        // is integer itself (HiGHS PR #3268): the rows that implied its
-        // integrality may do so no longer
-        let st = staycol as usize;
-        if !HIGHS_1_15 && scale != 0.0 && self.integrality[sc] == INTEGER && self.integrality[st] == IMPLICIT_INTEGER {
+        // is integer itself: the rows that implied its integrality may do so
+        // no longer
+        let (sc, st) = (substcol as usize, staycol as usize);
+        if self.integrality[sc] == INTEGER && self.integrality[st] == IMPLICIT_INTEGER {
             self.integrality[st] = INTEGER;
             self.matrix_version += 1;
             for (row, _) in col_iter!(self, staycol) {
                 self.rowsize_integer[row as usize] += 1;
                 self.rowsize_impl_int[row as usize] -= 1;
+                self.row_has_dual_subst_candidate[row as usize] = 1;
             }
         }
         let mut coliter = self.colhead[sc];
@@ -266,29 +274,20 @@ impl Presolve<'_> {
             let colpos = coliter;
             coliter = self.a_next[cp];
             self.unlink(colpos);
-            let cr = colrow as usize;
-            if self.row_lower[cr] != -INF {
-                self.row_lower[cr] = (-colval).mul_add_c(offset, self.row_lower[cr]);
-            }
-            if self.row_upper[cr] != INF {
-                self.row_upper[cr] = (-colval).mul_add_c(offset, self.row_upper[cr]);
-            }
-            // (scale 0 fixes the column at the offset: no entry, HiGHS PR
-            // #3714)
-            if HIGHS_1_15 || scale != 0.0 {
-                self.add_to_matrix(colrow, staycol, scale * colval);
-            }
+            self.add_to_row_lower(colrow, -CDouble::from(colval) * offset);
+            self.add_to_row_upper(colrow, -CDouble::from(colval) * offset);
+            self.add_to_matrix(colrow, staycol, scale * colval);
             self.reinsert_equation(colrow);
         }
         if self.col_cost[sc] != 0.0 {
             self.offset = self.col_cost[sc].mul_add_c(offset, self.offset);
-            let st = staycol as usize;
             self.col_cost[st] = scale.mul_add_c(self.col_cost[sc], self.col_cost[st]);
             if self.col_cost[st].abs() <= self.opt.small_matrix_value {
                 self.col_cost[st] = 0.0;
             }
             self.col_cost[sc] = 0.0;
         }
+        Ok(())
     }
 
     pub(crate) fn fix_col_to_lower(&mut self, col: i32) -> R {
@@ -302,12 +301,12 @@ impl Presolve<'_> {
             self.start_rule_log(RULE_FIXED_COL);
         }
         self.ps.fixed_col_at_lower(col, fixval, self.col_cost[c], col_iter!(self, col));
-        self.remove_fixed_col(col, fixval);
+        let result = self.remove_fixed_col(col, fixval);
         self.analysis.logging_on = logging_on;
         if logging_on {
             self.stop_rule_log(RULE_FIXED_COL);
         }
-        Ok(())
+        result
     }
 
     pub(crate) fn fix_col_to_upper(&mut self, col: i32) -> R {
@@ -321,52 +320,58 @@ impl Presolve<'_> {
             self.start_rule_log(RULE_FIXED_COL);
         }
         self.ps.fixed_col_at_upper(col, fixval, self.col_cost[c], col_iter!(self, col));
-        self.remove_fixed_col(col, fixval);
+        let result = self.remove_fixed_col(col, fixval);
         self.analysis.logging_on = logging_on;
         if logging_on {
             self.stop_rule_log(RULE_FIXED_COL);
         }
-        Ok(())
+        result
     }
 
-    pub(crate) fn fix_col_to_zero(&mut self, col: i32) {
+    pub(crate) fn fix_col_to_zero(&mut self, col: i32) -> R {
         let logging_on = self.analysis.logging_on;
         if logging_on {
             self.start_rule_log(RULE_FIXED_COL);
         }
         self.ps.fixed_col_at_zero(col, self.col_cost[col as usize], col_iter!(self, col));
-        self.remove_fixed_col(col, 0.0);
+        let result = self.remove_fixed_col(col, 0.0);
         self.analysis.logging_on = logging_on;
         if logging_on {
             self.stop_rule_log(RULE_FIXED_COL);
         }
+        result
     }
 
     pub(crate) fn remove_row(&mut self, row: i32) {
         self.mark_row_deleted(row);
+        self.unlink_row(row);
+    }
+
+    /// Removes the nonzeros of the row
+    pub(crate) fn unlink_row(&mut self, row: i32) {
         self.store_row(row);
-        let n = self.rp_len;
-        for k in 0..n {
-            let p = self.rowpositions[k];
-            self.unlink(p);
+        for k in 0..self.rp_len {
+            self.unlink(self.rowpositions[k]);
         }
     }
 
     /// removeFixedCol(col): fixed at its lower bound, logged
-    pub(crate) fn remove_fixed_col_logged(&mut self, col: i32) {
+    pub(crate) fn remove_fixed_col_logged(&mut self, col: i32) -> R {
         let logging_on = self.analysis.logging_on;
         if logging_on {
             self.start_rule_log(RULE_FIXED_COL);
         }
         let v = self.col_lower[col as usize];
-        self.remove_fixed_col(col, v);
+        let result = self.remove_fixed_col(col, v);
         self.analysis.logging_on = logging_on;
         if logging_on {
             self.stop_rule_log(RULE_FIXED_COL);
         }
+        result
     }
 
-    pub(crate) fn remove_fixed_col(&mut self, col: i32, fixval: f64) {
+    pub(crate) fn remove_fixed_col(&mut self, col: i32, fixval: f64) -> R {
+        self.update_clique_table_fixed_col(col, fixval)?;
         self.mark_col_deleted(col);
         let c = col as usize;
         let mut coliter = self.colhead[c];
@@ -376,18 +381,14 @@ impl Presolve<'_> {
             let colval = self.a_value[cp];
             let colpos = coliter;
             coliter = self.a_next[cp];
-            let cr = colrow as usize;
-            if self.row_lower[cr] != -INF {
-                self.row_lower[cr] = (-colval).mul_add_c(fixval, self.row_lower[cr]);
-            }
-            if self.row_upper[cr] != INF {
-                self.row_upper[cr] = (-colval).mul_add_c(fixval, self.row_upper[cr]);
-            }
+            self.add_to_row_lower(colrow, -CDouble::from(colval) * fixval);
+            self.add_to_row_upper(colrow, -CDouble::from(colval) * fixval);
             self.unlink(colpos);
             self.reinsert_equation(colrow);
         }
         self.offset = self.col_cost[c].mul_add_c(fixval, self.offset);
         self.col_cost[c] = 0.0;
+        Ok(())
     }
 
     pub(crate) fn count_fillin(&mut self, row: i32) -> i32 {
@@ -565,18 +566,10 @@ impl Presolve<'_> {
                 self.add_to_matrix(removerow, ac, v);
             }
         }
-        let rr = removerow as usize;
-        let sr = stayrow as usize;
-        if self.row_upper[rr] != INF {
-            self.row_upper[rr] = (self.row_upper[rr] + CDouble::from(scale) * self.row_upper[sr]).to_f64();
-        }
-        if self.row_lower[rr] != -INF {
-            self.row_lower[rr] = (self.row_lower[rr] + CDouble::from(scale) * self.row_upper[sr]).to_f64();
-        }
-        // its size changed (HiGHS PR #3367)
-        if !HIGHS_1_15 {
-            self.reinsert_equation(removerow);
-        }
+        let rhs = self.row_upper[stayrow as usize];
+        self.add_to_row_lower(removerow, CDouble::from(scale) * rhs);
+        self.add_to_row_upper(removerow, CDouble::from(scale) * rhs);
+        self.reinsert_equation(removerow);
         self.row_presolve(removerow)
     }
 
@@ -779,13 +772,8 @@ impl Presolve<'_> {
             self.ps.equality_row_additions(eqrow, stored_row!(self), &sparsify_rows);
             let rhs = self.row_lower[eqr];
             for &(row, scale) in &sparsify_rows {
-                let r = row as usize;
-                if self.row_lower[r] != -INF {
-                    self.row_lower[r] = scale.mul_add_c(rhs, self.row_lower[r]);
-                }
-                if self.row_upper[r] != INF {
-                    self.row_upper[r] = scale.mul_add_c(rhs, self.row_upper[r]);
-                }
+                self.add_to_row_lower(row, CDouble::from(scale) * rhs);
+                self.add_to_row_upper(row, CDouble::from(scale) * rhs);
                 for k in 0..self.rp_len {
                     let pos = self.rowpositions[k] as usize;
                     let ac = self.a_col[pos];
