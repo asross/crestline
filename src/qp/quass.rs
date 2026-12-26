@@ -7,6 +7,7 @@ use super::cholesky::CholeskyFactor;
 use super::pricing::Pricing;
 use super::vector::{fma, QpVector};
 use super::{BasisStatus, Instance, ModelStatus, Settings, SolverStatus};
+use crate::mip::domain::HIGHS_1_15;
 
 /// What the solver asks of its caller
 pub trait Callbacks {
@@ -348,9 +349,15 @@ impl Quass {
             }
             let mut v = l.clone();
             self.factor.solve_lt(&mut v);
+            if !HIGHS_1_15 {
+                // the solves fill v in beyond the pattern that zprod reads
+                v.resparsify();
+            }
             self.basis.zprod(&v, p);
-            let b = if self.grad().dot(&yyp) < 0.0 { 1.0 } else { -1.0 };
-            p.saxpy2(-1.0, b, &yyp);
+            // +/-(yp - Zv), the part of yp Q-conjugate to Z, as a descent
+            // direction (HiGHS 1.15.1 had the wrong sign on Zv in one case)
+            let s = if self.grad().dot(&yyp) < 0.0 { 1.0 } else { -1.0 };
+            p.saxpy2(if HIGHS_1_15 { -1.0 } else { -s }, s, &yyp);
         } else {
             p.repopulate(yp);
             let s = -self.grad().dot(yp);
@@ -572,7 +579,7 @@ impl Quass {
                 maxsteplength = len;
                 zero_curvature_direction = zcd;
                 if !zero_curvature_direction {
-                    let status = self.factor.expand(&buffer_yp, &buffer_gyp, &mut buffer_l);
+                    let status = self.factor.expand(&buffer_yp, &buffer_gyp, &mut buffer_l, p.dot(&buffer_qp));
                     if status != SolverStatus::Ok {
                         self.not_ok(status);
                         return false;
@@ -616,6 +623,10 @@ impl Quass {
                 if !zero_curvature_direction {
                     let p_in_v = self.basis.inactive().contains(&limiting);
                     self.factor.reduce(&buffer_d, maxabsd, p_in_v);
+                } else if !HIGHS_1_15 {
+                    // yp was not added to the factor, and the change of basis
+                    // alters the other null space columns too
+                    self.factor.invalidate();
                 }
                 // ReducedGradient::reduce, then update(alpha, false)
                 if self.redgrad_uptodate {
