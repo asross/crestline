@@ -381,7 +381,10 @@ unsafe extern "C" fn sub_mip(m: P, w: P, spec: *const SubMipSpec, r: *mut SubMip
     );
     sub.initialise_terminator_from(ms);
     sub.lns_target_reached = spec.lns_target;
-    sub.rootbasis = &basis;
+    // (none before the root LP: Local-MIP's sub-MIP)
+    if basis.b.valid {
+        sub.rootbasis = &basis;
+    }
     let pscostinit = PscostInit::new(worker.get_pseudocost(), 1);
     sub.pscostinit = &pscostinit;
     sub.clqtableinit = &*d.cliquetable;
