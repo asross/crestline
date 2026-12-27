@@ -26,7 +26,7 @@ impl Presolve<'_> {
         } else if self.col_lower[c] != -INF {
             self.fix_col_to_lower(col)?;
         } else {
-            self.fix_col_to_zero(col);
+            self.fix_col_to_zero(col)?;
         }
         self.analysis.logging_on = logging_on;
         if logging_on {
@@ -41,7 +41,7 @@ impl Presolve<'_> {
         self.check_col_bounds(col, Some(&mut is_fixed))?;
         if is_fixed {
             self.ps.removed_fixed_col(col, self.col_lower[c], self.col_cost[c], col_iter!(self, col));
-            self.remove_fixed_col_logged(col);
+            self.remove_fixed_col_logged(col)?;
             return self.check_limits();
         }
         match self.colsize[c] {
@@ -50,9 +50,11 @@ impl Presolve<'_> {
             _ => {}
         }
 
-        self.detect_dominated_col(col, true)?;
-        if self.col_deleted[c] != 0 {
-            return Ok(());
+        if self.analysis.allow_rule[RULE_DOMINATED_COL] {
+            self.detect_dominated_col(col, true)?;
+            if self.col_deleted[c] != 0 {
+                return Ok(());
+            }
         }
 
         if self.mip.is_some() {
@@ -65,11 +67,9 @@ impl Presolve<'_> {
 
             self.convert_implied_integer(col, -1, false)?;
 
-            if self.integrality[c] != CONTINUOUS
-                && self.col_lower[c] != 0.0
-                && (self.col_lower[c] != -INF || self.col_upper[c] != INF)
-                && self.col_upper[c] - self.col_lower[c] > 0.5
-            {
+            // shift "binary" variables to a lower bound of zero
+            let range = self.col_upper[c] - self.col_lower[c];
+            if self.integrality[c] != CONTINUOUS && self.col_lower[c] != 0.0 && range > 0.5 && range < 1.5 {
                 if self.col_upper[c].abs() > self.col_lower[c].abs() {
                     if self.col_lower[c].abs() < 1000.5 {
                         self.transform_column(col, 1.0, self.col_lower[c])?;
@@ -80,16 +80,19 @@ impl Presolve<'_> {
             }
         }
 
-        self.dual_fixing(col)?;
-        if self.col_deleted[c] != 0 {
-            return Ok(());
-        }
-        self.singleton_col_stuffing(col)?;
-        if self.col_deleted[c] != 0 {
-            return Ok(());
-        }
-        if self.integrality[c] != INTEGER {
+        self.dual_fix_and_stuff(col)?;
+        if self.col_deleted[c] == 0 && self.integrality[c] != INTEGER {
             self.update_row_dual_implied_bounds(col);
+        }
+        Ok(())
+    }
+
+    fn dual_fix_and_stuff(&mut self, col: i32) -> R {
+        if self.analysis.allow_rule[RULE_DUAL_FIXING] {
+            self.logged(RULE_DUAL_FIXING, |s| s.dual_fixing(col))?;
+        }
+        if self.col_deleted[col as usize] == 0 && self.analysis.allow_rule[RULE_COL_STUFFING] {
+            self.logged(RULE_COL_STUFFING, |s| s.singleton_col_stuffing(col))?;
         }
         Ok(())
     }
@@ -126,21 +129,18 @@ impl Presolve<'_> {
             return Ok(());
         }
 
-        self.detect_dominated_col(col, false)?;
-        if self.col_deleted[c] != 0 {
-            return Ok(());
+        if self.analysis.allow_rule[RULE_DOMINATED_COL] {
+            self.detect_dominated_col(col, false)?;
+            if self.col_deleted[c] != 0 {
+                return Ok(());
+            }
         }
 
         if self.mip.is_some() {
             self.convert_implied_integer(col, row, false)?;
         }
 
-        self.dual_fixing(col)?;
-        if self.col_deleted[c] != 0 {
-            return Ok(());
-        }
-
-        self.singleton_col_stuffing(col)?;
+        self.dual_fix_and_stuff(col)?;
         if self.col_deleted[c] != 0 {
             return Ok(());
         }
@@ -233,7 +233,7 @@ impl Presolve<'_> {
             }
             if d * bound != -INF {
                 if logging_on {
-                    s.start_rule_log(RULE_DOMINATED_COL);
+                    s.start_rule_log(RULE_WEAKLY_DOMINATED_COL);
                 }
                 if direction > 0 {
                     s.fix_col_to_lower(col)?;
@@ -242,7 +242,7 @@ impl Presolve<'_> {
                 }
                 s.analysis.logging_on = logging_on;
                 if logging_on {
-                    s.stop_rule_log(RULE_DOMINATED_COL);
+                    s.stop_rule_log(RULE_WEAKLY_DOMINATED_COL);
                 }
                 if handle_singleton_rows {
                     s.remove_row_singletons()?;
@@ -297,7 +297,7 @@ impl Presolve<'_> {
         }
         let upper = self.col_upper[c];
         dominated_col(self, col_dual_upper, upper, -1)?;
-        if self.col_deleted[c] != 0 {
+        if self.col_deleted[c] != 0 || !self.analysis.allow_rule[RULE_WEAKLY_DOMINATED_COL] {
             return Ok(());
         }
         let (lower, upper) = (self.col_lower[c], self.col_upper[c]);
@@ -356,9 +356,14 @@ impl Presolve<'_> {
         let feastol = self.primal_feastol;
 
         if num_down == 0 || num_up == 0 {
+            // forced (and maybe unbounded) with a cost; without one the
+            // column is only fixed at a finite bound
+            let dual_feastol = self.opt.dual_feasibility_tolerance;
             if num_down == 0 {
-                self.fix_col_to_lower(col)?;
-            } else {
+                if self.col_cost[c] > dual_feastol || self.col_lower[c] > -INF {
+                    self.fix_col_to_lower(col)?;
+                }
+            } else if self.col_cost[c] < -dual_feastol || self.col_upper[c] < INF {
                 self.fix_col_to_upper(col)?;
             }
         } else {
@@ -372,21 +377,24 @@ impl Presolve<'_> {
                 } else {
                     -1
                 };
-                if equation_row != -1 && self.single_equation_checked[equation_row as usize] == 0 {
+                if equation_row != -1 && self.row_checked[equation_row as usize] == 0 {
                     self.handle_single_equation(equation_row)?;
-                    self.single_equation_checked[equation_row as usize] = 1;
+                    self.row_checked[equation_row as usize] = 1;
+                    for (k, _) in row_iter!(self, equation_row) {
+                        self.col_in_checked_row[k as usize] = 1;
+                    }
                     if self.col_deleted[c] != 0 {
                         return Ok(());
                     }
                 } else if self.mip.is_some() && self.col_lower[c] != -INF && self.col_upper[c] != INF {
-                    if has_single_down {
+                    if has_single_down && self.row_has_dual_subst_candidate[down_row as usize] != 0 {
                         let (cu, cl) = (self.col_upper[c], self.col_lower[c]);
                         self.dual_substitute_col(col, down_row, 1, cu, cl)?;
                         if self.col_deleted[c] != 0 {
                             return Ok(());
                         }
                     }
-                    if has_single_up {
+                    if has_single_up && self.row_has_dual_subst_candidate[up_row as usize] != 0 {
                         let (cl, cu) = (self.col_lower[c], self.col_upper[c]);
                         self.dual_substitute_col(col, up_row, -1, cl, cu)?;
                         if self.col_deleted[c] != 0 {
@@ -410,9 +418,6 @@ impl Presolve<'_> {
                 if new_bound != -INF && (new_bound >= d.mul_add_c(current_bound, -feastol) || new_bound.abs() > huge_bound)
                 {
                     return None;
-                }
-                if s.integrality[c] != CONTINUOUS {
-                    new_bound = (new_bound - feastol).ceil();
                 }
                 new_bound *= d;
                 Some(new_bound)
@@ -444,64 +449,88 @@ impl Presolve<'_> {
         Ok(())
     }
 
-    /// the substituteCol lambda of dualFixing
+    /// the substituteCol lambda of dualFixing: substitutes the column with a
+    /// binary one whose one value makes its only blocking row redundant and
+    /// whose other value implies `col_bound`
     fn dual_substitute_col(&mut self, col: i32, row: i32, direction: i32, col_bound: f64, other_col_bound: f64) -> R {
+        const MAX_ROW_SIZE: i32 = 1000;
         let r = row as usize;
         let c = col as usize;
         let feastol = self.primal_feastol;
+        if self.rowsize_integer[r] == 0 || self.rowsize[r] > MAX_ROW_SIZE {
+            return Ok(());
+        }
         let lhs_finite = self.row_lower[r] != -INF;
         let rhs_finite = self.row_upper[r] != INF;
-        self.store_row(row);
-        let n = self.rp_len;
-        for k in 0..n {
-            let p = self.rowpositions[k] as usize;
-            let nzcol = self.a_col[p];
-            let nzval = self.a_value[p];
-            if nzcol == col {
-                continue;
-            }
-            let nc = nzcol as usize;
-            if self.integrality[nc] != INTEGER || self.col_lower[nc] != 0.0 || self.col_upper[nc] != 1.0 {
-                continue;
-            }
-            if (rhs_finite
-                && self.implied_row_bounds.residual_sum_upper_orig(row, nzcol, nzval, -1, -INF, -INF, &rb!(self))
-                    > self.row_upper[r] + feastol)
-                || (lhs_finite
-                    && self.implied_row_bounds.residual_sum_lower_orig(row, nzcol, nzval, -1, -INF, -INF, &rb!(self))
-                        < self.row_lower[r] - feastol)
-            {
-                continue;
-            }
-            let best_bound = if direction > 0 {
-                self.compute_implied_lower_bound(col, nzcol, self.col_upper[nc], 0)
-            } else {
-                -self.compute_implied_upper_bound(col, nzcol, self.col_upper[nc], 0)
-            };
-            if best_bound >= (direction as f64).mul_add_c(col_bound, -feastol) {
-                let offset = other_col_bound;
-                let scale = col_bound - other_col_bound;
-                self.ps.doubleton_equation(
-                    -1,
-                    col,
-                    nzcol,
-                    1.0,
-                    -scale,
-                    offset,
-                    self.col_lower[c],
-                    self.col_upper[c],
-                    0.0,
-                    false,
-                    false,
-                    crate::presolve::postsolve::EQ,
-                    std::iter::empty(),
-                );
-                self.mark_col_deleted(col);
-                self.substitute_cols(col, nzcol, offset, scale);
-                self.check_limits()?;
-                break;
+        if lhs_finite && rhs_finite {
+            // the row cannot be redundant if the column alone can exceed it
+            let pos = self.find_nonzero(row, col);
+            let range = (CDouble::from(self.col_upper[c]) - self.col_lower[c]) * self.a_value[pos as usize].abs();
+            if range > CDouble::from(self.row_upper[r]) - self.row_lower[r] + 2.0 * feastol {
+                return Ok(());
             }
         }
+        self.store_row(row);
+        // whether a binary column passes the tests that do not depend on
+        // `col`: a row without one is not scanned again until it changes
+        let mut have_candidate = false;
+        for k in 0..self.rp_len {
+            let p = self.rowpositions[k] as usize;
+            let bin = self.a_col[p];
+            let val = self.a_value[p];
+            if !self.is_binary(bin) {
+                continue;
+            }
+            for redundant_value in [0.0, 1.0] {
+                let contribution = redundant_value * val;
+                let b = rb!(self);
+                let sums = &self.implied_row_bounds;
+                if (rhs_finite
+                    && sums.residual_sum_upper_orig(row, bin, val, -1, -INF, -INF, &b) + contribution
+                        > self.row_upper[r] + feastol)
+                    || (lhs_finite
+                        && sums.residual_sum_lower_orig(row, bin, val, -1, -INF, -INF, &b) + contribution
+                            < self.row_lower[r] - feastol)
+                {
+                    continue;
+                }
+                have_candidate = true;
+                if bin == col {
+                    break;
+                }
+                let forcing_value = 1.0 - redundant_value;
+                let best_bound = if direction > 0 {
+                    self.compute_implied_lower_bound(col, bin, forcing_value, 0)
+                } else {
+                    -self.compute_implied_upper_bound(col, bin, forcing_value, 0)
+                };
+                if best_bound >= (direction as f64).mul_add_c(col_bound, -feastol) {
+                    let (offset, scale) = if redundant_value == 0.0 {
+                        (other_col_bound, col_bound - other_col_bound)
+                    } else {
+                        (col_bound, other_col_bound - col_bound)
+                    };
+                    self.ps.doubleton_equation(
+                        -1,
+                        col,
+                        bin,
+                        1.0,
+                        -scale,
+                        offset,
+                        self.col_lower[c],
+                        self.col_upper[c],
+                        0.0,
+                        false,
+                        false,
+                        crate::presolve::postsolve::EQ,
+                        std::iter::empty(),
+                    );
+                    self.substitute_cols(col, bin, offset, scale, -1)?;
+                    return self.check_limits();
+                }
+            }
+        }
+        self.row_has_dual_subst_candidate[r] = have_candidate as u8;
         Ok(())
     }
 
@@ -619,7 +648,10 @@ impl Presolve<'_> {
         Ok(())
     }
 
+    /// singletonColStuffing: see Gamrath et al., Progress in presolving for
+    /// mixed integer programming
     pub(crate) fn singleton_col_stuffing(&mut self, col: i32) -> R {
+        const MAX_ROW_SIZE: i32 = 1000;
         #[derive(Clone, Copy)]
         struct Candidate {
             col: i32,
@@ -634,7 +666,7 @@ impl Presolve<'_> {
         }
         let row = self.a_row[self.colhead[c] as usize];
         let r = row as usize;
-        if self.rowsize[r] <= 1 || self.is_ranged(row) {
+        if self.rowsize[r] <= 1 || self.rowsize[r] > MAX_ROW_SIZE || self.is_ranged(row) {
             return Ok(());
         }
         let mut num_fixed_cols = 0;
@@ -777,22 +809,24 @@ impl Presolve<'_> {
                 }
                 let delta =
                     (t.multiplier as f64 * t.val) * (CDouble::from(s.col_upper[tc]) - CDouble::from(s.col_lower[tc]));
-                // the double-double terms on one side: the tolerance is lost
-                // in a sum of large activities (HiGHS PR #3554)
-                let fits = |room: CDouble| if HIGHS_1_15 { delta <= room + feastol } else { delta - room <= feastol };
-                if a.sum_upper_finite && fits(d * rhs - a.sum_upper) {
+                // the double-double terms on one side: the tolerance would be
+                // lost in a sum of large activities
+                let to_upper = if a.sum_upper_finite && delta - (d * rhs - a.sum_upper) <= feastol {
+                    Some(t.multiplier > 0)
+                } else if a.sum_lower_finite && delta - (a.sum_lower - d * rhs) <= feastol {
+                    Some(t.multiplier < 0)
+                } else {
+                    None
+                };
+                if let Some(to_upper) = to_upper {
                     num_fixed_cols += 1;
-                    if t.multiplier < 0 {
-                        s.fix_col_to_lower(t.col)?;
-                    } else {
+                    // first out of the clique table: fixing other columns
+                    // through it would invalidate the activities here
+                    s.eliminate_clique_col(t.col);
+                    if to_upper {
                         s.fix_col_to_upper(t.col)?;
-                    }
-                } else if a.sum_lower_finite && fits(a.sum_lower - d * rhs) {
-                    num_fixed_cols += 1;
-                    if -t.multiplier < 0 {
-                        s.fix_col_to_lower(t.col)?;
                     } else {
-                        s.fix_col_to_upper(t.col)?;
+                        s.fix_col_to_lower(t.col)?;
                     }
                 }
                 if a.sum_lower_finite {
@@ -952,13 +986,13 @@ impl Presolve<'_> {
                 }
             }
             let bound = ((CDouble::from(rhs) - CDouble::from(residual)) / t.1).to_f64();
-            if HIGHS_1_15 || s.integrality[col as usize] == CONTINUOUS {
+            if s.integrality[col as usize] == CONTINUOUS {
                 return bound;
             }
             // An implied bound of an integer column holds for every solution,
             // so rounding it with the tolerance is safe. A worst-case bound
             // is a value the column may be fixed at: past it by delta, the
-            // row is violated by |coefficient| * delta (HiGHS PR #3411)
+            // row is violated by |coefficient| * delta
             let tol = if worst { s.primal_feastol / std_max(1.0, t.1.abs()) } else { s.primal_feastol };
             if direction as f64 * t.1 < 0.0 {
                 (bound - tol).ceil()
