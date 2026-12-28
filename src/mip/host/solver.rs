@@ -410,6 +410,7 @@ impl MipSolver {
                 presolve_off: o.presolve.as_slice() == b"off",
                 run_feasibility_jump: o.mip_heuristic_run_feasibility_jump,
                 run_local_mip: o.mip_heuristic_run_local_mip,
+                mip_concurrent_helper: o.mip_concurrent_helper,
                 random_seed: o.random_seed,
                 output_flag_option: o.output_flag,
                 mip_max_stall_nodes: o.mip_max_stall_nodes,

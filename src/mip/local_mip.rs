@@ -12,7 +12,10 @@
 //! Copyright 2026 Marcin Polkowski, Apache License 2.0): the sample sizes,
 //! scores, tie breaks and restarts are popso's.
 
+use super::concurrent::physical_cores;
 use super::glue::{source, MipData};
+use crate::parallel::num_threads;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const INF: f64 = f64::INFINITY;
 /// A row is satisfied within this (the solver accepts a solution at 1e-6)
@@ -58,6 +61,7 @@ pub struct Model<'a> {
     pub ar_value: &'a [f64],
 }
 
+#[derive(Clone, Copy)]
 pub struct Limits<'a> {
     pub seed: u64,
     /// Matrix entries touched
@@ -804,9 +808,47 @@ impl MipData {
             cutoff: self.sc().upper_bound,
         };
         let t0 = self.timer_read();
-        let st = solve(&p, &lim, &mut || self.check_limits_rs(0), &mut |x, _| {
-            self.try_solution_rs(x, source::LOCAL_MIP);
+        // The other threads have nothing to do yet: the same search from
+        // other seeds. Their solutions are taken at the end, best first, so
+        // that a solve does not depend on the timing
+        let others = if o.mip_concurrent_helper { (num_threads() as usize).min(physical_cores()) - 1 } else { 0 };
+        let stopped = AtomicBool::new(false);
+        let stop = || {
+            let stop = self.check_limits_rs(0);
+            if stop {
+                stopped.store(true, Relaxed);
+            }
+            stop
+        };
+        let (st, mut found) = std::thread::scope(|s| {
+            let threads: Vec<_> = (1..=others as u64)
+                .map(|k| {
+                    let (p, stopped, lim) = (&p, &stopped, Limits { seed: lim.seed + (k << 32), ..lim });
+                    s.spawn(move || {
+                        let mut best = (INF, Vec::new());
+                        solve(p, &lim, &mut || stopped.load(Relaxed), &mut |x, obj| best = (obj, x.to_vec()));
+                        best
+                    })
+                })
+                .collect();
+            let st = solve(&p, &lim, &mut || stop(), &mut |x, _| {
+                self.try_solution_rs(x, source::LOCAL_MIP);
+            });
+            // without an objective, one solution is enough
+            if st.solutions > 0 && p.col_cost.iter().all(|&c| c == 0.0) {
+                stopped.store(true, Relaxed);
+            }
+            while threads.iter().any(|t| !t.is_finished()) && !stop() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            (st, threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>())
         });
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (obj, x) in &found {
+            if *obj < self.sc().upper_bound {
+                self.try_solution_rs(x, source::LOCAL_MIP);
+            }
+        }
         crate::log_dev!(
             self.log,
             crate::lp_data::LogType::Info,

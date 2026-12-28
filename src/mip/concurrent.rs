@@ -765,7 +765,7 @@ fn root_cuts_taken(pool: &Pool) -> bool {
 
 /// The cores available to this process, counting a core's hyperthreads
 /// once (Linux: its CPUs' sibling lists; elsewhere the logical CPUs)
-fn physical_cores() -> usize {
+pub fn physical_cores() -> usize {
     let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut cores = std::collections::HashSet::new();
     for cpu in 0.. {
