@@ -119,6 +119,7 @@ otherwise.
 | It gives up a neighbourhood that stalls, and HiGHS's root heuristics are skipped when the gap is nearly closed | `mip_graph_lns_stall_nodes` (100), `mip_heuristic_min_gap_ratio` (1.1) | 0.923 on one thread, 0.910 / 0.915 on two |
 | More deep searches while they pay | `mip_graph_lns_deep_rounds` (on) | 0.947 on one thread, 0.993 / 0.989 on two |
 | A second way to dive when some decisions share no row with others | `mip_graph_lns_second_dive` (on) | solves models the first way misses |
+| Local-MIP, a local search without LPs, before the root LP | `mip_heuristic_run_local_mip` (on) | MIPLIB at 60 s on one thread: good solutions sooner (primal integral 0.61 [0.53, 0.70]), a solution on 209 of 240 models instead of 194 |
 | A second thread races IPX against the simplex at the root, then runs graph LNS beside the search | `mip_concurrent_helper` (on) | 1.57 / 1.58 times as fast as one thread |
 | From three threads: more LNS threads (up to the physical cores) and a parallel tree search | `threads`, `parallel` | 0.879 / 1.013 at four threads; 4 more MIPLIB models solved |
 | Reproducible two-thread runs | `mip_deterministic` (off) | slower |
