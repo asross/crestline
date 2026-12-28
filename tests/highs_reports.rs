@@ -1,15 +1,20 @@
 //! Models that HiGHS 1.15.1 gets wrong, with the right answers
 //! (docs/changes-from-highs.md, section 2). In tests/data/highs-reports,
-//! NUMBER is from https://github.com/ERGO-Code/HiGHS/issues/NUMBER and
-//! large-int-bounds.lp from HiGHS's own tests. The feature highs_dual_proofs
-//! keeps 1.15.1's answers.
+//! NUMBER is from https://github.com/ERGO-Code/HiGHS/issues/NUMBER;
+//! large-int-bounds.lp and klein1.mps (which HiGHS gets right) are from
+//! HiGHS's own tests. The feature highs_dual_proofs keeps 1.15.1's answers.
 #![cfg(not(feature = "highs_dual_proofs"))]
 
 use std::process::Command;
 
+/// No solution
+const NONE: f64 = f64::INFINITY;
+
 /// (model, presolve, optimum, seeds: some fail at a few of them only)
-const MODELS: [(&str, &str, f64, u32); 23] = [
+const MODELS: [(&str, &str, f64, u32); 27] = [
     ("2300.mps", "on", 4.07e-4, 1),
+    ("2894.mps", "on", 23.633278882, 1),
+    ("2894.mps", "off", 23.633278882, 1),
     ("3170.mps", "off", -21446579.3647, 10),
     ("3262.mps", "off", 0.0, 1),
     ("3273.lp", "off", 12.0, 1),
@@ -30,6 +35,8 @@ const MODELS: [(&str, &str, f64, u32); 23] = [
     ("3740-1.mps", "on", 0.0, 20),
     ("3740-2.mps", "on", 0.0, 20),
     ("3866.lp", "on", 128.125, 1),
+    ("klein1.mps", "on", NONE, 5),
+    ("klein1.mps", "off", NONE, 5),
     ("large-int-bounds.lp", "on", 9.0, 5),
     ("large-int-bounds.lp", "off", 9.0, 5),
 ];
@@ -59,7 +66,12 @@ fn models_from_highs_reports() {
             let feasible = !log.contains("Solution status   infeasible");
             // the default gap, 1e-4
             let tol = if optimum.abs() < 1e-2 && optimum != 0.0 { 1e-6 } else { 1.01e-4 * optimum.abs().max(1.0) };
-            if status != "Optimal" || !feasible || !((value - optimum).abs() <= tol) {
+            let right = if optimum == NONE {
+                status == "Infeasible"
+            } else {
+                status == "Optimal" && feasible && (value - optimum).abs() <= tol
+            };
+            if !right {
                 wrong.push(format!("{model}, presolve {presolve}, seed {seed}: {status} {value}, not {optimum}"));
             }
         }
