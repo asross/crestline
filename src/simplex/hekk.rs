@@ -48,6 +48,7 @@ use super::ekk::{
 use super::primal::Primal;
 use crate::factor::BUILD_KERNEL_RETURN_TIMEOUT;
 use crate::hvector::{HVec, OwnedHVec, K_HIGHS_TINY, K_HIGHS_ZERO};
+use crate::mip::domain::HIGHS_1_15;
 use crate::sprintf;
 use crate::util::cdouble::CDouble;
 use crate::util::hash;
@@ -1283,7 +1284,7 @@ pub fn proof_of_primal_infeasibility(e: &mut EkkView, x: &CHekk, row_ep: &mut HV
         if value > 0.0 {
             if e.col_upper[i_col] >= INF {
                 sum_inf += value;
-                if sum_inf > x.small_matrix_value {
+                if HIGHS_1_15 && sum_inf > x.small_matrix_value {
                     break;
                 }
                 continue;
@@ -1292,7 +1293,7 @@ pub fn proof_of_primal_infeasibility(e: &mut EkkView, x: &CHekk, row_ep: &mut HV
         } else {
             if -e.col_lower[i_col] >= INF {
                 sum_inf += -value;
-                if sum_inf > x.small_matrix_value {
+                if HIGHS_1_15 && sum_inf > x.small_matrix_value {
                     break;
                 }
                 continue;
@@ -1300,8 +1301,13 @@ pub fn proof_of_primal_infeasibility(e: &mut EkkView, x: &CHekk, row_ep: &mut HV
             implied_upper += value * e.col_lower[i_col];
         }
     }
-    let infinite_implied_upper = sum_inf > x.small_matrix_value;
     let gap = (proof_lower - implied_upper).to_f64();
+    // The columns without a bound should cancel. HiGHS accepts what rounding
+    // leaves of them up to small_matrix_value, whatever the gap. Crestline
+    // also takes a proof whose gap no such column within 1e12 can close
+    // (klein1, an infeasible LP: 1.2e-9 against a gap of 2e6 ended Unknown)
+    let infinite_implied_upper =
+        sum_inf > x.small_matrix_value && (HIGHS_1_15 || !(gap > 1e12 * sum_inf.to_f64()));
     let gap_ok = gap > e.primal_feasibility_tolerance;
     !infinite_implied_upper && gap_ok
 }

@@ -5,6 +5,7 @@
 use super::basis::Basis;
 use super::vector::{fma, MatrixBase, QpVector};
 use super::SolverStatus;
+use crate::mip::domain::HIGHS_1_15;
 
 pub struct CholeskyFactor {
     uptodate: bool,
@@ -94,13 +95,28 @@ impl CholeskyFactor {
         SolverStatus::Ok
     }
 
-    pub fn expand(&mut self, yp: &QpVector, gyp: &QpVector, l: &mut QpVector) -> SolverStatus {
+    /// The factor no longer matches the null space: recomputed when next used
+    pub fn invalidate(&mut self) {
+        self.uptodate = false;
+    }
+
+    /// Appends the null space column yp. The new pivot is mu - l'l, with
+    /// mu = yp'Q yp: for a nearly dependent yp only rounding is left of it.
+    /// `curvature` = p'Qp, with p the Q-conjugate direction, is the same
+    /// number without the cancellation (HiGHS since 1.16, PR #3322).
+    pub fn expand(&mut self, yp: &QpVector, gyp: &QpVector, l: &mut QpVector, curvature: f64) -> SolverStatus {
         if !self.uptodate {
             return SolverStatus::Ok;
         }
         let mu = gyp.dot(yp);
         l.resparsify();
-        let lambda = mu - l.norm2();
+        let lambda = if HIGHS_1_15 {
+            mu - l.norm2()
+        } else if l.dim > 0 {
+            curvature
+        } else {
+            mu
+        };
         if lambda > 0.0 {
             if self.k_max <= self.current_k + 1 {
                 self.resize(self.k_max * 2);
