@@ -81,7 +81,7 @@ pub struct Host {
     pub flush: extern "C" fn(Ctx, *const u8, usize, *const u8, *const usize, usize, *const i32, usize),
     pub shrink: extern "C" fn(Ctx, *const i32, usize, *const i32, usize),
     pub profiling: extern "C" fn(Ctx, bool, i32),
-    pub probing_prepare: extern "C" fn(Ctx, i32, *mut bool) -> bool,
+    pub probing_prepare: extern "C" fn(Ctx, bool) -> bool,
     pub mip_env: extern "C" fn(Ctx, *mut MipEnv),
     /// implications.runProbing(col, numBoundChgs)
     pub probe: extern "C" fn(Ctx, i32, *mut i32) -> bool,
@@ -187,10 +187,9 @@ impl Host {
         (self.profiling)(self.ctx, start, clock)
     }
     /// (infeasible, firstCall); offset unused (the model is synced)
-    pub(crate) fn probing_prepare(&self, nnz: i32, _offset: f64) -> (bool, bool) {
-        let mut first_call = false;
-        let inf = (self.probing_prepare)(self.ctx, nnz, &mut first_call);
-        (inf, first_call)
+    /// true if infeasible
+    pub(crate) fn probing_prepare(&self, first_call: bool) -> bool {
+        (self.probing_prepare)(self.ctx, first_call)
     }
     pub(crate) fn mip_env(&self) -> MipEnv {
         let mut env = std::mem::MaybeUninit::<MipEnv>::uninit();

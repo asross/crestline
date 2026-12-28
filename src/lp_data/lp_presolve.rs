@@ -306,7 +306,7 @@ extern "C" fn h_shrink(ctx: *mut c_void, new_col: *const i32, nc: usize, new_row
 extern "C" fn h_profiling(_: *mut c_void, _: bool, _: i32) {
     unreachable!("MIP presolve only")
 }
-extern "C" fn h_probing_prepare(_: *mut c_void, _: i32, _: *mut bool) -> bool {
+extern "C" fn h_probing_prepare(_: *mut c_void, _: bool) -> bool {
     unreachable!("MIP presolve only")
 }
 extern "C" fn h_mip_env(_: *mut c_void, _: *mut MipEnv) {

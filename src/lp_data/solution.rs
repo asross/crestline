@@ -38,6 +38,11 @@ pub const BASIS_LOWER: u8 = 0;
 pub const BASIS_BASIC: u8 = 1;
 pub const BASIS_UPPER: u8 = 2;
 
+// CentringStatus
+pub const CENTRING_STATUS_NONE: i32 = 0;
+pub const CENTRING_STATUS_FAILED: i32 = 1;
+pub const CENTRING_STATUS_SUCCESS: i32 = 2;
+
 const SOL_NO: u8 = 0;
 const SOL_LO: u8 = 1;
 const SOL_UP: u8 = 2;
@@ -53,6 +58,8 @@ pub struct Info {
     pub crossover_iteration_count: i32,
     pub pdlp_iteration_count: i32,
     pub qp_iteration_count: i32,
+    /// whether IPX centred its solution (CentringStatus)
+    pub centring_status: i32,
     pub primal_solution_status: i32,
     pub dual_solution_status: i32,
     pub basis_validity: i32,

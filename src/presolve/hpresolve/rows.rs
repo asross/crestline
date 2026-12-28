@@ -40,13 +40,9 @@ fn modular_inverse(mut a: i64, mut m: i64) -> i64 {
 }
 
 /// A tolerance divided by the size of the coefficients, kept large enough
-/// for the rounding of the values it is used on (HiGHS PR #3224)
+/// for the rounding of the values it is used on
 pub(crate) fn at_least_epsilon(tolerance: f64) -> f64 {
-    if HIGHS_1_15 {
-        tolerance
-    } else {
-        std_max(tolerance, f64::EPSILON)
-    }
+    std_max(tolerance, f64::EPSILON)
 }
 
 /// computeDynamism over values
@@ -158,9 +154,9 @@ impl Presolve<'_> {
             if ub < lb - feastol {
                 return Err(Stop::PrimalInfeasible);
             }
-            // (and, in 1.15.1, bounds apart but within the tolerance: as in
+            // (bounds apart within the tolerance stay so: see
             // check_col_bounds)
-            if ub < lb || (HIGHS_1_15 && ub > lb && (ub - lb) * std_max(val.abs(), self.get_max_abs_col_val(col)) <= feastol) {
+            if ub < lb {
                 if lower_tightened && upper_tightened {
                     ub = 0.5 * (ub + lb);
                     lb = ub;
@@ -183,7 +179,7 @@ impl Presolve<'_> {
         }
         if ub == lb {
             self.ps.removed_fixed_col(col, lb, self.col_cost[c], col_iter!(self, col));
-            self.remove_fixed_col_logged(col);
+            self.remove_fixed_col_logged(col)?;
         } else if upper_tightened {
             self.change_col_upper(col, ub)?;
         }
@@ -204,10 +200,6 @@ impl Presolve<'_> {
     }
 
     pub(crate) fn doubleton_eq(&mut self, row: i32, row_type: i32) -> R {
-        let logging_on = self.analysis.logging_on;
-        if logging_on {
-            self.start_rule_log(RULE_DOUBLETON_EQUATION);
-        }
         let r = row as usize;
         let nz_pos1 = self.rowroot[r] as usize;
         let nz_pos2 = if self.ar_right[nz_pos1] != -1 { self.ar_right[nz_pos1] } else { self.ar_left[nz_pos1] } as usize;
@@ -279,6 +271,10 @@ impl Presolve<'_> {
             rhs = round_rhs;
         }
 
+        let logging_on = self.analysis.logging_on;
+        if logging_on {
+            self.start_rule_log(RULE_DOUBLETON_EQUATION);
+        }
         let old_stay_lower = self.col_lower[st];
         let old_stay_upper = self.col_upper[st];
         let subst_lower = self.col_lower[sc];
@@ -322,9 +318,7 @@ impl Presolve<'_> {
             col_iter!(self, substcol),
         );
 
-        self.mark_col_deleted(substcol);
-        self.remove_row(row);
-        self.substitute_cols(substcol, staycol, rhs / substcoef, -staycoef / substcoef);
+        self.substitute_cols(substcol, staycol, rhs / substcoef, -staycoef / substcoef, row)?;
 
         self.analysis.logging_on = logging_on;
         if logging_on {
@@ -347,12 +341,10 @@ impl Presolve<'_> {
             return Err(Stop::PrimalInfeasible);
         }
         // checkRowDualInfeasible: a row dual with a sign that its missing
-        // side excludes (HiGHS PR #3392; 1.15.1 made an equation of the row,
-        // with an infinite side)
+        // side excludes
         let dtol = self.opt.dual_feasibility_tolerance;
-        if !HIGHS_1_15
-            && ((self.impl_row_dual_lower[r] > dtol && self.row_lower[r] == -INF)
-                || (self.impl_row_dual_upper[r] < -dtol && self.row_upper[r] == INF))
+        if (self.impl_row_dual_lower[r] > dtol && self.row_lower[r] == -INF)
+            || (self.impl_row_dual_upper[r] < -dtol && self.row_upper[r] == INF)
         {
             return Err(Stop::DualInfeasible);
         }
@@ -392,23 +384,28 @@ impl Presolve<'_> {
             return Ok(());
         }
 
-        let orig_row_upper = self.row_upper[r];
-        let orig_row_lower = self.row_lower[r];
+        // for the postsolve stack
+        let row_type = if self.is_equation(row) {
+            EQ
+        } else if self.row_upper[r] != INF {
+            LEQ
+        } else {
+            GEQ
+        };
 
         if !self.is_equation(row) {
-            if self.is_implied_equation_at_lower(row) {
-                self.row_upper[r] = self.row_lower[r];
-                self.change_row_dual_lower(row, -INF);
-                if self.mip.is_none() {
-                    let src = self.row_dual_lower_source[r];
-                    self.check_redundant_bounds(src, row)?;
+            let at_lower = self.is_implied_equation_at_lower(row);
+            if at_lower || self.is_implied_equation_at_upper(row) {
+                // (reset by the change of the side)
+                let src = if at_lower { self.row_dual_lower_source[r] } else { self.row_dual_upper_source[r] };
+                if at_lower {
+                    self.change_row_upper(row, self.row_lower[r]);
+                } else {
+                    self.change_row_lower(row, self.row_upper[r]);
                 }
-            } else if self.is_implied_equation_at_upper(row) {
-                self.row_lower[r] = self.row_upper[r];
-                self.change_row_dual_upper(row, INF);
+                self.ps.implied_equation(row, at_lower, row_iter!(self, row));
                 if self.mip.is_none() {
-                    let src = self.row_dual_upper_source[r];
-                    self.check_redundant_bounds(src, row)?;
+                    self.check_redundant_bounds(src)?;
                 }
             }
         }
@@ -416,15 +413,13 @@ impl Presolve<'_> {
         let row_upper = self.row_upper[r];
         let row_lower = self.row_lower[r];
 
+        // (two integer columns, neither of whose coefficients divides the
+        // other, stay: the row is presolved further)
         if self.rowsize[r] == 2 && row_lower == row_upper && self.analysis.allow_rule[RULE_DOUBLETON_EQUATION] {
-            let row_type = if orig_row_lower == orig_row_upper {
-                EQ
-            } else if orig_row_upper != INF {
-                LEQ
-            } else {
-                GEQ
-            };
-            return self.doubleton_eq(row, row_type);
+            self.doubleton_eq(row, row_type)?;
+            if self.row_deleted[r] != 0 {
+                return Ok(());
+            }
         }
 
         if self.rowsize_integer[r] != 0 || self.rowsize_impl_int[r] != 0 {
@@ -456,8 +451,7 @@ impl Presolve<'_> {
                     if bin_col != -1 {
                         let n = self.rp_len;
                         // the bounds the case was found with: a substitution
-                        // may change those of the columns after it (HiGHS PR
-                        // #3260)
+                        // may change those of the columns after it
                         let snapshot: Vec<(f64, f64)> = {
                             let b = rb!(self);
                             stored_row!(self).map(|(c, _)| (b.impl_var_lower(row, c as usize), b.impl_var_upper(row, c as usize))).collect()
@@ -469,15 +463,13 @@ impl Presolve<'_> {
                                 continue;
                             }
                             let c = col as usize;
-                            let (col_lower, col_upper) = if HIGHS_1_15 {
-                                let b = rb!(self);
-                                (b.impl_var_lower(row, c), b.impl_var_upper(row, c))
-                            } else {
-                                snapshot[k]
-                            };
+                            // (a substitution in the clique table might fix
+                            // other columns of the row)
+                            self.eliminate_clique_col(col);
+                            let (col_lower, col_upper) = snapshot[k];
                             if self.col_lower[c] == self.col_upper[c] {
                                 self.ps.removed_fixed_col(col, self.col_lower[c], 0.0, std::iter::empty());
-                                self.remove_fixed_col_logged(col);
+                                self.remove_fixed_col_logged(col)?;
                                 continue;
                             }
                             let direction: i32 = if bin_coef.is_sign_negative() == self.a_value[rowiter].is_sign_negative() {
@@ -504,7 +496,7 @@ impl Presolve<'_> {
                                 EQ,
                                 std::iter::empty(),
                             );
-                            self.substitute_cols(col, bin_col, offset, scale);
+                            self.substitute_cols(col, bin_col, offset, scale, -1)?;
                         }
                         self.remove_row(row);
                         self.check_limits()?;
@@ -543,42 +535,43 @@ impl Presolve<'_> {
                     } else {
                         let mut int_scale = integral_scale(&row_coefs_int, small, small);
                         if int_scale != 0.0 && int_scale <= 1e3 {
-                            let mut rhs = row_upper * int_scale;
-                            if fractionality(rhs) > feastol {
-                                return Err(Stop::PrimalInfeasible);
-                            }
-                            rhs = rhs.round();
-
-                            let mut x1_cand: i32 = -1;
-                            let mut d: i64 = 0;
-                            for i in 0..self.rp_len {
-                                let v = self.a_value[self.rowpositions[i] as usize];
-                                let newgcd = if d == 0 {
-                                    (int_scale * v).round().abs() as i64
-                                } else {
-                                    gcd((int_scale * v).round().abs() as i64, d)
-                                };
-                                if newgcd == 1 {
-                                    if x1_cand != -1 {
-                                        x1_cand = -1;
-                                        break;
-                                    }
-                                    x1_cand = i as i32;
-                                } else {
-                                    d = newgcd;
+                            // substitutes a column whose coefficient is
+                            // coprime to the gcd d > 1 of the others by
+                            // d * z + b, which divides the others by d,
+                            // until there is none
+                            let mut prefix_gcd: Vec<i64> = Vec::new();
+                            loop {
+                                // (each substitution changes the row)
+                                self.store_row(row);
+                                let mut rhs = self.row_upper[r] * int_scale;
+                                if fractionality(rhs) > feastol {
+                                    return Err(Stop::PrimalInfeasible);
                                 }
-                            }
+                                rhs = rhs.round();
+                                let coefs: Vec<i64> =
+                                    stored_row!(self).map(|(_, v)| (int_scale * v).round().abs() as i64).collect();
+                                prefix_gcd.clear();
+                                prefix_gcd.push(0);
+                                for (i, &coef) in coefs.iter().enumerate() {
+                                    prefix_gcd.push(gcd(prefix_gcd[i], coef));
+                                }
+                                let mut d = 0;
+                                let mut suffix_gcd = 0;
+                                let x1_cand = (0..coefs.len()).rev().find(|&i| {
+                                    d = gcd(prefix_gcd[i], suffix_gcd);
+                                    suffix_gcd = gcd(suffix_gcd, coefs[i]);
+                                    d > 1 && gcd(coefs[i], d) == 1
+                                });
+                                let Some(x1_cand) = x1_cand else { break };
 
-                            if x1_cand != -1 {
-                                let x1_pos = self.rowpositions[x1_cand as usize];
-                                let x1 = self.a_col[x1_pos as usize];
+                                let x1_pos = self.rowpositions[x1_cand] as usize;
+                                let x1 = self.a_col[x1_pos];
                                 let x1u = x1 as usize;
-                                let rhs2 = rhs / d as f64;
-                                if fractionality(rhs2) <= self.mip.map_or(0.0, |m| m.epsilon) {
+                                if fractionality(rhs / d as f64) <= self.mip.map_or(0.0, |m| m.epsilon) {
                                     self.transform_column(x1, d as f64, 0.0)?;
                                 } else {
-                                    let mut a1 = (int_scale * self.a_value[x1_pos as usize]).round() as i64;
-                                    a1 = imod(a1, d);
+                                    // b = a1^-1 rhs (mod d)
+                                    let a1 = imod((int_scale * self.a_value[x1_pos]).round() as i64, d);
                                     let a1_inverse = modular_inverse(a1, d);
                                     let b = dmod(a1_inverse as f64 * rhs, d as f64);
                                     let z_lower = ((self.col_lower[x1u] - b) / d as f64 - feastol).ceil();
@@ -587,12 +580,7 @@ impl Presolve<'_> {
                                         let fix_val = z_lower.mul_add_c(d as f64, b);
                                         self.change_col_bounds(x1, fix_val, fix_val)?;
                                         self.ps.removed_fixed_col(x1, fix_val, self.col_cost[x1u], col_iter!(self, x1));
-                                        self.remove_fixed_col_logged(x1);
-                                        // rowpositions.erase(begin + x1Cand)
-                                        let k = x1_cand as usize;
-                                        self.rowpositions.copy_within(k + 1..self.rp_len, k);
-                                        self.rowpos_version += 1;
-                                        self.rp_len -= 1;
+                                        self.remove_fixed_col_logged(x1)?;
                                     } else {
                                         self.transform_column(x1, d as f64, b)?;
                                     }
@@ -602,6 +590,13 @@ impl Presolve<'_> {
 
                             if int_scale != 1.0 {
                                 self.scale_stored_row(row, int_scale, true);
+                            }
+                            // (the row is not queued again)
+                            if self.rowsize[r] == 2 && self.analysis.allow_rule[RULE_DOUBLETON_EQUATION] {
+                                self.doubleton_eq(row, row_type)?;
+                                if self.row_deleted[r] != 0 {
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -623,7 +618,7 @@ impl Presolve<'_> {
                         let mut rhs = CDouble::from(self.row_upper[r]);
                         let max_abs = CDouble::from(implied_row_upper) - self.row_upper[r];
                         self.strengthen_coefs(row, &mut rhs, 1, max_abs);
-                        self.row_upper[r] = rhs.to_f64();
+                        self.change_row_upper(row, rhs.to_f64());
                     }
                 }
 
@@ -633,7 +628,7 @@ impl Presolve<'_> {
                         let mut rhs = CDouble::from(self.row_lower[r]);
                         let max_abs = self.row_lower[r] - CDouble::from(implied_row_lower);
                         self.strengthen_coefs(row, &mut rhs, -1, max_abs);
-                        self.row_lower[r] = rhs.to_f64();
+                        self.change_row_lower(row, rhs.to_f64());
                     }
                 }
             }
@@ -692,8 +687,7 @@ impl Presolve<'_> {
         Ok(())
     }
 
-    fn check_redundant_bounds(&mut self, col: i32, row: i32) -> R {
-        let _ = row;
+    fn check_redundant_bounds(&mut self, col: i32) -> R {
         let c = col as usize;
         if self.colsize[c] != 1 {
             return Ok(());
@@ -814,10 +808,10 @@ impl Presolve<'_> {
                             rounded_lhs /= int_scale;
                             rounded_rhs /= int_scale;
                             if rounded_rhs < self.row_upper[r] - feastol {
-                                self.row_upper[r] = rounded_rhs.to_f64();
+                                self.change_row_upper(row, rounded_rhs.to_f64());
                             }
                             if rounded_lhs > self.row_lower[r] + feastol {
-                                self.row_lower[r] = rounded_lhs.to_f64();
+                                self.change_row_lower(row, rounded_lhs.to_f64());
                             }
                         } else if (rhs_tightened && fraction_rhs < min_rhs_tightening - feastol)
                             || (lhs_tightened && fraction_lhs < min_lhs_tightening - feastol)
@@ -846,12 +840,11 @@ impl Presolve<'_> {
         row_coefs: &[f64],
         row_index: &[i32],
     ) {
-        let r = row as usize;
         if rounded_lhs != -INF {
-            self.row_lower[r] = (rounded_lhs / scalar).to_f64();
+            self.change_row_lower(row, (rounded_lhs / scalar).to_f64());
         }
         if rounded_rhs != INF {
-            self.row_upper[r] = (rounded_rhs / scalar).to_f64();
+            self.change_row_upper(row, (rounded_rhs / scalar).to_f64());
         }
         for i in 0..row_coefs.len() {
             let delta = (CDouble::from(row_coefs[i]) / scalar - self.a_value[self.rowpositions[i] as usize]).to_f64();
@@ -949,9 +942,9 @@ impl Presolve<'_> {
 
         // updateRow
         if direction < 0 {
-            self.row_upper[r] = rounded_rhs.to_f64();
+            self.change_row_upper(row, rounded_rhs.to_f64());
         } else {
-            self.row_lower[r] = rounded_rhs.to_f64();
+            self.change_row_lower(row, rounded_rhs.to_f64());
         }
         for i in 0..row_coefs.len() {
             let delta = (CDouble::from(rounded_row_coefs[i]) - row_coefs[i]).to_f64();
@@ -1084,8 +1077,8 @@ impl Presolve<'_> {
                 return Ok(());
             }
             self.row_presolve(eqrow)?;
-            // (a row that became shorter is before `key`: HiGHS PR #3889)
-            if self.row_deleted[eqrow as usize] != 0 || (!HIGHS_1_15 && self.rowsize[eqrow as usize] < key.0) {
+            // (a row that became shorter is before `key`)
+            if self.row_deleted[eqrow as usize] != 0 || self.rowsize[eqrow as usize] < key.0 {
                 eq = self.equations.iter().next().copied();
             } else {
                 use std::ops::Bound::{Excluded, Unbounded};
