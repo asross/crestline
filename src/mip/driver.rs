@@ -464,6 +464,13 @@ unsafe fn search(m: *mut MipData) {
                     return cleanup_solve(md);
                 }
             }
+            // with graph LNS on, only if that finds nothing (see root.rs)
+            if !md.graph_lns_on() {
+                md.run_local_mip();
+                if md.check_limits_rs(0) {
+                    return cleanup_solve(md);
+                }
+            }
             md.profiling_mip_log("starting evaluate root node");
             md.dstart(clk::EVALUATE_ROOT_NODE);
             super::root::evaluate_root_node(m, glue::master_worker(md));

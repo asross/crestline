@@ -12,7 +12,7 @@
 //! Copyright 2026 Marcin Polkowski, Apache License 2.0): the sample sizes,
 //! scores, tie breaks and restarts are popso's.
 
-use super::feasjump::Input;
+use super::glue::{source, MipData};
 
 const INF: f64 = f64::INFINITY;
 /// A row is satisfied within this (the solver accepts a solution at 1e-6)
@@ -38,8 +38,28 @@ const RESTART_STEPS: i64 = 1_000_000;
 /// The effort between two solutions reported, and between two limit checks
 const REPORT_EFFORT: i64 = 30_000_000;
 const CHECK_EFFORT: i64 = 100_000;
+/// The effort in a solve: per nonzero of the model, but within these (3e8
+/// is about a second). On MIPLIB at 60 s a quarter of it, or 1e9 for every
+/// model, did a little worse
+const EFFORT_PER_NONZERO: f64 = 4096.0;
+const MIN_EFFORT: f64 = 1e7;
+const MAX_EFFORT: f64 = 1e9;
+
+/// min c x, integer and continuous columns, rows by row
+pub struct Model<'a> {
+    pub col_lower: &'a [f64],
+    pub col_upper: &'a [f64],
+    pub col_cost: &'a [f64],
+    pub col_integer: &'a [bool],
+    pub row_lower: &'a [f64],
+    pub row_upper: &'a [f64],
+    pub ar_start: &'a [i32],
+    pub ar_index: &'a [i32],
+    pub ar_value: &'a [f64],
+}
 
 pub struct Limits<'a> {
+    pub seed: u64,
     /// Matrix entries touched
     pub effort: i64,
     /// Effort without progress (fewer rows violated than ever, or a better
@@ -121,7 +141,7 @@ struct Best {
 }
 
 struct Search<'a> {
-    p: &'a Input<'a>,
+    p: &'a Model<'a>,
     rng: Rng,
     rhs: Vec<f64>,
     /// the row is one half of an equation
@@ -168,7 +188,7 @@ struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    fn new(p: &'a Input<'a>) -> Self {
+    fn new(p: &'a Model<'a>, seed: u64) -> Self {
         let n = p.col_cost.len();
         let num_row = p.row_lower.len();
         // each side of a row, and per column the entries in them
@@ -213,11 +233,11 @@ impl<'a> Search<'a> {
             obj_pos[j as usize] = t as u32;
         }
         let obj_integral =
-            (0..n).all(|j| p.col_cost[j] == 0.0 || (p.col_integer[j] != 0 && p.col_cost[j] == p.col_cost[j].round()));
+            (0..n).all(|j| p.col_cost[j] == 0.0 || (p.col_integer[j] && p.col_cost[j] == p.col_cost[j].round()));
         let m = rhs.len();
         Search {
             p,
-            rng: Rng((p.seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x2545_f491_4f6c_dd1d),
+            rng: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x2545_f491_4f6c_dd1d),
             rhs,
             equation,
             col_start,
@@ -256,7 +276,7 @@ impl<'a> Search<'a> {
     }
 
     fn is_int(&self, j: usize) -> bool {
-        self.p.col_integer[j] != 0
+        self.p.col_integer[j]
     }
 
     fn clamped(&self, j: usize, v: f64) -> f64 {
@@ -744,8 +764,61 @@ impl<'a> Search<'a> {
 
 /// Searches; `stop` is asked now and then, `report` gets the first solution
 /// and better ones as they come (not every one), with their objectives
-pub fn solve(p: &Input, lim: &Limits, stop: &mut dyn FnMut() -> bool, report: &mut dyn FnMut(&[f64], f64)) -> Stats {
-    Search::new(p).run(lim, stop, report)
+pub fn solve(p: &Model, lim: &Limits, stop: &mut dyn FnMut() -> bool, report: &mut dyn FnMut(&[f64], f64)) -> Stats {
+    Search::new(p, lim.seed).run(lim, stop, report)
+}
+
+impl MipData {
+    /// Local-MIP on the presolved model, from the incumbent if there is one.
+    /// (An LP for the continuous columns at the integers it finds was tried:
+    /// nothing on MIPLIB, and slow from a cold start on some models.)
+    pub fn run_local_mip(&self) {
+        let o = &self.opts;
+        if !o.run_local_mip || self.submip || self.num_col == 0 {
+            return;
+        }
+        let n = self.num_col as usize;
+        let b = self.domain().bnd();
+        let integer: Vec<bool> = self.integrality().iter().map(|&t| t != 0).collect();
+        // (a fractional bound of an integer column, within the tolerance)
+        let lo: Vec<f64> = (0..n).map(|j| if integer[j] { (b.lo(j) - self.feastol()).ceil() } else { b.lo(j) }).collect();
+        let up: Vec<f64> = (0..n).map(|j| if integer[j] { (b.up(j) + self.feastol()).floor() } else { b.up(j) }).collect();
+        let p = Model {
+            col_lower: &lo,
+            col_upper: &up,
+            col_cost: self.col_cost(),
+            col_integer: &integer,
+            row_lower: self.row_lower(),
+            row_upper: self.row_upper(),
+            ar_start: self.ar_start(),
+            ar_index: self.ar_index(),
+            ar_value: self.ar_value(),
+        };
+        let incumbent = self.incumbent().to_vec();
+        let effort = (p.ar_index.len() as f64 * EFFORT_PER_NONZERO).clamp(MIN_EFFORT, MAX_EFFORT) as i64;
+        let lim = Limits {
+            seed: o.random_seed as u64,
+            effort,
+            stall_effort: effort / 4,
+            start: (!incumbent.is_empty()).then_some(&incumbent),
+            cutoff: self.sc().upper_bound,
+        };
+        let t0 = self.timer_read();
+        let st = solve(&p, &lim, &mut || self.check_limits_rs(0), &mut |x, _| {
+            self.try_solution_rs(x, source::LOCAL_MIP);
+        });
+        crate::log_dev!(
+            self.log,
+            crate::lp_data::LogType::Info,
+            "Local-MIP: %d solutions, the first at effort %lld; effort %lld, %lld steps, %.2fs; at least %d rows violated\n",
+            st.solutions,
+            st.first_effort,
+            st.effort,
+            st.steps,
+            self.timer_read() - t0,
+            if st.solutions > 0 { 0 } else { st.min_violated.min(i32::MAX as usize) as i32 }
+        );
+    }
 }
 
 #[cfg(test)]
@@ -753,7 +826,7 @@ mod tests {
     use super::*;
 
     /// min c x, rows lo <= a x <= up, x integer in 0..ub or continuous
-    fn best(cost: &[f64], int: &[u8], ub: f64, rows: &[(&[f64], f64, f64)], effort: i64) -> (f64, Vec<f64>, Stats) {
+    fn best(cost: &[f64], int: &[bool], ub: f64, rows: &[(&[f64], f64, f64)], effort: i64) -> (f64, Vec<f64>, Stats) {
         let n = cost.len();
         let (mut start, mut index, mut value) = (vec![0], vec![], vec![]);
         for (a, ..) in rows {
@@ -766,7 +839,7 @@ mod tests {
             start.push(index.len() as i32);
         }
         let (lower, upper): (Vec<f64>, Vec<f64>) = rows.iter().map(|r| (r.1, r.2)).unzip();
-        let p = Input {
+        let p = Model {
             col_lower: &vec![0.0; n],
             col_upper: &vec![ub; n],
             col_cost: cost,
@@ -776,20 +849,15 @@ mod tests {
             ar_value: &value,
             row_lower: &lower,
             row_upper: &upper,
-            seed: 0,
-            equality_tolerance: 1e-9,
-            violation_tolerance: 1e-6,
-            max_total_effort: 0,
-            max_effort_since_improvement: 0,
         };
         let mut found = (INF, vec![]);
-        let lim = Limits { effort, stall_effort: effort / 2, start: None, cutoff: INF };
+        let lim = Limits { seed: 0, effort, stall_effort: effort / 2, start: None, cutoff: INF };
         let stats = solve(&p, &lim, &mut || false, &mut |x, obj| {
             for (a, lo, up) in rows {
                 let act: f64 = a.iter().zip(x).map(|(a, x)| a * x).sum();
                 assert!(act >= lo - 1e-6 && act <= up + 1e-6);
             }
-            assert!(x.iter().zip(int).all(|(x, i)| *x >= 0.0 && *x <= ub && (*i == 0 || x.fract() == 0.0)));
+            assert!(x.iter().zip(int).all(|(x, i)| *x >= 0.0 && *x <= ub && (!*i || x.fract() == 0.0)));
             assert!(obj < found.0);
             found = (obj, x.to_vec());
         });
@@ -799,10 +867,10 @@ mod tests {
     #[test]
     fn finds_the_optimum_of_small_models() {
         // a knapsack
-        let k = best(&[-5.0, -4.0, -3.0, -6.0], &[1; 4], 1.0, &[(&[2.0, 3.0, 1.0, 4.0], -INF, 6.0)], 100_000);
+        let k = best(&[-5.0, -4.0, -3.0, -6.0], &[true; 4], 1.0, &[(&[2.0, 3.0, 1.0, 4.0], -INF, 6.0)], 100_000);
         assert_eq!(k.0, -12.0);
         // an equation over general integers: 7 x + 5 y = 36 has x = 3, y = 3 only
-        let e = best(&[1.0, 1.0], &[1, 1], 10.0, &[(&[7.0, 5.0], 36.0, 36.0)], 1_000_000);
+        let e = best(&[1.0, 1.0], &[true, true], 10.0, &[(&[7.0, 5.0], 36.0, 36.0)], 1_000_000);
         assert_eq!(e.1, [3.0, 3.0]);
         // 10 units from x1 <= 8 y1 at 3 y1 + x1 or x2 <= 12 y2 at 9 y2 + 2 x2: y1 = 2
         let rows: [(&[f64], f64, f64); 3] = [
@@ -810,7 +878,7 @@ mod tests {
             (&[1.0, 0.0, -8.0, 0.0], -INF, 0.0),
             (&[0.0, 1.0, 0.0, -12.0], -INF, 0.0),
         ];
-        let f = best(&[1.0, 2.0, 3.0, 9.0], &[0, 0, 1, 1], 12.0, &rows, 1_000_000);
+        let f = best(&[1.0, 2.0, 3.0, 9.0], &[false, false, true, true], 12.0, &rows, 1_000_000);
         assert!((f.0 - 16.0).abs() < 1e-6, "{}", f.0);
     }
 
@@ -818,7 +886,7 @@ mod tests {
     fn stops_without_a_solution() {
         // x + y = 1 and x - y = 2: none
         let rows: [(&[f64], f64, f64); 2] = [(&[1.0, 1.0], 1.0, 1.0), (&[1.0, -1.0], 2.0, 2.0)];
-        let r = best(&[1.0, 1.0], &[1, 1], 5.0, &rows, 200_000);
+        let r = best(&[1.0, 1.0], &[true, true], 5.0, &rows, 200_000);
         assert_eq!((r.2.solutions, r.2.first_effort), (0, -1));
         assert!(r.2.effort >= 200_000 && r.2.min_violated > 0);
     }

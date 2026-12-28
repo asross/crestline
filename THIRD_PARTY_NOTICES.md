@@ -10,6 +10,7 @@ MIT). It also contains code ported from, or links, the components below.
 |---|---|---|
 | pdqsort (`src/mip/cuts/sort.rs`) | https://github.com/orlp/pdqsort, by Orson Peters (via HiGHS `extern/pdqsort`) | Zlib |
 | LP file reader (`src/io/lp.rs`) | HiGHS `highs/io/filereaderlp`, Copyright (c) 2020 Michael Feldmeier | MIT |
+| Local-MIP (`src/mip/local_mip.rs`) | rewritten in Rust, with changes, after popso `src/milp/heuristics/lmip.cpp`, https://github.com/gozwei/popso, Copyright 2026 Marcin Polkowski | Apache-2.0 ([copy](./LICENSE-APACHE)) |
 | PDLP (`src/pdlp`) | cuPDLP-C, https://github.com/COPT-Public/cuPDLP-C (via HiGHS `highs/pdlp/cupdlp`) | see upstream |
 
 pdqsort's licence (Zlib): Copyright (c) 2021 Orson Peters. This software is

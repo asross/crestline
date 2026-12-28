@@ -342,6 +342,8 @@ pub struct MipOptions {
     pub mip_allow_restart: bool,
     pub presolve_off: bool,
     pub run_feasibility_jump: bool,
+    pub run_local_mip: bool,
+    pub random_seed: i32,
     /// the output_flag option (the log options' flag is output_flag)
     pub output_flag_option: bool,
     pub mip_max_stall_nodes: i32,
