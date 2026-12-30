@@ -15,8 +15,12 @@ use crate::mip::cuts::ffi as cf;
 use crate::mip::cuts::path::PathSeparator;
 use crate::mip::cuts::round::{CSepaLp, Host, SepaRound, VarBound};
 use crate::mip::cuts::tableau::TableauSeparator;
+use crate::mip::lp_relaxation::scaled_optimal;
 use crate::mip::separation::{highs_rs_separation_round, highs_rs_separation_separate, CSepaFns};
 use std::ffi::c_void;
+
+/// Nodes in a row whose cuts gain nothing after which separation skips some
+const IDLE_NODES: i32 = 8;
 
 /// HighsSeparation
 pub struct SepaS {
@@ -28,6 +32,11 @@ pub struct SepaS {
     num_calls: [i32; 3],
     num_cuts_found: [i32; 3],
     cutset: CutSet,
+    /// Nodes in a row whose cuts gained nothing, how many nodes to skip
+    /// then, and how many of these are left
+    idle: i32,
+    skip: i32,
+    skips_left: i32,
 }
 
 // SAFETY: used by its worker's task
@@ -62,6 +71,9 @@ impl SepaS {
             num_calls: [0; 3],
             num_cuts_found: [0; 3],
             cutset: CutSet::default(),
+            idle: 0,
+            skip: 0,
+            skips_left: 0,
         })
     }
 
@@ -88,12 +100,44 @@ impl SepaS {
         }
     }
 
-    /// separate(propdomain)
+    /// separate(propdomain). Crestline: not at every node while it does not
+    /// raise the nodes' bounds (mip_node_cut_max_skip); on small models with
+    /// large trees it takes half of the time
     pub fn separate(&mut self, propdomain: &mut DomS) {
+        // SAFETY: the live worker and LP
+        let (w, lp) = unsafe { (&*self.worker, &*self.lp) };
+        let max_skip = lp.ms().opts.mip_node_cut_max_skip;
+        let counts = max_skip > 0 && scaled_optimal(lp.status()) && !lp.frac().is_empty();
+        if counts && self.skips_left > 0 {
+            self.skips_left -= 1;
+            lp.perform_aging(true);
+            return;
+        }
+        let (before, limit) = (lp.objective(), w.st().upper_limit);
         let ctx = SepaCtx { sepa: self, propdomain };
         let f = self.fns(&ctx);
         // SAFETY: as separation_round
-        unsafe { highs_rs_separation_separate(&f, &ctx as *const SepaCtx as *mut c_void, (*self.lp).rs_ptr()) }
+        unsafe { highs_rs_separation_separate(&f, &ctx as *const SepaCtx as *mut c_void, lp.rs_ptr()) }
+
+        if !counts {
+            return;
+        }
+        // the share of the gap to the cutoff that the cuts closed
+        let closed = if w.get_global_domain().infeasible || !scaled_optimal(lp.status()) {
+            1.0
+        } else {
+            let gap = if limit < f64::INFINITY { limit - before } else { 1e-3 * before.abs().max(1.0) };
+            (lp.objective() - before) / gap.max(1e-9)
+        };
+        if closed >= 1e-2 {
+            (self.idle, self.skip) = (0, 0);
+        } else if closed < 1e-3 {
+            self.idle += 1;
+            if self.idle >= IDLE_NODES {
+                self.skip = (2 * self.skip).clamp(2, max_skip.max(2));
+                self.skips_left = self.skip;
+            }
+        }
     }
 
     /// The separators' runs on a transformed LP (HighsSeparator::run each)

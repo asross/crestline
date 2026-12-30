@@ -1031,6 +1031,17 @@ pub const RECORDS: &[Meta] = &[
         str_default: "",
     },
     Meta {
+        type_: INT,
+        advanced: false,
+        name: "mip_node_cut_max_skip",
+        description: "While cut separation at nodes does not raise their bounds, it skips 2, 4, .. up to this many nodes at a time (0: never)",
+        bool_default: false,
+        // (the C++ app never skips)
+        int: (0, if cfg!(feature = "highs_dual_proofs") { 0 } else { 64 }, 2147483647),
+        dbl: (0.0, 0.0, 0.0),
+        str_default: "",
+    },
+    Meta {
         type_: DOUBLE,
         advanced: false,
         name: "mip_rel_gap",
