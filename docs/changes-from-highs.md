@@ -1,6 +1,6 @@
 # HiGHS bugs, and what Crestline changes
 
-Crestline is a port of HiGHS 1.15.1. This page sums up, as of 2026-12-24
+Crestline is a port of HiGHS 1.15.1. This page sums up, as of 2026-12-25
 (Crestline 0.1.8), the HiGHS bugs we found, the bugs HiGHS has fixed since
 1.15.1 and Crestline with it, and what Crestline does differently. "HiGHS
 today" is its `latest` branch at 84acc16 (2026-12-23, after 1.16.1). The
@@ -86,6 +86,19 @@ needed them:
 - since before 0.1.8: [#3223](https://github.com/ERGO-Code/HiGHS/pull/3223) (dual proofs), [#3234](https://github.com/ERGO-Code/HiGHS/pull/3234) and [#3468](https://github.com/ERGO-Code/HiGHS/pull/3468)
   (`strengthenInequalities`) and [#3182](https://github.com/ERGO-Code/HiGHS/pull/3182) (a symmetry crash).
 
+Fixed after 0.1.8: the active-set QP solver's search direction (a wrong
+sign, a stale sparsity pattern) and its factor
+([#3322](https://github.com/ERGO-Code/HiGHS/pull/3322)); the QP of
+[#2894](https://github.com/ERGO-Code/HiGHS/issues/2894) ended in "Solve
+error" for 23.633.
+
+The fixes cost no speed that we can measure: against 0.1.7, MIPLIB at 300 s
+gives 93 = 93 solved on one thread (x86-64, time 0.985 [0.967, 1.002]) and
+98 = 98 on four (arm64, 1.009 [0.991, 1.029]), and the ten hardest models of
+the private suite, eight seeds each on two threads, take 1.006
+[0.997, 1.015] / 1.006 [0.996, 1.016] of the time to a 1% gap
+(arm64 / x86-64; runs 51659595838, 51659599175, 51658003806).
+
 The feature `highs_dual_proofs` restores 1.15.1's code for the CI oracle.
 What HiGHS has added since 1.15.1 to solve models faster is not here.
 
@@ -115,6 +128,12 @@ otherwise.
 | Root LPs of 10,000 rows or more switch to Devex pricing when steepest edge gets dense; sparse solves use a bitmap | `mip_root_lp_devex_density` (0.7) | 0.882 / 0.915 on one thread, 0.929 / 0.939 on two |
 | LPs of MIPs of 10,000 rows or more are solved unscaled | `mip_lp_scaling` (off) | root LP instructions 0.82; 0.91 on 60 MIPLIB relaxations |
 | Packing orbitopes are handled from the root on, in a fixed row order | `mip_symmetry_static_orbitopes` (on) | MIPLIB at 300 s: 91 to 93 / 92 to 93 solved |
+
+**Infeasible LPs.** HiGHS drops a proof of infeasibility if rounding leaves
+more than 1e-9 on the columns without a bound, however large the proof's
+margin is, and can then end in "Unknown" (its latest branch does on `vol1`
+with presolve off). Crestline keeps the proof if these columns would have to
+be beyond 1e12 to close the margin.
 
 **Time limits.** They also stop feasibility jump, sub-MIPs at any depth,
 the LNS threads and the long loops of presolve.
