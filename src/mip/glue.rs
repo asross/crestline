@@ -63,6 +63,7 @@ pub mod source {
     pub const EVALUATE_NODE: i32 = 11;
     pub const UNBOUNDED: i32 = 12;
     pub const ZI_ROUND: i32 = 15;
+    pub const LOCAL_MIP: i32 = 21;
 }
 
 /// The handles of a heuristic's HighsSearch (with its own copy of the
@@ -341,6 +342,9 @@ pub struct MipOptions {
     pub mip_allow_restart: bool,
     pub presolve_off: bool,
     pub run_feasibility_jump: bool,
+    pub run_local_mip: bool,
+    pub mip_concurrent_helper: bool,
+    pub random_seed: i32,
     /// the output_flag option (the log options' flag is output_flag)
     pub output_flag_option: bool,
     pub mip_max_stall_nodes: i32,

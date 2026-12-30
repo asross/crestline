@@ -18,7 +18,7 @@
 
 use super::clique::CliqueTable;
 use super::cutpool::CutPool;
-use super::domain::{term_is_zero, DomChg, HIGHS_1_15, LOWER, UPPER};
+use super::domain::{product, term_is_zero, DomChg, HIGHS_1_15, LOWER, UPPER};
 use super::pseudocost::Pseudocost;
 use super::search::FracInt;
 use crate::util::cdouble::CDouble;
@@ -955,10 +955,13 @@ impl LpRelax {
                 let (inds, vals) = m.row(&self.rows[r as usize]);
                 let w = ep(r);
                 for (&j, &v) in inds.iter().zip(vals) {
-                    self.row_ap.add_f64(j, w * v);
+                    self.row_ap.add(j, product(w, v));
                 }
             }
-            self.row_ap.cleanup(|_, v| v.abs() <= eps);
+            self.row_ap.cleanup(|c, v| {
+                v.abs() <= eps
+                    && (HIGHS_1_15 || term_is_zero(v, lp.col_lower[c as usize], lp.col_upper[c as usize], eps))
+            });
             for &c in &self.row_ap.nonzeroinds {
                 if c == var {
                     continue;
@@ -996,11 +999,11 @@ impl LpRelax {
                     let u = lp.row_upper[ru];
                     let val = sign * ep(r);
                     if u == l || val > eps {
-                        rhs += val * u;
+                        rhs += product(val, u);
                     } else if val < -eps {
-                        rhs += val * l;
+                        rhs += product(val, l);
                     } else {
-                        rhs += val * lp.row_value[ru];
+                        rhs += product(val, lp.row_value[ru]);
                     }
                 }
                 let nz = &self.row_ap.nonzeroinds;
@@ -1067,21 +1070,13 @@ impl LpRelax {
         for i in 0..lp.v.num_row as usize {
             if row_dual[i] > 0.0 {
                 if lp.row_lower[i] != -INF {
-                    if HIGHS_1_15 {
-                        upper -= row_dual[i] * lp.row_lower[i];
-                    } else {
-                        upper -= CDouble::from(row_dual[i]) * lp.row_lower[i];
-                    }
+                    upper -= product(row_dual[i], lp.row_lower[i]);
                 } else {
                     row_dual[i] = 0.0;
                 }
             } else if row_dual[i] < 0.0 {
                 if lp.row_upper[i] != INF {
-                    if HIGHS_1_15 {
-                        upper -= row_dual[i] * lp.row_upper[i];
-                    } else {
-                        upper -= CDouble::from(row_dual[i]) * lp.row_upper[i];
-                    }
+                    upper -= product(row_dual[i], lp.row_upper[i]);
                 } else {
                     row_dual[i] = 0.0;
                 }
@@ -1097,11 +1092,7 @@ impl LpRelax {
                 if rd == 0.0 {
                     continue;
                 }
-                if HIGHS_1_15 {
-                    sum -= lp.a_value[j] * rd;
-                } else {
-                    sum -= CDouble::from(lp.a_value[j]) * rd;
-                }
+                sum -= product(lp.a_value[j], rd);
             }
             let val = sum.to_f64();
             // HiGHS 1.15.1 dropped any entry below epsilon, strengthening the
@@ -1182,28 +1173,16 @@ impl LpRelax {
                 if lp.row_upper[ru] == INF {
                     continue;
                 }
-                if HIGHS_1_15 {
-                    upper += weight * lp.row_upper[ru];
-                } else {
-                    upper += CDouble::from(weight) * lp.row_upper[ru];
-                }
+                upper += product(weight, lp.row_upper[ru]);
             } else {
                 if lp.row_lower[ru] == -INF {
                     continue;
                 }
-                if HIGHS_1_15 {
-                    upper += weight * lp.row_lower[ru];
-                } else {
-                    upper += CDouble::from(weight) * lp.row_lower[ru];
-                }
+                upper += product(weight, lp.row_lower[ru]);
             }
             let (inds, vals) = m.row(row);
             for (&j, &v) in inds.iter().zip(vals) {
-                if HIGHS_1_15 {
-                    self.row_ap.add_f64(j, weight * v);
-                } else {
-                    self.row_ap.add(j, CDouble::from(weight) * v);
-                }
+                self.row_ap.add(j, product(weight, v));
             }
         }
         let (glb, gub) = (m.glb, m.gub);

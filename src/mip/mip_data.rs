@@ -276,7 +276,7 @@ fn fractionality(x: f64) -> f64 {
 
 /// solutionSourceToString
 pub fn solution_source_to_string(source: i32, code: bool) -> &'static str {
-    const T: [(&str, &str); 21] = [
+    const T: [(&str, &str); 22] = [
         ("B", "Branching"),
         ("C", "Central rounding"),
         ("F", "Feasibility pump"),
@@ -298,6 +298,7 @@ pub fn solution_source_to_string(source: i32, code: bool) -> &'static str {
         ("u", "Trivial upper"),
         ("z", "Trivial zero"),
         (" ", ""),
+        ("M", "Local-MIP"),
     ];
     if source == src::NONE {
         return if code { " " } else { "None" };
@@ -539,6 +540,11 @@ impl MipData {
         false
     }
 
+    /// Graph LNS is for a loose target gap
+    pub fn graph_lns_on(&self) -> bool {
+        self.opts.run_graph_lns && self.opts.mip_rel_gap >= 1e-3
+    }
+
     /// moreHeuristicsAllowed
     pub fn more_heuristics_allowed(&self) -> bool {
         let sc = self.sc();
@@ -618,6 +624,9 @@ impl MipData {
                 ss.push_str(solution_source_to_string(k, true));
                 ss.push_str(" => ");
                 ss.push_str(solution_source_to_string(k, false));
+            }
+            if line == to_line - 1 && self.opts.run_local_mip {
+                ss.push_str("; M => Local-MIP");
             }
             crate::log_user!(self.log, LogType::Info, "%s%s\n", &ss, if line < to_line - 1 { ";" } else { "" });
         }

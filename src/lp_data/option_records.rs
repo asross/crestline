@@ -803,6 +803,17 @@ pub const RECORDS: &[Meta] = &[
     Meta {
         type_: BOOL,
         advanced: false,
+        name: "mip_heuristic_run_local_mip",
+        description: "Use Local-MIP, a local search without LPs, before the root LP; with graph LNS on (mip_rel_gap of at least 0.001), after it and only if there is no solution yet",
+        // (the C++ app has none)
+        bool_default: !cfg!(feature = "highs_dual_proofs"),
+        int: (0, 0, 0),
+        dbl: (0.0, 0.0, 0.0),
+        str_default: "",
+    },
+    Meta {
+        type_: BOOL,
+        advanced: false,
         name: "mip_heuristic_run_rins",
         description: "Use the RINS heuristic",
         bool_default: true,

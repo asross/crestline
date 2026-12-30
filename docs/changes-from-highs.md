@@ -13,7 +13,7 @@ Still in HiGHS today, worst first. The causes are in
 
 | bug | what goes wrong | shown by | Crestline |
 |---|---|---|---|
-| A bound derived through a tiny coefficient is rounded with the column's tolerance, not the row's (`HighsDomain::adjustedUb`/`adjustedLb`, `HPresolve::updateColImpliedBounds`, `doubletonEq`) | Default options call a feasible model infeasible, or return a wrong optimum | One row: minimize y with `1e-8 x + 51.8 y + 54.9 z = 469.30000009`, all three integers in 0..9. (9, 8, 1) satisfies it exactly; HiGHS says infeasible, SCIP says 8 | **has it too** |
+| A bound derived through a tiny coefficient is rounded with the column's tolerance, not the row's (`HighsDomain::adjustedUb`/`adjustedLb`, `HPresolve::updateColImpliedBounds`, `doubletonEq`) | Default options call a feasible model infeasible, or return a wrong optimum | One row: minimize y with `1e-8 x + 51.8 y + 54.9 z = 469.30000009`, all three integers in 0..9. (9, 8, 1) satisfies it exactly; HiGHS says infeasible, SCIP says 8 | fixed for bounds of integer columns that a row's rounding errors move |
 | A coefficient within 1e-9 of an integer counts as an integer, whatever it is multiplied by (`rowCoefficientsIntegral`, `doubletonEq`, `runSetup`) | Same | `tests/row_rounding.rs`: 4 of 5 two-column models wrong (8194 for 8192, three "infeasible") | fixed |
 | `simplex_dualize_strategy = 1` (off by default) keeps the edge weights of the dualized LP | No answer | `vol1` with presolve off ends with status "Not Set" | fixed |
 | Feasibility jump checks no time limit and no interrupt | A solve can overrun its limit before the root LP | reading the code | fixed |
@@ -84,14 +84,26 @@ needed them:
 - since before 0.1.8: [#3223](https://github.com/ERGO-Code/HiGHS/pull/3223) (dual proofs), [#3234](https://github.com/ERGO-Code/HiGHS/pull/3234) and [#3468](https://github.com/ERGO-Code/HiGHS/pull/3468)
   (`strengthenInequalities`) and [#3182](https://github.com/ERGO-Code/HiGHS/pull/3182) (a symmetry crash).
 
-Fixed after 0.1.8: the active-set QP solver's search direction (a wrong
-sign, a stale sparsity pattern) and its factor
-([#3322](https://github.com/ERGO-Code/HiGHS/pull/3322)); the QP of
-[#2894](https://github.com/ERGO-Code/HiGHS/issues/2894) ended in "Solve
-error" for 23.633. And columns are fixed at their value in the analytic
-center only if IPX could centre it
-([#3456](https://github.com/ERGO-Code/HiGHS/pull/3456); `3451.mps` in the
-tests): with HiGHS's newer presolve that gave a wrong answer.
+Fixed after 0.1.8:
+
+- the active-set QP solver's search direction (a wrong sign, a stale
+  sparsity pattern) and its factor
+  ([#3322](https://github.com/ERGO-Code/HiGHS/pull/3322)); the QP of
+  [#2894](https://github.com/ERGO-Code/HiGHS/issues/2894) ended in "Solve
+  error" for 23.633;
+- columns are fixed at their value in the analytic center only if IPX
+  could centre it ([#3456](https://github.com/ERGO-Code/HiGHS/pull/3456);
+  `3451.mps` in the tests): with HiGHS's newer presolve that gave a wrong
+  answer;
+- the sums that make a cut, whose products were rounded before they were
+  added: where big coefficients cancel, that error stays in the cut, times
+  column values of up to 28,547 on traininstance6. A cut there was off by
+  5e-6, the next step took this for a proof that a binary is 0, and one
+  branch of Crestline ended "optimal" at 28730 for 28290. HiGHS made these
+  products exact while it reworked the code
+  ([#3473](https://github.com/ERGO-Code/HiGHS/pull/3473)); Crestline's are
+  now exact also where rows are added up (`HighsLpAggregator::addRow`,
+  `computeBasicDegenerateDuals`), which HiGHS still rounds.
 
 The fixes cost no speed that we can measure: against 0.1.7, MIPLIB at 300 s
 gives 93 = 93 solved on one thread (x86-64, time 0.985 [0.967, 1.002]) and
@@ -122,6 +134,7 @@ otherwise.
 | It gives up a neighbourhood that stalls, and HiGHS's root heuristics are skipped when the gap is nearly closed | `mip_graph_lns_stall_nodes` (100), `mip_heuristic_min_gap_ratio` (1.1) | 0.923 on one thread, 0.910 / 0.915 on two |
 | More deep searches while they pay | `mip_graph_lns_deep_rounds` (on) | 0.947 on one thread, 0.993 / 0.989 on two |
 | A second way to dive when some decisions share no row with others | `mip_graph_lns_second_dive` (on) | solves models the first way misses |
+| Local-MIP, a local search without LPs, before the root LP | `mip_heuristic_run_local_mip` (on) | MIPLIB at 300 s: 92 to 97 solved on one thread, 97 to 100 on four; good solutions sooner (primal integral 0.62 [0.53, 0.71]), a solution on 216 of 240 models instead of 204. The other threads, idle until the root LP is solved, search from other seeds: primal integral 0.89 [0.84, 0.94] at 60 s on four |
 | A second thread races IPX against the simplex at the root, then runs graph LNS beside the search | `mip_concurrent_helper` (on) | 1.57 / 1.58 times as fast as one thread |
 | From three threads: more LNS threads (up to the physical cores) and a parallel tree search | `threads`, `parallel` | 0.879 / 1.013 at four threads; 4 more MIPLIB models solved |
 | Reproducible two-thread runs | `mip_deterministic` (off) | slower |

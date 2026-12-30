@@ -29,7 +29,7 @@ jobs:
           export RUSTFLAGS="-C llvm-args=-unroll-runtime=false -C target-feature=+crt-static ${{ matrix.cpu }}"
           cargo build --release --bin crest --target ${{ matrix.target }}
           d=crest-v$v-${{ matrix.target }}
-          mkdir $d && cp target/${{ matrix.target }}/release/crest LICENSE THIRD_PARTY_NOTICES.md README.md $d/
+          mkdir $d && cp target/${{ matrix.target }}/release/crest LICENSE LICENSE-APACHE THIRD_PARTY_NOTICES.md README.md $d/
           ldd $d/crest 2>&1 | grep -q 'not a dynamic executable' && $d/crest --version
           tar czf $d.tar.gz $d && sha256sum $d.tar.gz > $d.tar.gz.sha256
       - uses: actions/upload-artifact@v4
