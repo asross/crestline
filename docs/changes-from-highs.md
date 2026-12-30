@@ -84,19 +84,26 @@ needed them:
 - since before 0.1.8: [#3223](https://github.com/ERGO-Code/HiGHS/pull/3223) (dual proofs), [#3234](https://github.com/ERGO-Code/HiGHS/pull/3234) and [#3468](https://github.com/ERGO-Code/HiGHS/pull/3468)
   (`strengthenInequalities`) and [#3182](https://github.com/ERGO-Code/HiGHS/pull/3182) (a symmetry crash).
 
-Fixed after 0.1.8: the active-set QP solver's search direction (a wrong
-sign, a stale sparsity pattern) and its factor
-([#3322](https://github.com/ERGO-Code/HiGHS/pull/3322)); the QP of
-[#2894](https://github.com/ERGO-Code/HiGHS/issues/2894) ended in "Solve
-error" for 23.633. And the sums that make a cut, whose products were
-rounded before they were added: where big coefficients cancel, that error
-stays in the cut, times column values of up to 28,547 on traininstance6. A
-cut there was off by 5e-6, the next step took this for a proof that a
-binary is 0, and one branch of Crestline ended "optimal" at 28730 for
-28290. HiGHS made these products exact while it reworked the code
-([#3473](https://github.com/ERGO-Code/HiGHS/pull/3473)); Crestline's are
-now exact also where rows are added up (`HighsLpAggregator::addRow`,
-`computeBasicDegenerateDuals`), which HiGHS still rounds.
+Fixed after 0.1.8:
+
+- the active-set QP solver's search direction (a wrong sign, a stale
+  sparsity pattern) and its factor
+  ([#3322](https://github.com/ERGO-Code/HiGHS/pull/3322)); the QP of
+  [#2894](https://github.com/ERGO-Code/HiGHS/issues/2894) ended in "Solve
+  error" for 23.633;
+- columns are fixed at their value in the analytic center only if IPX
+  could centre it ([#3456](https://github.com/ERGO-Code/HiGHS/pull/3456);
+  `3451.mps` in the tests): with HiGHS's newer presolve that gave a wrong
+  answer;
+- the sums that make a cut, whose products were rounded before they were
+  added: where big coefficients cancel, that error stays in the cut, times
+  column values of up to 28,547 on traininstance6. A cut there was off by
+  5e-6, the next step took this for a proof that a binary is 0, and one
+  branch of Crestline ended "optimal" at 28730 for 28290. HiGHS made these
+  products exact while it reworked the code
+  ([#3473](https://github.com/ERGO-Code/HiGHS/pull/3473)); Crestline's are
+  now exact also where rows are added up (`HighsLpAggregator::addRow`,
+  `computeBasicDegenerateDuals`), which HiGHS still rounds.
 
 The fixes cost no speed that we can measure: against 0.1.7, MIPLIB at 300 s
 gives 93 = 93 solved on one thread (x86-64, time 0.985 [0.967, 1.002]) and

@@ -14,7 +14,7 @@
 use super::basis::{ipx_basic_solution_to_highs_basic_solution, ipx_solution_to_highs_solution, COut, IpxSolution};
 use super::ffi::CLp;
 use super::run::{MS_INFEASIBLE, MS_INTERRUPT, MS_ITERATION_LIMIT, MS_OPTIMAL, MS_SOLVE_ERROR, MS_TIME_LIMIT, MS_UNBOUNDED_OR_INFEASIBLE, MS_UNKNOWN};
-use super::solution::Info;
+use super::solution::{Info, CENTRING_STATUS_FAILED, CENTRING_STATUS_NONE, CENTRING_STATUS_SUCCESS};
 use super::solve::reset_model_status_and_info;
 use super::{Log, LogType, Status, INF};
 use crate::ipx::{self, Hooks, LpSolver, Parameters};
@@ -586,6 +586,13 @@ pub unsafe fn solve_lp_ipx(h: &CIpxHost) -> i32 {
     }
     info.ipm_iteration_count += ii.iter;
     info.crossover_iteration_count += ii.updates_crossover;
+    info.centring_status = if ii.centring_tried == 0 {
+        CENTRING_STATUS_NONE
+    } else if ii.centring_success != 0 {
+        CENTRING_STATUS_SUCCESS
+    } else {
+        CENTRING_STATUS_FAILED
+    };
 
     if solve_status != SOLVED && report_solve_status(log, solve_status, ii.errflag) == Status::Error {
         *model_status = MS_SOLVE_ERROR;
