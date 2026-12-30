@@ -32,6 +32,7 @@
 //! rarely, the handling of a rank deficient initial basis and the debug
 //! check of a rank deficient INVERT.
 
+use crate::lp_data::lp::Stamp;
 use crate::util::fma::ClangFma;
 
 use std::cell::Cell;
@@ -186,6 +187,9 @@ pub struct CHekk {
     pub dual_values_scaled: Shared<bool>,
     pub dual_values_basis_hash: Shared<u64>,
     pub dual_values_cost_hash: Shared<u64>,
+    /// The LP's stamp, and the last cost_hash with the stamp it was for
+    pub lp_stamp: Stamp,
+    pub cost_hash: Shared<(Stamp, u64)>,
     pub fresh_unperturbed_dual: Shared<bool>,
     pub fresh_dual: Shared<bool>,
     pub fresh_primal: Shared<bool>,
@@ -551,8 +555,18 @@ fn max_abs(values: &[f64]) -> f64 {
 
 // ---- HEkk methods on the view ----
 
-/// HEkk::costHash
-pub fn cost_hash(e: &EkkView) -> u64 {
+/// HEkk::costHash (kept while the LP's stamp says that it is the same)
+fn cost_hash(e: &EkkView, x: &CHekk) -> u64 {
+    let (stamp, hash) = x.cost_hash.get();
+    if x.lp_stamp.matches(stamp) {
+        return hash;
+    }
+    let hash = hash_costs(e);
+    x.cost_hash.set((x.lp_stamp, hash));
+    hash
+}
+
+fn hash_costs(e: &EkkView) -> u64 {
     // SAFETY: the bytes of the costs
     let bytes = unsafe {
         std::slice::from_raw_parts(e.col_cost.as_ptr() as *const u8, std::mem::size_of_val(e.col_cost))
@@ -566,7 +580,7 @@ pub fn record_dual_values(e: &EkkView, x: &CHekk) {
     x.dual_values_valid.set(true);
     x.dual_values_scaled.set(x.lp_is_scaled);
     x.dual_values_basis_hash.set(*e.basis_hash);
-    x.dual_values_cost_hash.set(cost_hash(e));
+    x.dual_values_cost_hash.set(cost_hash(e, x));
 }
 
 /// HEkk::computeDual with scratch vectors
@@ -1836,15 +1850,13 @@ fn initialise_for_solve(e: &mut EkkView, x: &CHekk) {
     if !(x.dual_values_valid.get()
         && x.dual_values_scaled.get() == x.lp_is_scaled
         && x.dual_values_basis_hash.get() == *e.basis_hash
-        && x.dual_values_cost_hash.get() == cost_hash(e))
+        && x.dual_values_cost_hash.get() == cost_hash(e, x))
     {
         compute_dual(e, x);
     }
     x.fresh_primal.set(true);
     x.fresh_unperturbed_dual.set(true);
     compute_simplex_infeasible(e);
-    compute_dual_objective_value(e, PHASE_2);
-    compute_primal_objective_value(e);
     e.status.initialised_for_solve = true;
     let primal_feasible = *e.num_primal_infeasibilities == 0;
     let dual_feasible = *e.num_dual_infeasibilities == 0;
@@ -1854,7 +1866,15 @@ fn initialise_for_solve(e: &mut EkkView, x: &CHekk) {
     x.model_status.set(MS_NOTSET);
     if primal_feasible && dual_feasible {
         x.model_status.set(MS_OPTIMAL);
+        compute_objective_values(e);
     }
+}
+
+/// The objective values at the start of a solve. The dual simplex computes
+/// its own before they are used
+fn compute_objective_values(e: &mut EkkView) {
+    compute_dual_objective_value(e, PHASE_2);
+    compute_primal_objective_value(e);
 }
 
 /// HEkk::chooseSimplexStrategyThreads
@@ -2007,6 +2027,7 @@ pub fn solve(x: &CHekk, force_phase2: bool) -> i32 {
         algorithm_name = "primal";
         report_simplex_phase_iterations(&e, x, true);
         x.user(LOG_INFO, "Using primal simplex solver\n");
+        compute_objective_values(&mut e);
         let call_status = primal_solve(x, force_phase2);
         return_status = interpret_call_status(x, call_status, return_status, "HEkkPrimal::solve");
     } else {
