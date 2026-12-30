@@ -25,7 +25,7 @@
 //! `rhs -= val * bound` when extracting cliques from rows.
 
 use crate::mip::cuts::sort::{partition, pdqsort, pdqsort_branchless};
-use crate::mip::domain::{max2, HIGHS_1_15};
+use crate::mip::domain::{max2, product, HIGHS_1_15};
 use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
 use crate::util::hash::Pod;
@@ -2090,20 +2090,12 @@ impl Ctx {
                 if dom.lower(inds[i]) == -INF {
                     return;
                 }
-                if HIGHS_1_15 {
-                    minact += vals[i] * dom.lower(inds[i]);
-                } else {
-                    minact += vals[i] * CDouble::from(dom.lower(inds[i]));
-                }
+                minact += product(vals[i], dom.lower(inds[i]));
             } else {
                 if dom.upper(inds[i]) == INF {
                     return;
                 }
-                if HIGHS_1_15 {
-                    minact += vals[i] * dom.upper(inds[i]);
-                } else {
-                    minact += vals[i] * CDouble::from(dom.upper(inds[i]));
-                }
+                minact += product(vals[i], dom.upper(inds[i]));
             }
         }
         if rhs - minact < 0.0 {

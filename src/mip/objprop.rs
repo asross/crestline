@@ -8,7 +8,7 @@
 //! here and owned by the C++ ObjectivePropagation shell.
 
 use super::domain::{bound_range, max2, Bounds, CBounds, CDomain, CSlice, Ctx, Dom, DomChg, StdVec, LOWER};
-use super::domain::{Reason, HIGHS_1_15, INF, REASON_OBJECTIVE, UPPER};
+use super::domain::{product, rounded_size, Reason, INF, REASON_OBJECTIVE, UPPER};
 use crate::ffi::sl;
 use crate::util::cdouble::CDouble;
 
@@ -781,11 +781,7 @@ impl<'a> Dom<'a> {
                     largest = max2(largest, -cost[cu]);
                 }
             }
-            if HIGHS_1_15 {
-                tmp_rhs += largest * clique[i].rhs as f64;
-            } else {
-                tmp_rhs += CDouble::from(largest) * clique[i].rhs as f64;
-            }
+            tmp_rhs += product(largest, clique[i].rhs as f64);
             if clique[i].multiplier != largest {
                 clique[i].multiplier = largest;
                 for j in start..end {
@@ -838,7 +834,7 @@ impl Ctx {
     /// (see propagate_row_impl)
     fn objective_rounding(&mut self, cost: f64) -> f64 {
         let d = self.dom();
-        let size = d.upper_limit.abs() + d.obj().objective_lower.to_f64().abs();
+        let size = rounded_size(1.0, d.upper_limit) + rounded_size(1.0, d.obj().objective_lower.to_f64());
         super::domain::ROUNDING * size / cost.abs()
     }
 
@@ -987,11 +983,7 @@ impl Ctx {
                         if d.obj_bound_hopeless(col, upper, capacity.to_f64(), b, cost) {
                             continue;
                         }
-                        let val = if HIGHS_1_15 {
-                            (capacity + b * cost) / cost
-                        } else {
-                            (capacity + CDouble::from(b) * cost) / cost
-                        };
+                        let val = (capacity + product(b, cost)) / cost;
                         (col, if upper { UPPER } else { LOWER }, val, cost)
                     };
                     let rounding = self.objective_rounding(cost);
