@@ -2,6 +2,7 @@
 //! simple and variable bounds, complementation of integers), and
 //! HighsLpAggregator, on a [`SepaRound`].
 
+use super::product;
 use super::round::*;
 use crate::mip::domain::{term_is_zero, HIGHS_1_15};
 use crate::util::cdouble::CDouble;
@@ -105,7 +106,7 @@ impl SepaRound {
             }
 
             if ub - lb < small {
-                tmp_rhs -= lb.min_cpp(ub) * vals[i];
+                tmp_rhs -= product(lb.min_cpp(ub), vals[i]);
                 remove!();
                 continue;
             }
@@ -209,7 +210,7 @@ impl SepaRound {
             match bt {
                 K_SIMPLE_LB => {
                     if v > 0.0 {
-                        tmp_rhs -= lb * v;
+                        tmp_rhs -= product(lb, v);
                         self.cols[col].bound_type = old_bound_type;
                         remove!();
                         continue;
@@ -217,7 +218,7 @@ impl SepaRound {
                 }
                 K_SIMPLE_UB => {
                     if v < 0.0 {
-                        tmp_rhs -= ub * v;
+                        tmp_rhs -= product(ub, v);
                         self.cols[col].bound_type = old_bound_type;
                         remove!();
                         continue;
@@ -225,8 +226,8 @@ impl SepaRound {
                 }
                 K_VARIABLE_LB => {
                     let vb = self.vlb[col];
-                    tmp_rhs -= vb.constant * v;
-                    self.vectorsum.add(d.vlb_col, v * vb.coef);
+                    tmp_rhs -= product(vb.constant, v);
+                    self.vectorsum.add(d.vlb_col, product(v, vb.coef));
                     if v > 0.0 {
                         self.cols[col].bound_type = old_bound_type;
                         remove!();
@@ -235,8 +236,8 @@ impl SepaRound {
                 }
                 _ => {
                     let vb = self.vub[col];
-                    tmp_rhs -= vb.constant * v;
-                    self.vectorsum.add(d.vub_col, v * vb.coef);
+                    tmp_rhs -= product(vb.constant, v);
+                    self.vectorsum.add(d.vub_col, product(v, vb.coef));
                     vals[i] = -v;
                     if vals[i] > 0.0 {
                         self.cols[col].bound_type = old_bound_type;
@@ -318,11 +319,11 @@ impl SepaRound {
             let d = &self.cols[col];
             match d.bound_type {
                 K_SIMPLE_LB => {
-                    tmp_rhs -= lb * vals[j];
+                    tmp_rhs -= product(lb, vals[j]);
                     solval[j] = d.lb_dist;
                 }
                 K_SIMPLE_UB => {
-                    tmp_rhs -= ub * vals[j];
+                    tmp_rhs -= product(ub, vals[j]);
                     vals[j] = -vals[j];
                     solval[j] = d.ub_dist;
                 }
@@ -351,42 +352,42 @@ impl SepaRound {
             match d.bound_type {
                 K_VARIABLE_LB => {
                     let vb = self.vlb[col];
-                    tmp_rhs += vb.constant * vals[i];
-                    self.vectorsum.add(d.vlb_col, -vals[i] * vb.coef);
+                    tmp_rhs += product(vb.constant, vals[i]);
+                    self.vectorsum.add(d.vlb_col, product(-vals[i], vb.coef));
                     self.vectorsum.add(col as i32, vals[i]);
                 }
                 K_VARIABLE_UB => {
                     let vb = self.vub[col];
-                    tmp_rhs -= vb.constant * vals[i];
-                    self.vectorsum.add(d.vub_col, vals[i] * vb.coef);
+                    tmp_rhs -= product(vb.constant, vals[i]);
+                    self.vectorsum.add(d.vub_col, product(vals[i], vb.coef));
                     self.vectorsum.add(col as i32, -vals[i]);
                 }
                 K_SIMPLE_LB => {
                     if col < num_col {
-                        tmp_rhs += vals[i] * self.col_lower.at(col);
+                        tmp_rhs += product(vals[i], self.col_lower.at(col));
                         self.vectorsum.add(col as i32, vals[i]);
                     } else {
                         let row = col - num_col;
-                        tmp_rhs += vals[i] * self.slack_bounds(row).0;
+                        tmp_rhs += product(vals[i], self.slack_bounds(row).0);
                         let v = vals[i];
                         let (s, e) = (self.ar_start[row], self.ar_start[row + 1]);
                         for k in s..e {
-                            self.vectorsum.add(self.ar_index[k], v * self.ar_value[k]);
+                            self.vectorsum.add(self.ar_index[k], product(v, self.ar_value[k]));
                         }
                     }
                 }
                 _ => {
                     if col < num_col {
-                        tmp_rhs -= vals[i] * self.col_upper.at(col);
+                        tmp_rhs -= product(vals[i], self.col_upper.at(col));
                         self.vectorsum.add(col as i32, -vals[i]);
                     } else {
                         let row = col - num_col;
-                        tmp_rhs -= vals[i] * self.slack_bounds(row).1;
+                        tmp_rhs -= product(vals[i], self.slack_bounds(row).1);
                         vals[i] = -vals[i];
                         let v = vals[i];
                         let (s, e) = (self.ar_start[row], self.ar_start[row + 1]);
                         for k in s..e {
-                            self.vectorsum.add(self.ar_index[k], v * self.ar_value[k]);
+                            self.vectorsum.add(self.ar_index[k], product(v, self.ar_value[k]));
                         }
                     }
                 }
@@ -415,14 +416,14 @@ impl SepaRound {
                         if lb == -K_HIGHS_INF {
                             abort = true;
                         } else {
-                            tmp_rhs -= val * lb;
+                            tmp_rhs -= product(val, lb);
                         }
                     } else {
                         let ub = upper.at(col as usize);
                         if ub == K_HIGHS_INF {
                             abort = true;
                         } else {
-                            tmp_rhs -= val * ub;
+                            tmp_rhs -= product(val, ub);
                         }
                     }
                     return true;
@@ -451,9 +452,8 @@ impl SepaRound {
     /// HighsLpAggregator::addRow
     pub fn aggr_add_row(&mut self, row: usize, weight: f64) {
         let (s, e) = (self.ar_start[row], self.ar_start[row + 1]);
-        // add(HighsInt, double) as in the C++ (a CDouble += double)
         for (&j, &v) in self.ar_index[s..e].iter().zip(&self.ar_value[s..e]) {
-            self.aggr.add_f64(j, weight * v);
+            self.aggr.add(j, product(weight, v));
         }
         self.aggr.add_f64((self.num_col + row) as i32, -weight);
     }

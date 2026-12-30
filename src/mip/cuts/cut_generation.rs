@@ -3,6 +3,7 @@
 //! heuristic, and their postprocessing. Step for step as the C++,
 //! including where clang fuses `a + b * c`.
 
+use super::product;
 use crate::mip::domain::HIGHS_1_15;
 use crate::util::fma::ClangFma;
 use super::integers::{frexp, integral_scale, is_integral, ldexp, nearest_integer};
@@ -194,7 +195,7 @@ impl CutGeneration {
         if lp_sol {
             coversize = partition(&mut cover, |&j| solval[j] >= upper[j] - feastol);
             for &j in &cover[..coversize] {
-                self.coverweight += vals[j] * upper[j];
+                self.coverweight += product(vals[j], upper[j]);
             }
             pdqsort(&mut cover[coversize..max_cover_size], |&i, &j| {
                 if upper[i] < 1.5 && upper[j] > 1.5 {
@@ -246,7 +247,7 @@ impl CutGeneration {
                 break;
             }
             let j = cover[coversize];
-            self.coverweight += vals[j] * upper[j];
+            self.coverweight += product(vals[j], upper[j]);
             coversize += 1;
         }
         if coversize == 0 {
@@ -602,7 +603,7 @@ impl CutGeneration {
             }
             if self.coverflag[i] != 0 {
                 vals[i] = -phi_l(-vals[i]);
-                rhs += vals[i] * upper[i];
+                rhs += product(vals[i], upper[i]);
             } else {
                 vals[i] = gamma_l(vals[i]);
             }
@@ -876,13 +877,13 @@ impl CutGeneration {
                     if ub == K_HIGHS_INF {
                         return false;
                     }
-                    self.rhs -= ub * v;
+                    self.rhs -= product(ub, v);
                 } else {
                     let lb = env.glb(col);
                     if lb == -K_HIGHS_INF {
                         return false;
                     }
-                    self.rhs -= lb * v;
+                    self.rhs -= product(lb, v);
                 }
                 self.vals[i] = 0.0;
                 continue;
@@ -913,13 +914,13 @@ impl CutGeneration {
                         if ub == K_HIGHS_INF {
                             return false;
                         }
-                        self.rhs -= delta * ub;
+                        self.rhs -= product(delta, ub);
                     } else {
                         let lb = env.glb(col);
                         if lb == -K_HIGHS_INF {
                             return false;
                         }
-                        self.rhs -= delta * lb;
+                        self.rhs -= product(delta, lb);
                     }
                 }
                 self.rhs = (self.rhs + feastol).floor();
@@ -971,7 +972,7 @@ impl CutGeneration {
                         if self.upper[i] == K_HIGHS_INF {
                             return (false, has_unbounded_ints, has_general_ints, has_continuous);
                         }
-                        self.rhs -= self.vals[i] * self.upper[i];
+                        self.rhs -= product(self.vals[i], self.upper[i]);
                     }
                     num_zeros += 1;
                     self.vals[i] = 0.0;
@@ -1018,7 +1019,7 @@ impl CutGeneration {
             }
             for &j in &cancel_nzs[..num_cancel] {
                 if self.vals[j] < 0.0 {
-                    self.rhs -= self.vals[j] * self.upper[j];
+                    self.rhs -= product(self.vals[j], self.upper[j]);
                 } else {
                     maxact = (-self.vals[j]).mul_add_c(self.upper[j], maxact);
                 }
@@ -1058,7 +1059,7 @@ impl CutGeneration {
     fn flip_complementation(&mut self, index: usize) {
         self.complementation[index] = 1 - self.complementation[index];
         self.solval[index] = self.upper[index] - self.solval[index];
-        self.rhs -= self.upper[index] * self.vals[index];
+        self.rhs -= product(self.upper[index], self.vals[index]);
         self.vals[index] = -self.vals[index];
     }
 
@@ -1367,12 +1368,12 @@ impl CutGeneration {
             self.upper[i] = gub - glb;
             self.solval[i] = if self.vals[i] < 0.0 { gub.min_cpp(lub) } else { glb.max_cpp(llb) };
             if self.vals[i] < 0.0 && gub != K_HIGHS_INF {
-                self.rhs -= gub * self.vals[i];
+                self.rhs -= product(gub, self.vals[i]);
                 self.vals[i] = -self.vals[i];
                 self.complementation[i] = 1;
                 self.solval[i] = gub - self.solval[i];
             } else {
-                self.rhs -= glb * self.vals[i];
+                self.rhs -= product(glb, self.vals[i]);
                 self.complementation[i] = 0;
                 self.solval[i] -= glb;
             }
@@ -1404,10 +1405,10 @@ impl CutGeneration {
             for i in 0..self.rowlen {
                 let col = self.inds[i] as usize;
                 if self.complementation[i] != 0 {
-                    self.rhs -= env.gub(col) * self.vals[i];
+                    self.rhs -= product(env.gub(col), self.vals[i]);
                     self.vals[i] = -self.vals[i];
                 } else {
-                    self.rhs += env.glb(col) * self.vals[i];
+                    self.rhs += product(env.glb(col), self.vals[i]);
                 }
             }
         }
