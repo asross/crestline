@@ -801,6 +801,23 @@ through the handles).
 
 ## Presolve (HPresolve)
 
+**Version.** The presolve, its postsolve stack, the clique table, the
+implications and HighsDomain's propagation follow HiGHS 84acc16 (`latest`
+of 2026-12-23), the rest of the port 1.15.1. The exact build
+(`hyper_dfs highs_dual_proofs`; the latter implies `no_fma`, as HiGHS is
+built with `-ffp-contract=off` since 1.16.1) writes the same presolved
+models as the C++ app of 84acc16, byte for byte: all 189 models of the
+MIPLIB 2017 benchmark set up to 3 MB (`write_presolved_model_file`, one
+thread), with each of the four new rules by itself and with all of them. The
+new modules are clique_table.rs (the clique table that the reductions keep up
+to date), dominated.rs (dominated columns with a work limit), knapsack.rs and
+fourier_motzkin.rs; dual fixing while probing is in mip/domain.rs
+(`DualFixProbing`) and mip/implications.rs. Left out, as they only matter for
+LPs: the initial sweep, the changes to the dependent equations and the option
+`presolve_mode`; the dual and basis part of Fourier-Motzkin's postsolve (HiGHS
+only uses the rule for MIPs); and, off by default, the option
+`presolve_fm_obj_reformulation`.
+
 HPresolve runs in Rust (src/presolve/hpresolve) for LP and MIP
 presolve and the MIP restarts; HPresolve.cpp is compiled only without
 HIGHS_RUST. The MIP presolve's host and stack are Rust's

@@ -907,9 +907,10 @@ fn compute_delta(val: f64, oldbound: f64, newbound: f64, inf: f64, numinfs: &mut
     }
 }
 
-/// HiGHS 1.15.1's code, for the CI oracle (the cargo feature
-/// `highs_dual_proofs`), where crest has the fix of a later HiGHS PR, named
-/// at each place (docs/changes-from-highs.md, section 2), or its own
+/// HiGHS's code, for the CI oracle (the cargo feature `highs_dual_proofs`),
+/// where crest has its own, or the fix of a later HiGHS PR than 1.15.1, named
+/// at each place (docs/changes-from-highs.md, section 2). The presolve, the
+/// clique table, the implications and the propagation here are 84acc16's
 pub(crate) const HIGHS_1_15: bool = cfg!(feature = "highs_dual_proofs");
 
 /// HighsDomain::termIsZero (PR #3223): a term val * x with x in [lb, ub]

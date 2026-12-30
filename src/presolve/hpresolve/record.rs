@@ -225,6 +225,41 @@ impl Recorder {
         self.added(REDUNDANT_ROW);
     }
 
+    /// appendRowsToModel, for the host's `n` new rows from `first` on
+    pub fn append_rows(&mut self, first: i32, n: usize) {
+        self.orig_row_index.extend(first..first + n as i32);
+        self.orig_row_type.resize(self.orig_row_index.len(), ROW_APPENDED);
+    }
+
+    /// A row of a Fourier-Motzkin step (fourierMotzkinBlockPushStep)
+    pub fn eliminated_row(&mut self, col: i32, lower: f64, upper: f64, row_vec: impl Iterator<Item = Nz>) {
+        let mut coef = 0.0;
+        self.push_vec(
+            row_vec.filter(|&(k, val)| {
+                if k == col {
+                    coef = val;
+                }
+                k != col
+            }),
+            Map::Col,
+        );
+        let b = record_bytes!(EliminatedRow { lower: lower, upper: upper, coef: coef });
+        self.buf.extend_from_slice(&b);
+    }
+
+    /// The column of the step, after its rows
+    pub fn eliminated_col(&mut self, col: i32, lower: f64, upper: f64, num_rows: usize) {
+        let col = self.orig_col_index[col as usize];
+        let b = record_bytes!(EliminatedCol { lower: lower, upper: upper, col: col, num_rows: num_rows as i32 });
+        self.buf.extend_from_slice(&b);
+    }
+
+    /// fourierMotzkinBlockFinalise: the last steps are one reduction
+    pub fn fourier_motzkin_block(&mut self, num_steps: i32) {
+        self.buf.extend_from_slice(&num_steps.to_ne_bytes());
+        self.added(FOURIER_MOTZKIN_BLOCK);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn zero_cost_singleton(
         &mut self,
@@ -374,4 +409,33 @@ impl Recorder {
 enum Map {
     Col,
     Row,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// x1 <= x2 - 1 and x1 >= x0 without x1: x0 <= x2 - 1. That and x2 <= 10
+    /// without x2, and then the values of both for a given x0
+    #[test]
+    fn fourier_motzkin_undo() {
+        let mut ps = Recorder { orig_col_index: vec![0, 1, 2], ..Default::default() };
+        ps.eliminated_row(1, -INF, -1.0, [(1, 1.0), (2, -1.0)].into_iter());
+        ps.eliminated_row(1, 0.0, INF, [(1, 1.0), (0, -1.0)].into_iter());
+        ps.eliminated_col(1, -INF, INF, 2);
+        ps.eliminated_row(2, -INF, -1.0, [(0, 1.0), (2, -1.0)].into_iter());
+        ps.eliminated_col(2, -INF, 10.0, 1);
+        ps.fourier_motzkin_block(2);
+        let reductions: Vec<_> = ps.reductions.iter().map(|&(kind, position)| Reduction { kind, position }).collect();
+        let stack = Stack { data: &ps.buf, reductions: &reductions, orig_col_index: &[0], orig_row_index: &[] };
+        let tol = Tolerances { primal_feasibility: 1e-7, dual_feasibility: 1e-7, mip_feasibility: 1e-6 };
+        for (x0, x1, x2) in [(3.0, 3.0, 4.0), (-5.0, -1.0, 0.0), (9.0, 9.0, 10.0)] {
+            let mut cv = [x0, 7.0, 7.0];
+            let mut sol =
+                Solution { col_value: &mut cv, row_value: &mut [], col_dual: &mut [], row_dual: &mut [], dual_valid: false };
+            let mut basis = Basis { col_status: &mut [], row_status: &mut [], valid: false };
+            undo(&stack, &tol, &mut sol, &mut basis, 0, -1);
+            assert_eq!(cv, [x0, x1, x2]);
+        }
+    }
 }

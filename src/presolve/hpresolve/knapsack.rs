@@ -405,8 +405,8 @@ impl Knapsack {
             // pivot and the largest of the others
             if new_weight > 1.0
                 && (with..without).any(|i| {
-                    (self.capacity - largest_sums[i]) * new_weight - CDouble::from(pivot_weight) * (without - i) as f64
-                        < 0.0
+                    let others = (without - i) as f64;
+                    (self.capacity - largest_sums[i]) * new_weight - CDouble::from(pivot_weight) * others < 0.0
                 })
             {
                 continue;
@@ -765,13 +765,13 @@ mod tests {
         let mut random = HighsRandom::new(1);
         let mut num_changed = 0;
         for case in 0..20000 {
-            let n = 3 + random.integer_mod(6) as usize;
+            let n = 3 + random.integer_below(6) as usize;
             let unit = if case % 2 == 0 { 1.0 } else { 0.5 };
             let max = [6, 12, 40][case % 3];
-            let weights: Vec<f64> = (0..n).map(|_| unit * (1 + random.integer_mod(max)) as f64).collect();
+            let weights: Vec<f64> = (0..n).map(|_| unit * (1 + random.integer_below(max)) as f64).collect();
             let sum: f64 = weights.iter().sum();
             let largest = weights.iter().fold(0.0f64, |a, &b| a.max(b));
-            let capacity = largest + unit * random.integer_mod(((sum - largest) / unit) as i32 + 1) as f64;
+            let capacity = largest + unit * random.integer_below(((sum - largest) / unit) as i32 + 1) as f64;
             if capacity >= sum || weights.iter().all(|&w| w == weights[0]) {
                 continue;
             }

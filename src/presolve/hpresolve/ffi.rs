@@ -85,6 +85,8 @@ pub struct Host {
     pub mip_env: extern "C" fn(Ctx, *mut MipEnv),
     /// implications.runProbing(col, numBoundChgs)
     pub probe: extern "C" fn(Ctx, i32, *mut i32) -> bool,
+    /// appendRowsToModel(n): the original number of the first new row
+    pub append_rows: extern "C" fn(Ctx, i32) -> i32,
     /// start collecting the lifting opportunities of probing (true) or stop
     pub set_lifting: extern "C" fn(Ctx, bool),
     /// the lifting opportunities collected
@@ -199,6 +201,9 @@ impl Host {
     }
     pub(crate) fn probe(&self, col: i32, num_bound_chgs: &mut i32) -> bool {
         (self.probe)(self.ctx, col, num_bound_chgs)
+    }
+    pub(crate) fn append_rows(&self, n: i32) -> i32 {
+        (self.append_rows)(self.ctx, n)
     }
     pub(crate) fn set_lifting(&self, on: bool) {
         (self.set_lifting)(self.ctx, on)

@@ -253,6 +253,13 @@ extern "C" fn h_probe(c: *mut c_void, col: i32, num_bound_chgs: *mut i32) -> boo
     msx(c).d().implications.run_probing(col, unsafe { &mut *num_bound_chgs })
 }
 
+extern "C" fn h_append_rows(c: *mut c_void, n: i32) -> i32 {
+    let stack = &mut msx(c).d().postsolve_stack;
+    let first = stack.next_row_index;
+    stack.append_rows_to_model(n);
+    first
+}
+
 extern "C" fn h_set_lifting(c: *mut c_void, on: bool) {
     let x = cx(c);
     let imp = &mut msx(c).d().implications;
@@ -372,6 +379,7 @@ pub fn run_mip_presolve(ms: &mut MipSolver, limit: i32) {
         probing_prepare: h_probing_prepare,
         mip_env: h_mip_env,
         probe: h_probe,
+        append_rows: h_append_rows,
         set_lifting: h_set_lifting,
         lifting_opps: h_lifting_opps,
         finalise_begin: h_finalise_begin,

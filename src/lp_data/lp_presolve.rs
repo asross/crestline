@@ -315,6 +315,9 @@ extern "C" fn h_mip_env(_: *mut c_void, _: *mut MipEnv) {
 extern "C" fn h_probe(_: *mut c_void, _: i32, _: *mut i32) -> bool {
     unreachable!("MIP presolve only")
 }
+extern "C" fn h_append_rows(_: *mut c_void, _: i32) -> i32 {
+    unreachable!("MIP presolve only")
+}
 extern "C" fn h_set_lifting(_: *mut c_void, _: bool) {
     unreachable!("MIP presolve only")
 }
@@ -483,6 +486,7 @@ impl LpMode<'_> {
             probing_prepare: h_probing_prepare,
             mip_env: h_mip_env,
             probe: h_probe,
+            append_rows: h_append_rows,
             set_lifting: h_set_lifting,
             lifting_opps: h_lifting_opps,
             finalise_begin: h_finalise_begin,

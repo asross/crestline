@@ -25,6 +25,8 @@ mod clique_table;
 mod cols;
 mod dominated;
 pub mod ffi;
+mod fourier_motzkin;
+mod knapsack;
 mod mip;
 mod parallel;
 mod record;

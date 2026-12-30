@@ -45,6 +45,7 @@ pub(crate) const FORCING_COLUMN_REMOVED_ROW: u8 = 11;
 pub(crate) const DUPLICATE_ROW: u8 = 12;
 pub(crate) const DUPLICATE_COLUMN: u8 = 13;
 pub(crate) const ZERO_OBJ_SINGLETON_CONTINUOUS_COL: u8 = 14;
+pub(crate) const FOURIER_MOTZKIN_BLOCK: u8 = 15;
 
 /// HighsPostsolveStack::OrigRowType: a row of the original model, a cut
 /// added to it on a restart, or a row that presolve added
@@ -227,6 +228,29 @@ unsafe impl Pod for ForcingColumnRemovedRow {}
 unsafe impl Pod for DuplicateRow {}
 unsafe impl Pod for DuplicateColumn {}
 unsafe impl Pod for ZeroObjSingletonContinuousCol {}
+
+/// A column that Fourier-Motzkin eliminates, and a row that contained it
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct EliminatedCol {
+    pub(crate) lower: f64,
+    pub(crate) upper: f64,
+    pub(crate) col: i32,
+    pub(crate) num_rows: i32,
+}
+
+unsafe impl Pod for EliminatedCol {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct EliminatedRow {
+    pub(crate) lower: f64,
+    pub(crate) upper: f64,
+    pub(crate) coef: f64,
+}
+
+unsafe impl Pod for EliminatedRow {}
+unsafe impl Pod for i32 {}
 unsafe impl Pod for usize {}
 
 // The sizes of the C++ structs (checked there too by static_assert)
@@ -463,6 +487,7 @@ pub fn undo(
                 let r: ZeroObjSingletonContinuousCol = rd.pop();
                 r.undo(tol, &row_values, sol, basis);
             }
+            FOURIER_MOTZKIN_BLOCK => undo_fourier_motzkin_block(&mut rd, tol, sol),
             _ => unreachable!("reduction type {kind}"),
         }
     }
@@ -1189,6 +1214,42 @@ impl DuplicateColumn {
             sol.col_value[self.col as usize] = x_v;
             sol.col_value[self.duplicate_col as usize] = y_v;
         }
+    }
+}
+
+/// undoFourierMotzkinBlock, for the primal values (the rule is only used for
+/// MIPs): the columns in reverse order, each at zero or as close to it as its
+/// bounds and rows allow
+fn undo_fourier_motzkin_block(rd: &mut Reader, tol: &Tolerances, sol: &mut Solution) {
+    debug_assert!(!sol.dual_valid);
+    let feastol = tol.primal_feasibility;
+    let num_steps: i32 = rd.pop();
+    let mut row_values: Vec<Nonzero> = Vec::new();
+    for _ in 0..num_steps {
+        let c: EliminatedCol = rd.pop();
+        let (mut lower, mut upper) = (c.lower, c.upper);
+        for _ in 0..c.num_rows {
+            let r: EliminatedRow = rd.pop();
+            rd.pop_vec(&mut row_values);
+            let mut sum = CDouble::from(0.0);
+            for rv in &row_values {
+                sum += CDouble::from(rv.value) * sol.col_value[rv.index as usize];
+            }
+            let (above, below) = if r.coef > 0.0 { (r.upper, r.lower) } else { (r.lower, r.upper) };
+            if above.abs() != INF {
+                upper = upper.min(((above - sum) / r.coef).to_f64());
+            }
+            if below.abs() != INF {
+                lower = lower.max(((below - sum) / r.coef).to_f64());
+            }
+        }
+        sol.col_value[c.col as usize] = if lower <= feastol && upper >= -feastol {
+            0.0
+        } else if lower > 0.0 {
+            lower
+        } else {
+            upper
+        };
     }
 }
 
