@@ -1033,11 +1033,11 @@ pub const RECORDS: &[Meta] = &[
     Meta {
         type_: INT,
         advanced: false,
-        name: "mip_node_cut_max_skip",
-        description: "While cut separation at nodes does not raise their bounds, it skips 2, 4, .. up to this many nodes at a time (0: never)",
+        name: "mip_node_cut_interval",
+        description: "Cut separation at nodes more than 6 branchings deep: at every how many of them (1: all)",
         bool_default: false,
-        // (the C++ app never skips)
-        int: (0, if cfg!(feature = "highs_dual_proofs") { 0 } else { 64 }, 2147483647),
+        // (the C++ app: all)
+        int: (1, if cfg!(feature = "highs_dual_proofs") { 1 } else { 16 }, 2147483647),
         dbl: (0.0, 0.0, 0.0),
         str_default: "",
     },

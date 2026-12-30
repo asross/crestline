@@ -619,7 +619,7 @@ options! {
     mip_heuristic_run_zi_round: bool = false;
     mip_heuristic_run_shifting: bool = false;
     mip_allow_cut_separation_at_nodes: bool = true;
-    mip_node_cut_max_skip: int = if cfg!(feature = "highs_dual_proofs") { 0 } else { 64 };
+    mip_node_cut_interval: int = if cfg!(feature = "highs_dual_proofs") { 1 } else { 16 };
     mip_rel_gap: double = 0.0001;
     mip_abs_gap: double = 1e-06;
     mip_min_logging_interval: double = 5.0;
