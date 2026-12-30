@@ -1857,8 +1857,6 @@ fn initialise_for_solve(e: &mut EkkView, x: &CHekk) {
     x.fresh_primal.set(true);
     x.fresh_unperturbed_dual.set(true);
     compute_simplex_infeasible(e);
-    compute_dual_objective_value(e, PHASE_2);
-    compute_primal_objective_value(e);
     e.status.initialised_for_solve = true;
     let primal_feasible = *e.num_primal_infeasibilities == 0;
     let dual_feasible = *e.num_dual_infeasibilities == 0;
@@ -1868,7 +1866,15 @@ fn initialise_for_solve(e: &mut EkkView, x: &CHekk) {
     x.model_status.set(MS_NOTSET);
     if primal_feasible && dual_feasible {
         x.model_status.set(MS_OPTIMAL);
+        compute_objective_values(e);
     }
+}
+
+/// The objective values at the start of a solve. The dual simplex computes
+/// its own before they are used
+fn compute_objective_values(e: &mut EkkView) {
+    compute_dual_objective_value(e, PHASE_2);
+    compute_primal_objective_value(e);
 }
 
 /// HEkk::chooseSimplexStrategyThreads
@@ -2021,6 +2027,7 @@ pub fn solve(x: &CHekk, force_phase2: bool) -> i32 {
         algorithm_name = "primal";
         report_simplex_phase_iterations(&e, x, true);
         x.user(LOG_INFO, "Using primal simplex solver\n");
+        compute_objective_values(&mut e);
         let call_status = primal_solve(x, force_phase2);
         return_status = interpret_call_status(x, call_status, return_status, "HEkkPrimal::solve");
     } else {

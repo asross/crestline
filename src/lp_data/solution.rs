@@ -250,7 +250,9 @@ impl LpRef<'_> {
             // in double-double, as large terms may cancel (HiGHS PR #3513)
             let mut f = CDouble::from(self.offset);
             for (&c, &x) in self.col_cost[..self.num_col].iter().zip(x) {
-                f += CDouble::from(c) * x;
+                if c != 0.0 {
+                    f += CDouble::from(c) * x;
+                }
             }
             return f.to_f64();
         }
