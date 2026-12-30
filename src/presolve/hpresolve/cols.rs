@@ -173,7 +173,53 @@ impl Presolve<'_> {
             }
             return self.check_limits();
         }
+        if self.analysis.allow_rule[RULE_ZERO_COST_SINGLETON] {
+            self.zero_cost_singleton(col)?;
+        }
         Ok(())
+    }
+
+    /// zeroCostSingleton: a continuous singleton column without cost in a
+    /// row with two sides is a slack. It goes, the sides are relaxed by what
+    /// it can add, and postsolve finds its value
+    fn zero_cost_singleton(&mut self, col: i32) -> R {
+        let c = col as usize;
+        if self.integrality[c] == INTEGER || self.col_cost[c] != 0.0 || self.colsize[c] != 1 {
+            return Ok(());
+        }
+        let pos = self.colhead[c];
+        let row = self.a_row[pos as usize];
+        let coef = self.a_value[pos as usize];
+        if !self.is_ranged(row) || coef.abs() == INF {
+            return Ok(());
+        }
+        let r = row as usize;
+        let was_equation = self.is_equation(row);
+        self.logged(RULE_ZERO_COST_SINGLETON, |s| {
+            s.store_row(row);
+            let (at_lower, at_upper) = (coef * s.col_lower[c], coef * s.col_upper[c]);
+            let new_lower = s.row_lower[r] - std_max(at_lower, at_upper);
+            let new_upper = s.row_upper[r] - std_min(at_lower, at_upper);
+            s.ps.zero_cost_singleton(
+                row,
+                col,
+                (s.row_lower[r], s.row_upper[r]),
+                (new_lower, new_upper),
+                (s.col_lower[c], s.col_upper[c]),
+                coef,
+                stored_row!(s),
+            );
+            s.change_row_lower(row, new_lower);
+            s.change_row_upper(row, new_upper);
+            if was_equation && new_lower != new_upper && s.eqsize[r] != -1 {
+                s.equations.remove(&(s.eqsize[r], row));
+                s.eqsize[r] = -1;
+            }
+            s.mark_col_deleted(col);
+            s.unlink(pos);
+            Ok(())
+        })?;
+        self.check_limits()
     }
 
     /// substituteFreeCol (the row is stored)

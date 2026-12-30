@@ -44,6 +44,7 @@ pub(crate) const FORCING_COLUMN: u8 = 10;
 pub(crate) const FORCING_COLUMN_REMOVED_ROW: u8 = 11;
 pub(crate) const DUPLICATE_ROW: u8 = 12;
 pub(crate) const DUPLICATE_COLUMN: u8 = 13;
+pub(crate) const ZERO_OBJ_SINGLETON_CONTINUOUS_COL: u8 = 14;
 
 /// HighsPostsolveStack::OrigRowType: a row of the original model, a cut
 /// added to it on a restart, or a row that presolve added
@@ -195,6 +196,20 @@ pub struct DuplicateColumn {
     pub(crate) duplicate_col_integral: u8,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ZeroObjSingletonContinuousCol {
+    pub(crate) orig_row_lower: f64,
+    pub(crate) orig_row_upper: f64,
+    pub(crate) new_row_lower: f64,
+    pub(crate) new_row_upper: f64,
+    pub(crate) lower: f64,
+    pub(crate) upper: f64,
+    pub(crate) coef: f64,
+    pub(crate) col: i32,
+    pub(crate) row: i32,
+}
+
 // SAFETY: all are #[repr(C)] with integer and float fields only
 unsafe impl Pod for Nonzero {}
 unsafe impl Pod for LinearTransform {}
@@ -211,6 +226,7 @@ unsafe impl Pod for ForcingColumn {}
 unsafe impl Pod for ForcingColumnRemovedRow {}
 unsafe impl Pod for DuplicateRow {}
 unsafe impl Pod for DuplicateColumn {}
+unsafe impl Pod for ZeroObjSingletonContinuousCol {}
 unsafe impl Pod for usize {}
 
 // The sizes of the C++ structs (checked there too by static_assert)
@@ -230,6 +246,7 @@ const _: () = {
     assert!(size_of::<ForcingColumnRemovedRow>() == 16);
     assert!(size_of::<DuplicateRow>() == 24);
     assert!(size_of::<DuplicateColumn>() == 56);
+    assert!(size_of::<ZeroObjSingletonContinuousCol>() == 64);
 };
 
 /// std::pair<ReductionType, size_t>
@@ -440,6 +457,11 @@ pub fn undo(
             DUPLICATE_COLUMN => {
                 let r: DuplicateColumn = rd.pop();
                 r.undo(tol, sol, basis);
+            }
+            ZERO_OBJ_SINGLETON_CONTINUOUS_COL => {
+                rd.pop_vec(&mut row_values);
+                let r: ZeroObjSingletonContinuousCol = rd.pop();
+                r.undo(tol, &row_values, sol, basis);
             }
             _ => unreachable!("reduction type {kind}"),
         }
@@ -1170,6 +1192,66 @@ impl DuplicateColumn {
     }
 }
 
+impl ZeroObjSingletonContinuousCol {
+    /// Gives the slack column a value with which its row holds: a bound if
+    /// one does, otherwise the row is at a side and the column is basic
+    fn undo(&self, tol: &Tolerances, row_values: &[Nonzero], sol: &mut Solution, basis: &mut Basis) {
+        let (col, row) = (self.col as usize, self.row as usize);
+        let feastol = tol.primal_feasibility;
+        // without the column
+        let mut act = CDouble::from(0.0);
+        sol.col_value[col] = 0.0;
+        for rv in row_values {
+            act += rv.value * sol.col_value[rv.index as usize];
+        }
+        let mut row_at_lower =
+            (basis.valid && basis.row_status[row] == LOWER) || (act - feastol).to_f64() <= self.new_row_lower;
+        let row_at_upper =
+            (basis.valid && basis.row_status[row] == UPPER) || (act + feastol).to_f64() >= self.new_row_upper;
+        let within = |v: f64, lower: f64, upper: f64| v >= lower - feastol && v <= upper + feastol;
+        let mut value = INF;
+        // the bound of the column, Some(true) for the lower one
+        let col_at_lower = if row_at_lower {
+            Some(!(self.coef > 0.0))
+        } else if row_at_upper {
+            Some(self.coef > 0.0)
+        } else if within((act + self.coef * self.lower).to_f64(), self.orig_row_lower, self.orig_row_upper) {
+            Some(true)
+        } else if within((act + self.coef * self.upper).to_f64(), self.orig_row_lower, self.orig_row_upper) {
+            Some(false)
+        } else {
+            let for_lower = ((self.orig_row_lower - act) / self.coef).to_f64();
+            let for_upper = ((self.orig_row_upper - act) / self.coef).to_f64();
+            if within(for_lower, self.lower, self.upper) {
+                value = for_lower;
+                row_at_lower = true;
+            } else if within(for_upper, self.lower, self.upper) {
+                value = for_upper;
+            }
+            None
+        };
+        if let Some(at_lower) = col_at_lower {
+            value = if at_lower { self.lower } else { self.upper };
+            if sol.dual_valid {
+                sol.col_dual[col] = -self.coef * sol.row_dual[row];
+            }
+            if basis.valid {
+                basis.col_status[col] = if at_lower { LOWER } else { UPPER };
+            }
+        } else {
+            if sol.dual_valid {
+                sol.col_dual[col] = 0.0;
+                sol.row_dual[row] = 0.0;
+            }
+            if basis.valid {
+                basis.row_status[row] = if row_at_lower { LOWER } else { UPPER };
+                basis.col_status[col] = BASIC;
+            }
+        }
+        sol.col_value[col] = value;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1199,6 +1281,34 @@ mod tests {
         assert_eq!(cv, [2.0, 5.0]);
         assert_eq!(cd, [1.0, 0.5]); // 3 - 2 * 1
         assert_eq!(cs, [LOWER, BASIC]);
+    }
+
+    /// 1 <= x0 + 2 s <= 5 with s in [0, 3], relaxed to -5 <= x0 <= 5
+    #[test]
+    fn zero_cost_singleton_undo() {
+        let value = |x0: f64| {
+            let r = ZeroObjSingletonContinuousCol {
+                orig_row_lower: 1.0,
+                orig_row_upper: 5.0,
+                new_row_lower: -5.0,
+                new_row_upper: 5.0,
+                lower: 0.0,
+                upper: 3.0,
+                coef: 2.0,
+                col: 1,
+                row: 0,
+            };
+            let tol = Tolerances { primal_feasibility: 1e-7, dual_feasibility: 1e-7, mip_feasibility: 1e-6 };
+            let mut cv = [x0, 9.0];
+            let mut sol =
+                Solution { col_value: &mut cv, row_value: &mut [0.0], col_dual: &mut [], row_dual: &mut [], dual_valid: false };
+            let mut basis = Basis { col_status: &mut [], row_status: &mut [], valid: false };
+            r.undo(&tol, &[Nonzero { index: 0, value: 1.0 }, Nonzero { index: 1, value: 2.0 }], &mut sol, &mut basis);
+            cv[1]
+        };
+        // at the sides of the relaxed row, at a bound that the row allows,
+        // and at a side of the row where it allows neither
+        assert_eq!([-5.0, 5.0, 3.0, -4.0, 0.0].map(value), [3.0, 0.0, 0.0, 3.0, 0.5]);
     }
 
     #[test]

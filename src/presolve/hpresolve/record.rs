@@ -225,6 +225,33 @@ impl Recorder {
         self.added(REDUNDANT_ROW);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn zero_cost_singleton(
+        &mut self,
+        row: i32,
+        col: i32,
+        orig_row: (f64, f64),
+        new_row: (f64, f64),
+        bounds: (f64, f64),
+        coef: f64,
+        row_vec: impl Iterator<Item = Nz>,
+    ) {
+        let b = record_bytes!(ZeroObjSingletonContinuousCol {
+            orig_row_lower: orig_row.0,
+            orig_row_upper: orig_row.1,
+            new_row_lower: new_row.0,
+            new_row_upper: new_row.1,
+            lower: bounds.0,
+            upper: bounds.1,
+            coef: coef,
+            col: self.orig_col_index[col as usize],
+            row: self.orig_row_index[row as usize],
+        });
+        self.buf.extend_from_slice(&b);
+        self.push_vec(row_vec, Map::Col);
+        self.added(ZERO_OBJ_SINGLETON_CONTINUOUS_COL);
+    }
+
     pub fn implied_equation(&mut self, row: i32, at_lower: bool, row_vec: impl Iterator<Item = Nz>) {
         let b = record_bytes!(ImpliedEquation { row: self.orig_row_index[row as usize], at_lower: at_lower as u8 });
         self.buf.extend_from_slice(&b);
