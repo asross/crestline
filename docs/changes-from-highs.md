@@ -13,7 +13,7 @@ Still in HiGHS today, worst first. The causes are in
 
 | bug | what goes wrong | shown by | Crestline |
 |---|---|---|---|
-| A bound derived through a tiny coefficient is rounded with the column's tolerance, not the row's (`HighsDomain::adjustedUb`/`adjustedLb`, `HPresolve::updateColImpliedBounds`, `doubletonEq`) | Default options call a feasible model infeasible, or return a wrong optimum | One row: minimize y with `1e-8 x + 51.8 y + 54.9 z = 469.30000009`, all three integers in 0..9. (9, 8, 1) satisfies it exactly; HiGHS says infeasible, SCIP says 8 | **has it too** |
+| A bound derived through a tiny coefficient is rounded with the column's tolerance, not the row's (`HighsDomain::adjustedUb`/`adjustedLb`, `HPresolve::updateColImpliedBounds`, `doubletonEq`) | Default options call a feasible model infeasible, or return a wrong optimum | One row: minimize y with `1e-8 x + 51.8 y + 54.9 z = 469.30000009`, all three integers in 0..9. (9, 8, 1) satisfies it exactly; HiGHS says infeasible, SCIP says 8 | fixed for bounds of integer columns that a row's rounding errors move |
 | A coefficient within 1e-9 of an integer counts as an integer, whatever it is multiplied by (`rowCoefficientsIntegral`, `doubletonEq`, `runSetup`) | Same | `tests/row_rounding.rs`: 4 of 5 two-column models wrong (8194 for 8192, three "infeasible") | fixed |
 | `simplex_dualize_strategy = 1` (off by default) keeps the edge weights of the dualized LP | No answer | `vol1` with presolve off ends with status "Not Set" | fixed |
 | Feasibility jump checks no time limit and no interrupt | A solve can overrun its limit before the root LP | reading the code | fixed |
@@ -88,7 +88,15 @@ Fixed after 0.1.8: the active-set QP solver's search direction (a wrong
 sign, a stale sparsity pattern) and its factor
 ([#3322](https://github.com/ERGO-Code/HiGHS/pull/3322)); the QP of
 [#2894](https://github.com/ERGO-Code/HiGHS/issues/2894) ended in "Solve
-error" for 23.633.
+error" for 23.633. And the sums that make a cut, whose products were
+rounded before they were added: where big coefficients cancel, that error
+stays in the cut, times column values of up to 28,547 on traininstance6. A
+cut there was off by 5e-6, the next step took this for a proof that a
+binary is 0, and one branch of Crestline ended "optimal" at 28730 for
+28290. HiGHS made these products exact while it reworked the code
+([#3473](https://github.com/ERGO-Code/HiGHS/pull/3473)); Crestline's are
+now exact also where rows are added up (`HighsLpAggregator::addRow`,
+`computeBasicDegenerateDuals`), which HiGHS still rounds.
 
 The fixes cost no speed that we can measure: against 0.1.7, MIPLIB at 300 s
 gives 93 = 93 solved on one thread (x86-64, time 0.985 [0.967, 1.002]) and

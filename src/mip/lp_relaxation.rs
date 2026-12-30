@@ -959,7 +959,8 @@ impl LpRelax {
                 }
             }
             self.row_ap.cleanup(|c, v| {
-                v.abs() <= eps && (HIGHS_1_15 || term_is_zero(v, lp.col_lower[c as usize], lp.col_upper[c as usize], eps))
+                v.abs() <= eps
+                    && (HIGHS_1_15 || term_is_zero(v, lp.col_lower[c as usize], lp.col_upper[c as usize], eps))
             });
             for &c in &self.row_ap.nonzeroinds {
                 if c == var {

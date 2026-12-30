@@ -860,11 +860,10 @@ pub(crate) fn rounded_size(a: f64, b: f64) -> f64 {
     }
 }
 
-/// a * b as a term of a double-double sum: exact. HiGHS 1.15.1 rounds the
-/// product first, and HiGHS today still does where rows are added up for a
-/// cut. When big coefficients cancel, that error stays, and a column with
-/// large values multiplies it: on traininstance6 a cut was off by 5e-6,
-/// which was enough to make the next one cut off the optimum
+/// a * b as a term of a double-double sum: exact, where HiGHS 1.15.1 rounds
+/// the product first. When big coefficients cancel, that error stays in a
+/// cut or proof, times the columns' values: on traininstance6 a cut was off
+/// by 5e-6, and the next step cut off the optimum
 #[inline(always)]
 pub(crate) fn product(a: f64, b: f64) -> CDouble {
     if HIGHS_1_15 {
@@ -1211,7 +1210,11 @@ impl<'a> Bounds<'a> {
 
             let upper = (val > 0.0) != lower;
             let adjusted = |rounding: f64| {
-                if upper { self.adjusted_ub(col, bound_val, rounding) } else { self.adjusted_lb(col, bound_val, rounding) }
+                if upper {
+                    self.adjusted_ub(col, bound_val, rounding)
+                } else {
+                    self.adjusted_lb(col, bound_val, rounding)
+                }
             };
             let (mut bound, mut accept) = adjusted(feastol);
             // Crestline: the side and the other columns' bounds are rounded
@@ -1222,8 +1225,8 @@ impl<'a> Bounds<'a> {
                 if size < 0.0 {
                     size = rounded_size(1.0, rhs);
                     for (&j, &a) in index.iter().zip(value) {
-                        let at_upper = (a > 0.0) == lower;
-                        size += rounded_size(a, if at_upper { self.col_upper[j as usize] } else { self.col_lower[j as usize] });
+                        let bounds = if (a > 0.0) == lower { &self.col_upper } else { &self.col_lower };
+                        size += rounded_size(a, bounds[j as usize]);
                     }
                 }
                 let rounding = ROUNDING * size / val.abs();

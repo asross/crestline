@@ -84,8 +84,8 @@ the fourth changes no run that meets no limit.
 ## Draft, not filed: bounds and substitutions through tiny coefficients cut off feasible points
 
 **Version.** HiGHS 1.15.1 and `latest` of 2026-12-23
-(`highs/mip/HighsDomain.cpp`, `highs/presolve/HPresolve.cpp`); the same
-code in Crestline, which gives the same answers.
+(`highs/mip/HighsDomain.cpp`, `highs/presolve/HPresolve.cpp`). Crestline
+had the same code, and gave the same answers, up to 0.1.8.
 
 **Symptom.** Differential fuzzing (docs/benchmarks.md, "Fuzzing for wrong
 answers") of small random MIPs whose rows mix coefficients of 1e-9..1e-6
@@ -122,7 +122,21 @@ violation of 5e-6 on the column. The column-space tolerance covers the
 row tolerance only for |a| >= 1. `HPresolve::updateColImpliedBounds` does
 the same, and so does the bound transfer of `doubletonEq`.
 
-**Fix (sketch, not applied).** Derive implied bounds from the side relaxed
+**Fix in Crestline.** The numbers of a row are rounded decimals, so what
+the other columns leave of its side is off by up to about 4e-16 of the
+sum of the terms' sizes. A term of two integers is exact and does not
+count: on `large-int-bounds.lp`, with bounds of 4e18, counting them made
+the bounds useless and the answers wrong. Divided by the coefficient, the
+error is how far off the bound can be. Where that is more than feastol, a
+bound of an integer column is rounded with it instead: in
+`propagateRowUpper/Lower`, in objective propagation, in
+`updateColImpliedBounds` and in the bound transfer of `doubletonEq`. The
+one-row model and a two-column one are then right with and without
+presolve (`tests/row_rounding.rs`). Of 118 wrong solves of random models
+with tiny coefficients it corrects 11, with one new flag; the others fail
+elsewhere.
+
+**A wider fix, not applied.** Derive implied bounds from the side relaxed
 by feastol when |a| < 1, so that no point violating the row by at most
 feastol is cut off. In `propagateRowUpper/Lower` and
 `updateColImpliedBounds` this fixes 7 of 11 wrong answers on 200 random
@@ -133,7 +147,7 @@ divides a bound out of a row would need it.
 
 **Not seen on the private suite** (docs/benchmarks.md): its coefficients
 lie in [5.7e-3, 1.1e2] and its sides below 2e3 (no wrong answer in 216
-perturbed models of it), so Crestline leaves this as HiGHS has it.
+perturbed models of it).
 
 ## Draft, not filed: objective propagation loops forever on an integer column with fractional fixed bounds
 
