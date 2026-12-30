@@ -1042,6 +1042,17 @@ pub const RECORDS: &[Meta] = &[
         str_default: "",
     },
     Meta {
+        type_: INT,
+        advanced: false,
+        name: "mip_node_cut_interval",
+        description: "While cuts at nodes gain little: separate them only at every how many nodes (1: at all)",
+        bool_default: false,
+        // (the C++ app: all)
+        int: (1, if cfg!(feature = "highs_dual_proofs") { 1 } else { 8 }, 2147483647),
+        dbl: (0.0, 0.0, 0.0),
+        str_default: "",
+    },
+    Meta {
         type_: DOUBLE,
         advanced: false,
         name: "mip_rel_gap",

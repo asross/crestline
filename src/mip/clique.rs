@@ -2141,10 +2141,24 @@ impl Ctx {
         let nbin = partition(&mut perm, |&pos| dom.is_binary(inds[pos as usize]));
 
         if nbin < len {
+            // Crestline: what a column can add to the row's activity, with a
+            // margin. With no less than that left it is not tightened, and
+            // the exact computation below, which is slow, can be skipped
+            let share: Vec<f64> = perm[nbin..]
+                .iter()
+                .map(|&p| {
+                    let (lb, ub) = (dom.lower(inds[p as usize]), dom.upper(inds[p as usize]));
+                    vals[p as usize].abs() * (ub - lb + 1e-9 * (ub.abs() + lb.abs()))
+                })
+                .collect();
             for i in 0..nbin {
                 let bincol = inds[perm[i] as usize];
                 let implied_activity = rhs - minact - vals[perm[i] as usize].abs();
+                let left = implied_activity.to_f64() - 1e-9 * implied_activity.to_f64().abs();
                 for j in nbin..len {
+                    if left >= share[j - nbin] {
+                        continue;
+                    }
                     let pj = perm[j] as usize;
                     let col = inds[pj];
                     if dom.is_fixed(col) {
