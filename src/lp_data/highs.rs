@@ -685,7 +685,8 @@ impl Highs {
             names.col = d.stack.orig_col_index.iter().map(|&i| names.col[i as usize].clone()).collect();
         }
         if !names.row.is_empty() {
-            names.row = d.stack.orig_row_index.iter().map(|&i| names.row[i as usize].clone()).collect();
+            // (none for a row that presolve appended)
+            names.row = d.stack.orig_row_index.iter().map(|&i| names.row.get(i as usize).cloned().unwrap_or_default()).collect();
         }
         if d.prepared {
             names.origin_name = b"Reduced LP".to_vec();
