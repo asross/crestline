@@ -29,16 +29,19 @@ no_fma = []
 # Hyper-sparse triangular solves by HiGHS's depth-first search (as the C++)
 # rather than in the dense solve's order (the same results as a dense solve)
 hyper_dfs = []
-# HiGHS 1.15.1's behaviour (for the CI oracle) where crest follows a later
-# HiGHS fix by default: the wrong answers of docs/changes-from-highs.md,
-# section 2, and the dual proofs of before PR #3223 that gave the feature
-# its name (they drop coefficients below epsilon outright).
+# HiGHS 1.15.1's behaviour outside the presolve (for the CI oracle) where
+# crest follows a later HiGHS fix by default: the wrong answers of
+# docs/changes-from-highs.md, section 2, and the dual proofs of before PR
+# #3223 that gave the feature its name (they drop coefficients below epsilon
+# outright).
 # Also HiGHS's behaviour where crest departs from it on its own (same
 # file): new clique edges prune no queued node, cuts aged out stay in the
 # duplicate index, rows and coefficient quotients count as integral within
 # the tolerance whatever the column bounds; and graph LNS neighbourhoods
-# that take globally fixed columns
-highs_dual_proofs = []
+# that take globally fixed columns.
+# The presolve and what it shares with the search follow HiGHS 84acc16
+# instead of 1.15.1, and since 1.16.1 HiGHS is built with -ffp-contract=off
+highs_dual_proofs = ["no_fma"]
 # The Rust Highs object, its model file reading (gzip) and the crest binary
 crest = ["dep:flate2"]
 

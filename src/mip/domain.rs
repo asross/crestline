@@ -611,6 +611,68 @@ impl CConfProp {
     }
 }
 
+/// HighsDomain::DualFixProbingPropagation: while a binary column is probed,
+/// fixes the columns that no row holds back any more from the bound which
+/// their cost prefers, or does not mind, as rows become redundant
+#[derive(Default)]
+pub struct DualFixProbing {
+    /// the rows that become redundant are tracked
+    pub active: bool,
+    /// a column is being probed
+    enabled: bool,
+    /// the redundant sides of rows, as 2 * row, + 1 for the upper side, and
+    /// whether a side is one of them
+    sides: Vec<i32>,
+    is_redundant: Vec<u8>,
+    /// how many of them have been propagated
+    num_propagated: usize,
+    /// the first ones are redundant for the global bounds; `num_counted` of
+    /// those no longer count as locks
+    num_global: usize,
+    num_counted: usize,
+    /// by column: the sides that keep it from its lower [0] and upper [1]
+    /// bound, and how many of these are redundant while probing
+    locks: [Vec<i32>; 2],
+    unlocked: [Vec<i32>; 2],
+    /// the columns with entries in `unlocked`
+    touched: Vec<i32>,
+    /// the columns that may be fixed
+    candidates: Vec<i32>,
+    is_candidate: Vec<u8>,
+    global_candidates: Vec<i32>,
+    /// the columns without cost and the bound to fix them at (0 or 1 as in
+    /// locks): they wait until nothing else is left to propagate
+    zero_cost: Vec<(i32, usize)>,
+    /// the bound at which such a column was fixed before, which it keeps
+    zero_cost_bound: Vec<Option<usize>>,
+    applying_zero_cost: bool,
+    /// the size of the domain change stack before the first of them, i32::MAX
+    /// if there was none: the changes from there on are only one choice
+    pub zero_cost_start: i32,
+    /// the literal whose lifting opportunities are stored before them
+    pub lifting: Option<(i32, bool)>,
+}
+
+impl DualFixProbing {
+    fn is_active(&self) -> bool {
+        self.enabled && (!self.candidates.is_empty() || self.sides.len() > self.num_propagated)
+    }
+
+    pub fn end_probing(&mut self) {
+        self.enabled = false;
+        for &side in &self.sides[self.num_global..] {
+            self.is_redundant[side as usize] = 0;
+        }
+        self.sides.truncate(self.num_global);
+        self.zero_cost.clear();
+        self.applying_zero_cost = false;
+        self.lifting = None;
+        for col in self.candidates.drain(..) {
+            self.is_candidate[col as usize] = 0;
+        }
+    }
+}
+
 /// HighsDomain's data, filled by highs_rs::DomainAccess, mirrored by
 /// highs_rs::Domain in highs/mip/HighsDomainRustView.h
 #[repr(C)]
@@ -655,6 +717,8 @@ pub struct CDomain {
     pub(crate) infeasible_reason: Ptr<Reason>,
     pub(crate) infeasible_pos: Ptr<i32>,
     pub(crate) record_redundant_rows: Ptr<bool>,
+    pub(crate) dual_fix: Ptr<DualFixProbing>,
+    pub(crate) col_cost: CSlice<f64>,
     pub(crate) cutpools: CSlice<CCutProp>,
     pub(crate) conflictpools: CSlice<CConfProp>,
     pub(crate) objprop: CObjProp,
@@ -662,6 +726,8 @@ pub struct CDomain {
     pub(crate) dom: *mut c_void,
     pub(crate) implications: unsafe extern "C" fn(*mut c_void, i32, i32),
     pub(crate) redundant_row: unsafe extern "C" fn(*mut c_void, i32),
+    /// stores the lifting opportunities of dual_fix.lifting
+    pub(crate) store_lifting: unsafe extern "C" fn(*mut c_void),
     pub(crate) cut_reset_age: unsafe extern "C" fn(*mut c_void, i32, i32),
     pub(crate) conflict_reset_age: unsafe extern "C" fn(*mut c_void, i32, i32),
     pub(crate) reserve_i32: ReserveFn,
@@ -791,9 +857,8 @@ fn max3(a: f64, b: f64, c: f64) -> f64 {
     max2(max2(a, b), c)
 }
 
-/// The term of a column in an activity, exact (HiGHS PR #3184: the
-/// updates after bound changes always were, so an activity that began with
-/// rounded terms drifted from its bounds; with bounds of 1e18 by far)
+/// The term of a column in an activity, exact as the updates after bound
+/// changes are: with rounded terms an activity would drift from its bounds
 #[inline(always)]
 fn exact_contribution(coef: f64, lb: f64, ub: f64, max: bool) -> CDouble {
     CDouble::from(if (coef < 0.0) == max { lb } else { ub }) * coef
@@ -842,9 +907,10 @@ fn compute_delta(val: f64, oldbound: f64, newbound: f64, inf: f64, numinfs: &mut
     }
 }
 
-/// HiGHS 1.15.1's code, for the CI oracle (the cargo feature
-/// `highs_dual_proofs`), where crest has the fix of a later HiGHS PR, named
-/// at each place (docs/changes-from-highs.md, section 2), or its own
+/// HiGHS's code, for the CI oracle (the cargo feature `highs_dual_proofs`),
+/// where crest has its own, or the fix of a later HiGHS PR than 1.15.1, named
+/// at each place (docs/changes-from-highs.md, section 2). The presolve, the
+/// clique table, the implications and the propagation here are 84acc16's
 pub(crate) const HIGHS_1_15: bool = cfg!(feature = "highs_dual_proofs");
 
 /// The relative error of a sum of rounded numbers, taken generously
@@ -883,6 +949,10 @@ pub(crate) fn term_is_zero(val: f64, lb: f64, ub: f64, epsilon: f64) -> bool {
 
 #[inline(always)]
 pub(crate) fn bound_range(upper: f64, lower: f64, tolerance: f64, continuous: bool) -> f64 {
+    // (inf - inf below would be NaN, and the row never propagated)
+    if lower == -INF || upper == INF {
+        return INF;
+    }
     let range = upper - lower;
     range
         - if continuous {
@@ -944,8 +1014,6 @@ impl<'a> Bounds<'a> {
                 };
                 if c == inf {
                     ninf += 1;
-                } else if HIGHS_1_15 {
-                    act += c;
                 } else {
                     act += exact_contribution(val, lb, ub, max);
                 }
@@ -961,8 +1029,6 @@ impl<'a> Bounds<'a> {
                 };
                 if c == inf {
                     ninf += 1;
-                } else if HIGHS_1_15 {
-                    act += c;
                 } else {
                     act += exact_contribution(val, lb, ub, max);
                 }
@@ -998,8 +1064,7 @@ impl<'a> Bounds<'a> {
             let accept = bound < ub && ub - bound > 1000.0 * feastol * bound.abs();
             (bound, accept)
         } else {
-            let bv = bound_val.to_f64();
-            let bound = if (bv - lb).abs() <= self.epsilon { lb } else { bv };
+            let bound = if (bound_val - lb).abs() <= self.epsilon { lb } else { bound_val.to_f64() };
             let accept = if ub == INF {
                 true
             } else if 1000.0f64.mul_add_c(feastol, bound) < ub {
@@ -1026,8 +1091,7 @@ impl<'a> Bounds<'a> {
             let accept = bound > lb && bound - lb > 1000.0 * feastol * bound.abs();
             (bound, accept)
         } else {
-            let bv = bound_val.to_f64();
-            let bound = if (ub - bv).abs() <= self.epsilon { ub } else { bv };
+            let bound = if (ub - bound_val).abs() <= self.epsilon { ub } else { bound_val.to_f64() };
             let accept = if lb == -INF {
                 true
             } else if (-1000.0f64).mul_add_c(feastol, bound) > lb {
@@ -1054,12 +1118,12 @@ impl<'a> Bounds<'a> {
                 if self.col_upper[c] == INF {
                     return;
                 }
-                maxactivity += product(self.col_upper[c], v);
+                maxactivity += CDouble::product(self.col_upper[c], v);
             } else {
                 if self.col_lower[c] == -INF {
                     return;
                 }
-                maxactivity += product(self.col_lower[c], v);
+                maxactivity += CDouble::product(self.col_lower[c], v);
             }
         }
 
@@ -1196,15 +1260,11 @@ impl<'a> Bounds<'a> {
                 if hopeless {
                     continue;
                 }
-                resact = if HIGHS_1_15 {
-                    activity - actcontribution
-                } else {
-                    activity - exact_contribution(val, lb, ub, lower)
-                };
+                resact = activity - exact_contribution(val, lb, ub, lower);
             }
 
             let bound_val = (rhs - resact) / val;
-            if (bound_val.to_f64() * K_HIGHS_TINY).abs() > feastol {
+            if bound_val.abs() * K_HIGHS_TINY > feastol {
                 continue;
             }
 
@@ -1341,10 +1401,23 @@ impl<'a> Dom<'a> {
         self.integrality[col] != 0 && self.col_lower[col] == 0.0 && self.col_upper[col] == 1.0
     }
 
+    /// isRowLowerRedundant
+    #[inline(always)]
+    fn row_lower_redundant(&self, row: usize) -> bool {
+        let lower = self.row_lower[row];
+        lower == -INF || (self.activitymininf[row] == 0 && lower - self.activitymin[row] <= self.feastol)
+    }
+
+    /// isRowUpperRedundant
+    #[inline(always)]
+    fn row_upper_redundant(&self, row: usize) -> bool {
+        let upper = self.row_upper[row];
+        upper == INF || (self.activitymaxinf[row] == 0 && self.activitymax[row] - upper <= self.feastol)
+    }
+
     /// isRedundantRow
     pub(crate) fn is_redundant_row(&self, row: usize) -> bool {
-        let (lower, upper) = self.row_bounds(row);
-        self.min_activity(row) >= lower - self.feastol && self.max_activity(row) <= upper + self.feastol
+        self.row_lower_redundant(row) && self.row_upper_redundant(row)
     }
 
     pub(crate) fn row_bounds(&self, row: usize) -> (f64, f64) {
@@ -1469,17 +1542,11 @@ impl<'a> Dom<'a> {
         if self.propagateflags[row] != 0 {
             return;
         }
-        let (rl, ru) = (self.row_lower[row], self.row_upper[row]);
-        let feastol = self.feastol;
         let cap = self.capacity_threshold[row];
-        let (amin, amax) = (self.activitymin[row], self.activitymax[row]);
-        let (nmin, nmax) = (self.activitymininf[row], self.activitymaxinf[row]);
-        let proplower = rl != -INF
-            && (nmin != 0 || amin < rl - feastol)
-            && (nmax == 1 || (amax.to_f64() - rl) <= cap);
-        let propupper = ru != INF
-            && (nmax != 0 || amax > ru + feastol)
-            && (nmin == 1 || (ru - amin.to_f64()) <= cap);
+        let proplower = !self.row_lower_redundant(row)
+            && (self.activitymaxinf[row] == 1 || self.activitymax[row] - self.row_lower[row] <= cap);
+        let propupper = !self.row_upper_redundant(row)
+            && (self.activitymininf[row] == 1 || self.row_upper[row] - self.activitymin[row] <= cap);
         if proplower || propupper {
             self.push_i32(self.propagateinds, row as i32);
             self.propagateflags[row] = 1;
@@ -1512,14 +1579,102 @@ impl<'a> Dom<'a> {
 
     /// updateRedundantRows
     fn update_redundant_rows(&mut self, row: usize) {
-        // isRedundantRow
-        let minact = if self.activitymininf[row] == 0 { self.activitymin[row].to_f64() } else { -INF };
-        let maxact = if self.activitymaxinf[row] == 0 { self.activitymax[row].to_f64() } else { INF };
-        if minact >= self.row_lower[row] - self.feastol && maxact <= self.row_upper[row] + self.feastol {
+        if self.is_redundant_row(row) {
             // SAFETY: inserts into the domain's hash table, which no view
             // points to
             unsafe { (self.c.redundant_row)(self.c.dom, row as i32) };
         }
+    }
+
+    /// updateLhsRedundant (upper = false) / updateRhsRedundant (upper =
+    /// true): tracks the side if it has become redundant
+    fn dual_fix_track(&mut self, row: usize, upper: bool) {
+        let side = 2 * row + upper as usize;
+        let bound = if upper { self.row_upper[row] } else { self.row_lower[row] };
+        if self.dual_fix.is_redundant[side] != 0 || bound.abs() == INF {
+            return;
+        }
+        if if upper { self.row_upper_redundant(row) } else { self.row_lower_redundant(row) } {
+            let d = &mut *self.dual_fix;
+            d.sides.push(side as i32);
+            d.is_redundant[side] = 1;
+            d.num_global += !d.enabled as usize;
+        }
+    }
+
+    /// recomputeLocks: for the model and the global bounds as they are
+    pub fn dual_fix_start(&mut self) {
+        let (ncol, nrow) = (self.col_lower.len(), self.row_lower.len());
+        *self.dual_fix = DualFixProbing {
+            is_redundant: vec![0; 2 * nrow],
+            locks: [vec![0; ncol], vec![0; ncol]],
+            unlocked: [vec![0; ncol], vec![0; ncol]],
+            is_candidate: vec![0; ncol],
+            zero_cost_bound: vec![None; ncol],
+            zero_cost_start: i32::MAX,
+            ..Default::default()
+        };
+        for col in 0..ncol {
+            for k in self.a_start[col] as usize..self.a_start[col + 1] as usize {
+                let row = self.a_index[k] as usize;
+                let positive = self.a_value[k] > 0.0;
+                if self.row_upper[row] != INF {
+                    self.dual_fix.locks[positive as usize][col] += 1;
+                }
+                if self.row_lower[row] != -INF {
+                    self.dual_fix.locks[!positive as usize][col] += 1;
+                }
+            }
+        }
+        for row in 0..nrow {
+            self.dual_fix_track(row, true);
+            self.dual_fix_track(row, false);
+        }
+    }
+
+    /// beginProbing; `lifting` as the field
+    pub fn dual_fix_begin(&mut self, lifting: Option<(i32, bool)>) {
+        let mut ptr = self.dual_fix;
+        let d = &mut *ptr;
+        d.num_propagated = d.num_global;
+        d.zero_cost.clear();
+        d.zero_cost_start = i32::MAX;
+        d.applying_zero_cost = false;
+        d.lifting = lifting;
+        d.enabled = true;
+        for col in d.touched.drain(..) {
+            d.unlocked[0][col as usize] = 0;
+            d.unlocked[1][col as usize] = 0;
+        }
+
+        // cacheGlobalRedundantRows: the sides that have become redundant for
+        // the global bounds are no locks any more
+        while d.num_counted < d.num_global {
+            let side = d.sides[d.num_counted];
+            d.num_counted += 1;
+            let (index, value) = self.row(side as usize / 2);
+            for (&col, &val) in index.iter().zip(value) {
+                if val == 0.0 {
+                    continue;
+                }
+                let bound = ((val > 0.0) == (side % 2 == 1)) as usize;
+                let locks = &mut d.locks[bound][col as usize];
+                *locks -= 1;
+                let cost = self.col_cost[col as usize];
+                if *locks == 0 && if bound == 1 { cost <= 0.0 } else { cost >= 0.0 } {
+                    d.global_candidates.push(col);
+                }
+            }
+        }
+        d.global_candidates.retain(|&col| {
+            let c = col as usize;
+            if self.is_fixed(c) || d.is_candidate[c] != 0 {
+                return false;
+            }
+            d.is_candidate[c] = 1;
+            d.candidates.push(col);
+            true
+        });
     }
 
     /// updateActivityLbChange (upper = false) / updateActivityUbChange
@@ -1547,7 +1702,8 @@ impl<'a> Dom<'a> {
         let inf = if upper { INF } else { -INF };
         let start = self.a_start[col] as usize;
         let mut end = self.a_start[col + 1] as usize;
-        let record = *self.record_redundant_rows;
+        let record = *self.record_redundant_rows && !self.dual_fix.applying_zero_cost;
+        let track = self.dual_fix.active && if upper { newbound < oldbound } else { newbound > oldbound };
         // local copies of the slices, so that they stay in registers
         let (mut amin, mut amax, mut nmin, mut nmax) =
             (self.activitymin, self.activitymax, self.activitymininf, self.activitymaxinf);
@@ -1569,6 +1725,9 @@ impl<'a> Dom<'a> {
                 if record && row_lower[row] != -INF && row_upper[row] == INF {
                     self.update_redundant_rows(row);
                 }
+                if track {
+                    self.dual_fix_track(row, false);
+                }
                 if delta <= 0.0 {
                     if thr_applies {
                         cap[row] = max3(cap[row], val.abs() * thr_range, feastol);
@@ -1589,6 +1748,9 @@ impl<'a> Dom<'a> {
                 amax[row] += delta;
                 if record && row_lower[row] == -INF && row_upper[row] != INF {
                     self.update_redundant_rows(row);
+                }
+                if track {
+                    self.dual_fix_track(row, true);
                 }
                 if delta >= 0.0 {
                     if thr_applies {
@@ -1654,7 +1816,7 @@ impl<'a> Dom<'a> {
     fn mark_propagate_cut_in(&self, cp: &mut CCutProp, cut: usize) {
         if cp.propagatecutflags[cut] == 0
             && (cp.activitycutsinf[cut] == 1
-                || (cp.rhs[cut] - cp.activitycuts[cut].to_f64() <= cp.capacity_threshold[cut]))
+                || (cp.rhs[cut] - cp.activitycuts[cut] <= cp.capacity_threshold[cut]))
         {
             self.push_i32(cp.propagatecutinds, cut as i32);
             cp.propagatecutflags[cut] |= 1;
@@ -1815,7 +1977,11 @@ impl<'a> Dom<'a> {
         let col = chg.column as usize;
         let prev_pos;
         let stacksize = self.domchgstack.len() as i32;
+        let integral = !self.is_continuous(col);
         if chg.boundtype == LOWER {
+            if integral {
+                chg.boundval = (chg.boundval - self.feastol).ceil();
+            }
             if chg.boundval <= self.col_lower[col] {
                 if reason.kind != REASON_BRANCHING {
                     return None;
@@ -1839,6 +2005,9 @@ impl<'a> Dom<'a> {
             prev_pos = self.col_lower_pos[col];
             self.col_lower_pos[col] = stacksize;
         } else {
+            if integral {
+                chg.boundval = (chg.boundval + self.feastol).floor();
+            }
             if chg.boundval >= self.col_upper[col] {
                 if reason.kind != REASON_BRANCHING {
                     return None;
@@ -1868,7 +2037,7 @@ impl<'a> Dom<'a> {
         }
 
         // isBinary
-        let binary = !self.is_continuous(col) && self.col_lower[col] == 0.0 && self.col_upper[col] == 1.0;
+        let binary = integral && self.col_lower[col] == 0.0 && self.col_upper[col] == 1.0;
 
         let oldbound = self.do_change_bound(chg);
 
@@ -1972,14 +2141,13 @@ impl<'a> Dom<'a> {
                 return true;
             }
         }
-        false
+        !*self.infeasible && self.dual_fix.is_active()
     }
 
     /// The model-row part of propagate(): the bound changes of each row in
     /// `rows`, at changedbounds[2 * ARstart[row]..], their numbers (upper
     /// side, lower side) in `counts`
     pub fn propagate_model_rows(&mut self, rows: &[i32], counts: &mut [[i32; 2]], changedbounds: &mut [DomChg]) {
-        let feastol = self.feastol;
         for (k, &r) in rows.iter().enumerate() {
             let i = r as usize;
             let s = self.ar_start[i] as usize;
@@ -1990,7 +2158,7 @@ impl<'a> Dom<'a> {
             let mut cap = None;
             counts[k] = [0, 0];
 
-            if ru != INF && (self.activitymaxinf[i] != 0 || self.activitymax[i] > ru + feastol) {
+            if !self.row_upper_redundant(i) {
                 self.activitymin[i].renormalize();
                 let (n, c) = self.bounds().propagate_row_cap(
                     index,
@@ -2005,7 +2173,7 @@ impl<'a> Dom<'a> {
                 cap = Some(c);
             }
 
-            if rl != -INF && (self.activitymininf[i] != 0 || self.activitymin[i] < rl - feastol) {
+            if !self.row_lower_redundant(i) {
                 self.activitymax[i].renormalize();
                 let (amax, nmax) = (self.activitymax[i], self.activitymaxinf[i]);
                 let out = &mut changedbounds[2 * s + counts[k][0] as usize..];
@@ -2226,7 +2394,7 @@ impl Ctx {
     ) -> bool {
         let (bound, accept) = {
             let d = self.dom();
-            if (boundval * K_HIGHS_TINY).to_f64().abs() > d.feastol {
+            if boundval.abs() * K_HIGHS_TINY > d.feastol {
                 return false;
             }
             let rounding = if HIGHS_1_15 { d.feastol } else { max2(rounding, d.feastol) };
@@ -2273,6 +2441,111 @@ impl Ctx {
             };
             self.change_bound(chg, reason);
         }
+    }
+
+    /// DualFixProbingPropagation::propagate: the columns that lose their
+    /// last lock by the sides that are redundant now
+    fn dual_fix_propagate(&mut self) {
+        let dom = self.dom();
+        let mut ptr = dom.dual_fix;
+        let d = &mut *ptr;
+        while d.num_propagated < d.sides.len() {
+            let side = d.sides[d.num_propagated];
+            d.num_propagated += 1;
+            let (index, value) = dom.row(side as usize / 2);
+            for (&col, &val) in index.iter().zip(value) {
+                let c = col as usize;
+                if dom.is_fixed(c) || val == 0.0 {
+                    continue;
+                }
+                let bound = ((val > 0.0) == (side % 2 == 1)) as usize;
+                let cost = dom.col_cost[c];
+                if if bound == 1 { cost > 0.0 } else { cost < 0.0 } {
+                    continue;
+                }
+                if d.unlocked[0][c] == 0 && d.unlocked[1][c] == 0 {
+                    d.touched.push(col);
+                }
+                d.unlocked[bound][c] += 1;
+                if d.unlocked[bound][c] == d.locks[bound][c] && d.is_candidate[c] == 0 {
+                    d.candidates.push(col);
+                    d.is_candidate[c] = 1;
+                }
+            }
+        }
+
+        // (a bound change below only adds sides)
+        let candidates = std::mem::take(&mut d.candidates);
+        for &col in &candidates {
+            let c = col as usize;
+            let dom = self.dom();
+            if dom.is_fixed(c) {
+                continue;
+            }
+            let mut ptr = dom.dual_fix;
+            let d = &mut *ptr;
+            let cost = dom.col_cost[c];
+            let (lower, upper) = (dom.col_lower[c], dom.col_upper[c]);
+            let to_lower = lower != -INF && cost >= 0.0 && d.unlocked[0][c] == d.locks[0][c];
+            let to_upper = upper != INF && cost <= 0.0 && d.unlocked[1][c] == d.locks[1][c];
+            if !to_lower && !to_upper {
+                continue;
+            }
+            if cost == 0.0 {
+                let bound = d.zero_cost_bound[c].unwrap_or(!to_lower as usize);
+                if [to_lower, to_upper][bound] {
+                    d.zero_cost.push((col, bound));
+                }
+                continue;
+            }
+            self.fix_at(col, !to_lower);
+            if self.infeasible() {
+                break;
+            }
+        }
+        let mut ptr = self.dom().dual_fix;
+        for &col in &candidates {
+            ptr.is_candidate[col as usize] = 0;
+        }
+    }
+
+    /// propagateZeroCosts
+    fn dual_fix_propagate_zero_costs(&mut self) {
+        let mut ptr = self.dom().dual_fix;
+        if ptr.zero_cost.is_empty() {
+            return;
+        }
+        if ptr.lifting.is_some() {
+            // SAFETY: reads the domain's redundant rows and stores them for
+            // the literal; no view is alive
+            unsafe { ((*self.c).store_lifting)((*self.c).dom) };
+            ptr.lifting = None;
+        }
+        ptr.applying_zero_cost = true;
+        if ptr.zero_cost_start == i32::MAX {
+            ptr.zero_cost_start = self.dom().domchgstack.len() as i32;
+        }
+        for (col, bound) in std::mem::take(&mut ptr.zero_cost) {
+            if self.dom().is_fixed(col as usize) {
+                continue;
+            }
+            self.fix_at(col, bound == 1);
+            if self.infeasible() {
+                break;
+            }
+            ptr.zero_cost_bound[col as usize] = Some(bound);
+        }
+    }
+
+    /// Fixes the column at its upper or lower bound
+    fn fix_at(&mut self, column: i32, at_upper: bool) {
+        let dom = self.dom();
+        let chg = if at_upper {
+            DomChg { boundval: dom.col_upper[column as usize], column, boundtype: LOWER }
+        } else {
+            DomChg { boundval: dom.col_lower[column as usize], column, boundtype: UPPER }
+        };
+        self.change_bound(chg, Reason::UNSPECIFIED);
     }
 
     /// Whether chg would not tighten the current bound
@@ -2518,6 +2791,13 @@ impl Ctx {
                     }
                 }
                 self.dom().scratch_inds.clear();
+            }
+
+            if !self.infeasible() && self.dom().dual_fix.is_active() {
+                self.dual_fix_propagate();
+            }
+            if !self.infeasible() && self.dom().dual_fix.enabled && !self.dom().have_propagation_rows() {
+                self.dual_fix_propagate_zero_costs();
             }
         }
         true

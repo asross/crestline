@@ -29,6 +29,9 @@ jobs:
   # crest against the C++ highs app of a pinned HiGHS commit (gcc, no FMA
   # contraction): outputs must match (bench/quick_check.sh)
   oracle:
+    # On highs-sync the exact mode follows HiGHS 84acc16, not the C++ app
+    # below: the reference is switched at the end of the sync
+    if: github.ref != 'refs/heads/highs-sync'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
