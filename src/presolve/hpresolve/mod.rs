@@ -25,6 +25,7 @@ mod clique_table;
 mod cols;
 mod dominated;
 pub mod ffi;
+mod knapsack;
 mod mip;
 mod parallel;
 mod record;

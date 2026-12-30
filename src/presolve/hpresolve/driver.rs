@@ -675,6 +675,7 @@ impl<'h> Presolve<'h> {
             let mut num_parallel_row_col_calls = 0;
             let mut try_sparsify = !self.may_require_basis_postsolve;
             let mut try_probing = self.mip.is_some();
+            let mut try_knapsack = self.mip.is_some();
             let mut num_cliques_before_probing = -1;
             let mut domcol_after_probing_called = false;
             let mut dependent_equations_called = self.mip.is_some();
@@ -765,6 +766,12 @@ impl<'h> Presolve<'h> {
                     if self.problem_size_reduction() > 0.05 {
                         continue;
                     }
+                }
+
+                if try_knapsack && self.analysis.allow_rule[RULE_KNAPSACK] {
+                    self.strengthen_knapsacks()?;
+                    try_knapsack = false;
+                    self.fast_presolve_loop()?;
                 }
 
                 if self.mip.is_some() && self.analysis.allow_rule[RULE_ENUMERATION] {
