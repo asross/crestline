@@ -447,6 +447,7 @@ pub fn add_rows<F: Buf<f64>, I: Buf<i32>, U: Buf<u8>, S: Buf<u8>>(
     // the DSE weights of the existing rows unchanged
     let lps = h.lps();
     lps.lp.num_row = lp.num_row;
+    lps.lp.stamp.clear();
     lps.add_rows(lp.num_row - num_new_row, lp.num_row);
     h.ekk_clear_shell();
     return_status

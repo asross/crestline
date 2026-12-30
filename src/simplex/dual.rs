@@ -568,12 +568,19 @@ impl<'a> Dual<'a> {
         }
         // Determine the duals without cost perturbation: unless just
         // computed by initialiseForSolve with these costs (which it set)
+        // (with their infeasibilities)
         if !x.fresh_unperturbed_dual.get() {
             self.initialise_cost(false);
             self.compute_dual();
+            self.e.compute_simplex_dual_infeasible();
         }
         x.fresh_unperturbed_dual.set(false);
-        self.e.compute_simplex_dual_infeasible();
+        debug_assert!({
+            let e = &mut self.e;
+            let was = (*e.num_dual_infeasibilities, *e.max_dual_infeasibility, *e.sum_dual_infeasibilities);
+            e.compute_simplex_dual_infeasible();
+            was == (*e.num_dual_infeasibilities, *e.max_dual_infeasibility, *e.sum_dual_infeasibilities)
+        });
         // Record whether the solution with unperturbed costs is dual
         // feasible
         let dual_feasible_with_unperturbed_costs = *self.e.num_dual_infeasibilities == 0;
@@ -1316,11 +1323,23 @@ impl<'a> Dual<'a> {
         self.dev(msg::CLEANUP_SHIFT, &[], &[]);
         // Without perturbed or shifted costs, and no basis change since the
         // rebuild computed the dual values, they hold
-        let duals_hold = !*self.e.costs_perturbed && !*self.e.costs_shifted && x.has_fresh_rebuild.get();
+        let costs_hold = !*self.e.costs_perturbed && !*self.e.costs_shifted;
+        let duals_hold = costs_hold && x.has_fresh_rebuild.get();
+        // Phase 2 has the LP's bounds
+        let bounds_hold = self.solve_phase == PHASE_2 && !*self.e.bounds_perturbed && !*self.e.bounds_shifted;
         // Remove perturbation and don't permit further perturbation
-        self.initialise_cost(false);
+        if !(costs_hold && bounds_hold) {
+            self.initialise_cost(false);
+            self.e.initialise_bound(ALGORITHM_DUAL, self.solve_phase, false);
+        }
         x.allow_cost_perturbation.set(false);
-        self.e.initialise_bound(ALGORITHM_DUAL, self.solve_phase, false);
+        debug_assert!({
+            let work = |e: &EkkView| [&*e.work_cost, &*e.work_shift, &*e.work_lower, &*e.work_upper, &*e.work_range].concat();
+            let was = work(&self.e);
+            self.initialise_cost(false);
+            self.e.initialise_bound(ALGORITHM_DUAL, self.solve_phase, false);
+            was == work(&self.e)
+        });
         // Compute the dual values
         if !duals_hold {
             self.compute_dual();
