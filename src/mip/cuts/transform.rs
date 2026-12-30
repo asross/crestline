@@ -2,9 +2,8 @@
 //! simple and variable bounds, complementation of integers), and
 //! HighsLpAggregator, on a [`SepaRound`].
 
-use super::product;
 use super::round::*;
-use crate::mip::domain::{term_is_zero, HIGHS_1_15};
+use crate::mip::domain::{product, term_is_zero, HIGHS_1_15};
 use crate::util::cdouble::CDouble;
 
 impl SepaRound {
@@ -455,7 +454,7 @@ impl SepaRound {
         for (&j, &v) in self.ar_index[s..e].iter().zip(&self.ar_value[s..e]) {
             self.aggr.add(j, product(weight, v));
         }
-        self.aggr.add_f64((self.num_col + row) as i32, -weight);
+        self.aggr.add((self.num_col + row) as i32, -weight);
     }
 
     /// HighsLpAggregator::getCurrentAggregation

@@ -34,7 +34,7 @@ mod enumeration;
 mod probing;
 
 use crate::mip::clique::CliqueTable;
-use crate::mip::domain::{term_is_zero, HIGHS_1_15};
+use crate::mip::domain::{rounded_size, term_is_zero, HIGHS_1_15, ROUNDING};
 use crate::mip::implications::Implications;
 use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
@@ -1496,6 +1496,27 @@ impl Presolve<'_> {
         (ok, my_row_lower, my_row_upper)
     }
 
+    /// What rounding errors add to the tolerance of a bound that a row with
+    /// terms of this size gives an integer column of coefficient val (see
+    /// propagate_row_impl in mip/domain.rs)
+    pub(crate) fn rounding_slack(&self, col: usize, val: f64, size: impl FnOnce() -> f64) -> f64 {
+        if HIGHS_1_15 || self.integrality[col] == CONTINUOUS {
+            return 0.0;
+        }
+        std_max(ROUNDING * size() / val.abs() - self.primal_feastol, 0.0)
+    }
+
+    /// The sum of the sizes of a row's terms and side
+    fn row_size(&self, row: i32, side: f64) -> f64 {
+        let mut w = PreOrder::new(self.rowroot[row as usize]);
+        let mut size = rounded_size(1.0, side);
+        while let Some(p) = w.next(&self.ar_left, &self.ar_right) {
+            let (c, a) = (self.a_col[p] as usize, self.a_value[p]);
+            size += std_max(rounded_size(a, self.col_lower[c]), rounded_size(a, self.col_upper[c]));
+        }
+        size
+    }
+
     pub(crate) fn update_col_implied_bounds_nz(&mut self, row: i32, col: i32, val: f64) -> R {
         let (ok, row_lower, row_upper) = self.check_update_col_implied_bounds(row);
         if !ok {
@@ -1523,7 +1544,10 @@ impl Presolve<'_> {
                     s.change_impl_col_upper(col, implied_bound, row);
                 }
                 if update_col_bound {
-                    s.change_col_upper(col, implied_bound)?;
+                    let bound = implied_bound + s.rounding_slack(c, val, || s.row_size(row, row_bnd));
+                    if bound < s.col_upper[c] {
+                        s.change_col_upper(col, bound)?;
+                    }
                 }
             } else {
                 let update_col_bound = s.mip.is_some()
@@ -1533,7 +1557,10 @@ impl Presolve<'_> {
                     s.change_impl_col_lower(col, implied_bound, row);
                 }
                 if update_col_bound {
-                    s.change_col_lower(col, implied_bound)?;
+                    let bound = implied_bound - s.rounding_slack(c, val, || s.row_size(row, row_bnd));
+                    if bound > s.col_lower[c] {
+                        s.change_col_lower(col, bound)?;
+                    }
                 }
             }
             Ok(())

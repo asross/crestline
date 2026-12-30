@@ -850,6 +850,30 @@ pub(crate) const HIGHS_1_15: bool = cfg!(feature = "highs_dual_proofs");
 /// The relative error of a sum of rounded numbers, taken generously
 pub(crate) const ROUNDING: f64 = 4.0 * f64::EPSILON;
 
+/// The size of the term a * b, for ROUNDING: 0 if both are integers, which
+/// are exact
+pub(crate) fn rounded_size(a: f64, b: f64) -> f64 {
+    if b.is_infinite() || (a.fract() == 0.0 && b.fract() == 0.0) {
+        0.0
+    } else {
+        (a * b).abs()
+    }
+}
+
+/// a * b as a term of a double-double sum: exact. HiGHS 1.15.1 rounds the
+/// product first, and HiGHS today still does where rows are added up for a
+/// cut. When big coefficients cancel, that error stays, and a column with
+/// large values multiplies it: on traininstance6 a cut was off by 5e-6,
+/// which was enough to make the next one cut off the optimum
+#[inline(always)]
+pub(crate) fn product(a: f64, b: f64) -> CDouble {
+    if HIGHS_1_15 {
+        CDouble::from(a * b)
+    } else {
+        CDouble::from(a) * b
+    }
+}
+
 /// HighsDomain::termIsZero (PR #3223): a term val * x with x in [lb, ub]
 /// may be dropped when it is at most epsilon in size
 #[inline]
@@ -1031,20 +1055,12 @@ impl<'a> Bounds<'a> {
                 if self.col_upper[c] == INF {
                     return;
                 }
-                if HIGHS_1_15 {
-                    maxactivity += self.col_upper[c] * v;
-                } else {
-                    maxactivity += CDouble::from(self.col_upper[c]) * v;
-                }
+                maxactivity += product(self.col_upper[c], v);
             } else {
                 if self.col_lower[c] == -INF {
                     return;
                 }
-                if HIGHS_1_15 {
-                    maxactivity += self.col_lower[c] * v;
-                } else {
-                    maxactivity += CDouble::from(self.col_lower[c]) * v;
-                }
+                maxactivity += product(self.col_lower[c], v);
             }
         }
 
@@ -1136,7 +1152,7 @@ impl<'a> Bounds<'a> {
         let feastol = self.feastol;
         let mut numchgs = 0;
         // the sum of the terms' sizes (< 0: not computed yet)
-        let mut magnitude = -1.0;
+        let mut size = -1.0;
         let act = activity.to_f64();
         let inf = if lower { INF } else { -INF };
         for (&c, &val) in index.iter().zip(value) {
@@ -1203,17 +1219,14 @@ impl<'a> Bounds<'a> {
             // be more than feastol: x <= 0.99998 for an x of 1, rounded down
             // to 0, made feasible models infeasible (as it does in HiGHS)
             if accept && !HIGHS_1_15 && !self.is_continuous(col) {
-                if magnitude < 0.0 {
-                    magnitude = rhs.abs();
+                if size < 0.0 {
+                    size = rounded_size(1.0, rhs);
                     for (&j, &a) in index.iter().zip(value) {
-                        let (lb, ub) = (self.col_lower[j as usize], self.col_upper[j as usize]);
-                        let c = if lower { activity_contribution_max(a, lb, ub) } else { activity_contribution_min(a, lb, ub) };
-                        if c != inf {
-                            magnitude += c.abs();
-                        }
+                        let at_upper = (a > 0.0) == lower;
+                        size += rounded_size(a, if at_upper { self.col_upper[j as usize] } else { self.col_lower[j as usize] });
                     }
                 }
-                let rounding = ROUNDING * magnitude / val.abs();
+                let rounding = ROUNDING * size / val.abs();
                 if rounding > feastol {
                     (bound, accept) = adjusted(rounding);
                 }

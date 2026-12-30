@@ -3,8 +3,7 @@
 //! heuristic, and their postprocessing. Step for step as the C++,
 //! including where clang fuses `a + b * c`.
 
-use super::product;
-use crate::mip::domain::HIGHS_1_15;
+use crate::mip::domain::{product, HIGHS_1_15};
 use crate::util::fma::ClangFma;
 use super::integers::{frexp, integral_scale, is_integral, ldexp, nearest_integer};
 use super::round::{MinCpp, SepaRound, K_HIGHS_INF};
