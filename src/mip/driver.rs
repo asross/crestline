@@ -295,7 +295,7 @@ impl MipData {
     /// processNode (the task of processNodes for worker i), and further
     /// nodes while the round lasts
     pub fn process_node(&self, ctx: &ProcessCtx, i: i64) {
-        self.process_one_node(ctx, i, true);
+        let mut plunged = self.process_one_node(ctx, i, true);
         if let Some(r) = &ctx.round {
             r.first.fetch_sub(1, Relaxed);
             while !r.over() {
@@ -306,10 +306,10 @@ impl MipData {
                 if !self.next_node(r, i) {
                     break;
                 }
-                self.process_one_node(ctx, i, false);
+                plunged |= self.process_one_node(ctx, i, false);
             }
         }
-        if ctx.node_lim == IINF {
+        if plunged && ctx.node_lim == IINF {
             // SAFETY: each task writes its own worker's vote
             unsafe {
                 let run = &*ctx.run;
@@ -345,25 +345,25 @@ impl MipData {
     }
 
     /// A node of worker i: its LP and cuts, the heuristics (`first` only)
-    /// and a plunge from it
-    fn process_one_node(&self, ctx: &ProcessCtx, i: i64, first: bool) {
+    /// and a plunge from it; false if it ends before the plunge
+    fn process_one_node(&self, ctx: &ProcessCtx, i: i64, first: bool) -> bool {
         let parallel = self.parallel();
         let mut nodes_explored: i64 = -self.worker_nnodes(i);
         if !ctx.skip_separation {
             self.d(op::EVALUATE_NODE, i, 0.0);
             if self.d(op::PRUNE_NODE, i, 0.0) != 0.0 {
-                return;
+                return false;
             }
             if !parallel {
                 if self.check_limits_rs(0) {
-                    return;
+                    return false;
                 }
                 self.print_display_line(src::NONE);
             } else if self.d(op::SEARCH_CHECK_LOCAL_LIMITS, i, 0.0) != 0.0 {
-                return;
+                return false;
             }
             if self.d(op::SEPARATE_AND_STORE_BASIS, i, 0.0) != 0.0 {
-                return;
+                return false;
             }
         }
         self.d(op::CONFLICT_PERFORM_AGING, i, 0.0);
@@ -405,6 +405,7 @@ impl MipData {
                 self.print_display_line(src::NONE);
             }
         }
+        true
     }
 
     /// runHeuristics: true if the processing of the node stops
