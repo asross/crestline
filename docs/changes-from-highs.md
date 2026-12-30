@@ -90,7 +90,9 @@ Fixed after 0.1.8: the active-set QP solver's search direction (a wrong
 sign, a stale sparsity pattern) and its factor
 ([#3322](https://github.com/ERGO-Code/HiGHS/pull/3322)); the QP of
 [#2894](https://github.com/ERGO-Code/HiGHS/issues/2894) ended in "Solve
-error" for 23.633.
+error" for 23.633. And its start: the small values of the feasibility LP's
+solution were set to zero even if that left rows infeasible
+([#3836](https://github.com/ERGO-Code/HiGHS/pull/3836)).
 
 The fixes cost no speed that we can measure: against 0.1.7, MIPLIB at 300 s
 gives 93 = 93 solved on one thread (x86-64, time 0.985 [0.967, 1.002]) and
