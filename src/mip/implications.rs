@@ -56,9 +56,14 @@ pub struct CImp {
     /// nodequeue.numNodesDown/Up(col)
     pub num_nodes_down: unsafe extern "C" fn(*mut c_void, i32) -> i64,
     pub num_nodes_up: unsafe extern "C" fn(*mut c_void, i32) -> i64,
-    /// computeImplications' lifting: start recording redundant rows
-    /// (if storeLiftingOpportunity is set), and store them for (col, val)
-    pub lifting_begin: unsafe extern "C" fn(*mut c_void),
+    /// before col is probed at val: start recording redundant rows (if
+    /// storeLiftingOpportunity is set) and the dual fixing. False if that is
+    /// not active
+    pub probe_begin: unsafe extern "C" fn(*mut c_void, i32, bool) -> bool,
+    /// ends the dual fixing: the length of the domain change stack before
+    /// the first fixing that is only one choice, i32::MAX if there is none
+    pub dual_fix_end: unsafe extern "C" fn(*mut c_void) -> i32,
+    /// store the redundant rows for (col, val)
     pub lifting_store: unsafe extern "C" fn(*mut c_void, i32, bool),
     /// globaldom.getDomainChangeReason()[k] as (type, index)
     pub domchg_reason: unsafe extern "C" fn(*mut c_void, i32, *mut i32) -> i32,
@@ -142,6 +147,11 @@ pub struct Implications {
     row_to_var_bounds: Vec<HighsHashTree<i32, i32>>,
     pub substitutions: Vec<Substitution>,
     colsubstituted: Vec<u8>,
+    /// TentativeFixing by binary column: the bound (LOWER or UPPER) at which
+    /// the current probe down [0] and up [1] fixes it, a dual fixing
+    /// included, or -1; and the columns with one
+    tentative: Vec<[i32; 2]>,
+    tentative_cols: Vec<i32>,
 }
 
 fn calc_max_var_bounds(numcol: i32) -> i64 {
@@ -163,6 +173,8 @@ impl Implications {
             row_to_var_bounds: Vec::new(),
             substitutions: Vec::new(),
             colsubstituted: Vec::new(),
+            tentative: Vec::new(),
+            tentative_cols: Vec::new(),
         };
         t.resize(numcol, numrow);
         t
@@ -174,6 +186,7 @@ impl Implications {
         self.has_probed.resize(2 * n, 0);
         self.reverse_implications.resize_with(n, HighsHashTree::new);
         self.colsubstituted.resize(n, 0);
+        self.tentative.resize(n, [-1; 2]);
         self.vubs.resize_with(n, HighsHashTree::new);
         self.vlbs.resize_with(n, HighsHashTree::new);
         self.row_to_var_bounds.resize_with(m, HighsHashTree::new);
@@ -186,6 +199,24 @@ impl Implications {
 
     pub fn probed_before(&self, col: i32, val: bool) -> bool {
         self.has_probed[impl_idx(col, val)] != 0
+    }
+
+    /// recordTentativeCliques: the first fixing of a binary column by the
+    /// probe up or down
+    fn record_tentative(&mut self, d: &DomChg, up: bool) {
+        let t = &mut self.tentative[d.column as usize];
+        if *t == [-1; 2] {
+            self.tentative_cols.push(d.column);
+        }
+        if t[up as usize] == -1 {
+            t[up as usize] = if d.boundtype == LOWER { UPPER } else { LOWER };
+        }
+    }
+
+    fn clear_tentative(&mut self) {
+        for col in self.tentative_cols.drain(..) {
+            self.tentative[col as usize] = [-1; 2];
+        }
     }
 
     /// addImplication
@@ -725,7 +756,7 @@ impl ICtx {
         if g.infeasible() || g.is_fixed(col) {
             return None;
         }
-        cb!(imp, lifting_begin);
+        let dual_fix = cb!(imp, probe_begin, col, val);
         let changedend = cb!(imp, changed_cols_len);
         let stackimplicstart = g.domchg_len() as i32 + 1;
         let mut num_implications = -stackimplicstart;
@@ -737,6 +768,9 @@ impl ICtx {
         let is_infeasible = || {
             if !g.infeasible() {
                 return false;
+            }
+            if dual_fix {
+                cb!(imp, dual_fix_end);
             }
             cb!(imp, lifting_store, col, val);
             cb!(imp, backtrack, changedend);
@@ -750,11 +784,17 @@ impl ICtx {
         if is_infeasible() {
             return None;
         }
+        let safe_stack_end = if dual_fix { cb!(imp, dual_fix_end) } else { i32::MAX };
         let stackimplicend = g.domchg_len() as i32;
         num_implications += stackimplicend;
         cb!(imp, add_inference_observation, col, num_implications, val);
 
+        let mut stack: Vec<DomChg> = Vec::new();
+        if dual_fix {
+            stack.extend((stackimplicstart..stackimplicend).map(|i| g.domchg(i as usize)));
+        }
         let mut implics: Vec<DomChg> = Vec::with_capacity(num_implications.max(0) as usize);
+        let mut num_safe = 0;
         let num_entries = cb!(imp, clique_num_entries);
         let max_entries = 100000 + imp.num_nonzero;
         for i in stackimplicstart..stackimplicend {
@@ -764,9 +804,22 @@ impl ICtx {
                 continue;
             }
             implics.push(g.domchg(i as usize));
+            num_safe += (i < safe_stack_end) as usize;
         }
         cb!(imp, lifting_store, col, val);
         cb!(imp, backtrack, changedend);
+
+        for d in &stack {
+            if g.is_binary(d.column) {
+                self.t().record_tentative(d, val);
+            }
+        }
+
+        // the changes after the first choice are no implications, but the
+        // probes in both directions together can still use them
+        let mut chosen = implics.split_off(num_safe);
+        let n = partition(&mut chosen, |a| !g.is_binary(a.column));
+        chosen.truncate(n);
 
         let binstart = partition(&mut implics, |a| !g.is_binary(a.column));
         let mut clique = [CliqueVar::new(col, val as i32), CliqueVar::default()];
@@ -807,6 +860,7 @@ impl ICtx {
             };
             t.add_implication(idx, d.column, implic, g.is_integral(d.column), g.feastol);
         }
+        implics.append(&mut chosen);
         pdqsort(&mut implics, |a, b| a.column < b.column);
         Some(implics)
     }
@@ -821,6 +875,7 @@ impl ICtx {
         {
             return false;
         }
+        self.t().clear_tentative();
         let mut implics = [Vec::new(), Vec::new()];
         for val in [true, false] {
             let i = self.compute_implications(col, val);
@@ -828,6 +883,29 @@ impl ICtx {
                 return true;
             }
             implics[val as usize] = i.unwrap();
+        }
+
+        // the binary columns that both probes fix: always at the same bound,
+        // or together with col
+        for k in 0..self.t().tentative_cols.len() {
+            let t = self.t();
+            let bin = t.tentative_cols[k];
+            let [down, up] = t.tentative[bin as usize];
+            if !g.is_binary(bin) || t.colsubstituted[bin as usize] != 0 || down == -1 || up == -1 {
+                continue;
+            }
+            if down == up {
+                g.fix_col(bin, if down == LOWER { g.lower(bin) } else { g.upper(bin) });
+            } else if !cb!(imp, clique_is_full) {
+                let val = (down == UPPER) as i32;
+                let mut clique = [CliqueVar::new(col, 1), CliqueVar::new(bin, val)];
+                cb!(imp, add_clique2, clique.as_mut_ptr());
+                clique = [CliqueVar::new(col, 0), CliqueVar::new(bin, 1 - val)];
+                cb!(imp, add_clique2, clique.as_mut_ptr());
+            }
+            if g.infeasible() {
+                return true;
+            }
         }
 
         let [implicsdown, implicsup] = implics;

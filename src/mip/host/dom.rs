@@ -17,7 +17,7 @@ use crate::mip::clique::CDom;
 use crate::mip::conflict::CConflict;
 use crate::mip::domain::poolprop_ffi as pp;
 use crate::mip::domain::{
-    HIGHS_1_15,
+    DualFixProbing, HIGHS_1_15,
     self as dm, CBounds, CConfProp, CCutProp, CDomain, CSlice, ConfPropState, CutPropState, Ctx, DomChg, DomainVecs,
     PrevBound, Ptr, Reason, StdVec, LOWER, UPPER,
 };
@@ -84,6 +84,7 @@ pub struct DomS {
     /// see cb_implications
     implication_depth: i32,
     pending_implications: Vec<i32>,
+    pub dual_fix: DualFixProbing,
 }
 
 // SAFETY: as the solver's
@@ -117,6 +118,7 @@ impl DomS {
             record_redundant_rows: false,
             implication_depth: 0,
             pending_implications: Vec::new(),
+            dual_fix: DualFixProbing::default(),
         })
     }
 
@@ -137,6 +139,7 @@ impl DomS {
             record_redundant_rows: false,
             implication_depth: 0,
             pending_implications: Vec::new(),
+            dual_fix: DualFixProbing::default(),
         });
         let dp: *mut DomS = &mut *d;
         for cp in &other.cutprops {
@@ -375,12 +378,15 @@ impl DomS {
             infeasible_reason: Ptr(&mut self.infeasible_reason),
             infeasible_pos: Ptr(&mut self.infeasible_pos),
             record_redundant_rows: Ptr(&mut self.record_redundant_rows),
+            dual_fix: Ptr(&mut self.dual_fix),
+            col_cost: CSlice::of(&model.col_cost),
             cutpools: CSlice::of(&[]),
             conflictpools: CSlice::of(&[]),
             objprop,
             dom: self as *mut DomS as *mut c_void,
             implications: cb_implications,
             redundant_row: cb_redundant_row,
+            store_lifting: cb_store_lifting,
             cut_reset_age: cb_cut_reset_age,
             conflict_reset_age: cb_conflict_reset_age,
             reserve_i32: dm::highs_rs_reserve_i32,
@@ -437,6 +443,13 @@ impl DomS {
         let v = self.view();
         // SAFETY: the domain's view
         unsafe { dm::ffi::highs_rs_domain_compute_row_activities(v) };
+    }
+
+    /// DualFixProbingPropagation::beginProbing
+    pub fn begin_dual_fix(&mut self, lifting: Option<(i32, bool)>) {
+        let v = self.view();
+        // SAFETY: the domain's view
+        unsafe { Ctx::new(v) }.dom().dual_fix_begin(lifting);
     }
 
     /// changeBound(boundchg, reason)
@@ -902,6 +915,14 @@ unsafe extern "C" fn cb_implications(p: *mut c_void, mut col: i32, mut val: i32)
         dom(p).pending_implications.clear();
     }
     dom(p).implication_depth -= 1;
+}
+
+/// storeLiftingOpportunities for the literal of dual_fix
+unsafe extern "C" fn cb_store_lifting(p: *mut c_void) {
+    let d = dom(p);
+    let (col, val) = d.dual_fix.lifting.unwrap();
+    let ms = &*d.mipsolver;
+    ms.d().implications.store_lifting_opportunities(col, val);
 }
 
 unsafe extern "C" fn cb_redundant_row(p: *mut c_void, row: i32) {

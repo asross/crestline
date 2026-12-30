@@ -119,6 +119,11 @@ impl Presolve<'_> {
         let mut log_tt = tt0;
         let mut log_i_bin_probed = i_bin_probed;
 
+        let dual_fix = self.analysis.allow_rule[RULE_DUAL_FIX_PROBING] && !submip;
+        if dual_fix {
+            d.dom().dual_fix_start();
+        }
+
         let mut result = Ok(true);
         for &(_, _, _, i) in &binaries {
             i_bin += 1;
@@ -188,7 +193,10 @@ impl Presolve<'_> {
 
             let mut num_bound_chgs = 0;
             let mut num_new_cliques = -self.cliquetable().num_cliques_total();
-            if !self.host.probe(i, &mut num_bound_chgs) {
+            d.dom().dual_fix.active = dual_fix;
+            let probed = self.host.probe(i, &mut num_bound_chgs);
+            d.dom().dual_fix.active = false;
+            if !probed {
                 continue;
             }
             self.probing_contingent += num_bound_chgs as i64;

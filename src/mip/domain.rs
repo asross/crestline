@@ -611,6 +611,68 @@ impl CConfProp {
     }
 }
 
+/// HighsDomain::DualFixProbingPropagation: while a binary column is probed,
+/// fixes the columns that no row holds back any more from the bound which
+/// their cost prefers, or does not mind, as rows become redundant
+#[derive(Default)]
+pub struct DualFixProbing {
+    /// the rows that become redundant are tracked
+    pub active: bool,
+    /// a column is being probed
+    enabled: bool,
+    /// the redundant sides of rows, as 2 * row, + 1 for the upper side, and
+    /// whether a side is one of them
+    sides: Vec<i32>,
+    is_redundant: Vec<u8>,
+    /// how many of them have been propagated
+    num_propagated: usize,
+    /// the first ones are redundant for the global bounds; `num_counted` of
+    /// those no longer count as locks
+    num_global: usize,
+    num_counted: usize,
+    /// by column: the sides that keep it from its lower [0] and upper [1]
+    /// bound, and how many of these are redundant while probing
+    locks: [Vec<i32>; 2],
+    unlocked: [Vec<i32>; 2],
+    /// the columns with entries in `unlocked`
+    touched: Vec<i32>,
+    /// the columns that may be fixed
+    candidates: Vec<i32>,
+    is_candidate: Vec<u8>,
+    global_candidates: Vec<i32>,
+    /// the columns without cost and the bound to fix them at (0 or 1 as in
+    /// locks): they wait until nothing else is left to propagate
+    zero_cost: Vec<(i32, usize)>,
+    /// the bound at which such a column was fixed before, which it keeps
+    zero_cost_bound: Vec<Option<usize>>,
+    applying_zero_cost: bool,
+    /// the size of the domain change stack before the first of them, i32::MAX
+    /// if there was none: the changes from there on are only one choice
+    pub zero_cost_start: i32,
+    /// the literal whose lifting opportunities are stored before them
+    pub lifting: Option<(i32, bool)>,
+}
+
+impl DualFixProbing {
+    fn is_active(&self) -> bool {
+        self.enabled && (!self.candidates.is_empty() || self.sides.len() > self.num_propagated)
+    }
+
+    pub fn end_probing(&mut self) {
+        self.enabled = false;
+        for &side in &self.sides[self.num_global..] {
+            self.is_redundant[side as usize] = 0;
+        }
+        self.sides.truncate(self.num_global);
+        self.zero_cost.clear();
+        self.applying_zero_cost = false;
+        self.lifting = None;
+        for col in self.candidates.drain(..) {
+            self.is_candidate[col as usize] = 0;
+        }
+    }
+}
+
 /// HighsDomain's data, filled by highs_rs::DomainAccess, mirrored by
 /// highs_rs::Domain in highs/mip/HighsDomainRustView.h
 #[repr(C)]
@@ -655,6 +717,8 @@ pub struct CDomain {
     pub(crate) infeasible_reason: Ptr<Reason>,
     pub(crate) infeasible_pos: Ptr<i32>,
     pub(crate) record_redundant_rows: Ptr<bool>,
+    pub(crate) dual_fix: Ptr<DualFixProbing>,
+    pub(crate) col_cost: CSlice<f64>,
     pub(crate) cutpools: CSlice<CCutProp>,
     pub(crate) conflictpools: CSlice<CConfProp>,
     pub(crate) objprop: CObjProp,
@@ -662,6 +726,8 @@ pub struct CDomain {
     pub(crate) dom: *mut c_void,
     pub(crate) implications: unsafe extern "C" fn(*mut c_void, i32, i32),
     pub(crate) redundant_row: unsafe extern "C" fn(*mut c_void, i32),
+    /// stores the lifting opportunities of dual_fix.lifting
+    pub(crate) store_lifting: unsafe extern "C" fn(*mut c_void),
     pub(crate) cut_reset_age: unsafe extern "C" fn(*mut c_void, i32, i32),
     pub(crate) conflict_reset_age: unsafe extern "C" fn(*mut c_void, i32, i32),
     pub(crate) reserve_i32: ReserveFn,
@@ -1473,6 +1539,97 @@ impl<'a> Dom<'a> {
         }
     }
 
+    /// updateLhsRedundant (upper = false) / updateRhsRedundant (upper =
+    /// true): tracks the side if it has become redundant
+    fn dual_fix_track(&mut self, row: usize, upper: bool) {
+        let side = 2 * row + upper as usize;
+        let bound = if upper { self.row_upper[row] } else { self.row_lower[row] };
+        if self.dual_fix.is_redundant[side] != 0 || bound.abs() == INF {
+            return;
+        }
+        if if upper { self.row_upper_redundant(row) } else { self.row_lower_redundant(row) } {
+            let d = &mut *self.dual_fix;
+            d.sides.push(side as i32);
+            d.is_redundant[side] = 1;
+            d.num_global += !d.enabled as usize;
+        }
+    }
+
+    /// recomputeLocks: for the model and the global bounds as they are
+    pub fn dual_fix_start(&mut self) {
+        let (ncol, nrow) = (self.col_lower.len(), self.row_lower.len());
+        *self.dual_fix = DualFixProbing {
+            is_redundant: vec![0; 2 * nrow],
+            locks: [vec![0; ncol], vec![0; ncol]],
+            unlocked: [vec![0; ncol], vec![0; ncol]],
+            is_candidate: vec![0; ncol],
+            zero_cost_bound: vec![None; ncol],
+            zero_cost_start: i32::MAX,
+            ..Default::default()
+        };
+        for col in 0..ncol {
+            for k in self.a_start[col] as usize..self.a_start[col + 1] as usize {
+                let row = self.a_index[k] as usize;
+                let positive = self.a_value[k] > 0.0;
+                if self.row_upper[row] != INF {
+                    self.dual_fix.locks[positive as usize][col] += 1;
+                }
+                if self.row_lower[row] != -INF {
+                    self.dual_fix.locks[!positive as usize][col] += 1;
+                }
+            }
+        }
+        for row in 0..nrow {
+            self.dual_fix_track(row, true);
+            self.dual_fix_track(row, false);
+        }
+    }
+
+    /// beginProbing; `lifting` as the field
+    pub fn dual_fix_begin(&mut self, lifting: Option<(i32, bool)>) {
+        let mut ptr = self.dual_fix;
+        let d = &mut *ptr;
+        d.num_propagated = d.num_global;
+        d.zero_cost.clear();
+        d.zero_cost_start = i32::MAX;
+        d.applying_zero_cost = false;
+        d.lifting = lifting;
+        d.enabled = true;
+        for col in d.touched.drain(..) {
+            d.unlocked[0][col as usize] = 0;
+            d.unlocked[1][col as usize] = 0;
+        }
+
+        // cacheGlobalRedundantRows: the sides that have become redundant for
+        // the global bounds are no locks any more
+        while d.num_counted < d.num_global {
+            let side = d.sides[d.num_counted];
+            d.num_counted += 1;
+            let (index, value) = self.row(side as usize / 2);
+            for (&col, &val) in index.iter().zip(value) {
+                if val == 0.0 {
+                    continue;
+                }
+                let bound = ((val > 0.0) == (side % 2 == 1)) as usize;
+                let locks = &mut d.locks[bound][col as usize];
+                *locks -= 1;
+                let cost = self.col_cost[col as usize];
+                if *locks == 0 && if bound == 1 { cost <= 0.0 } else { cost >= 0.0 } {
+                    d.global_candidates.push(col);
+                }
+            }
+        }
+        d.global_candidates.retain(|&col| {
+            let c = col as usize;
+            if self.is_fixed(c) || d.is_candidate[c] != 0 {
+                return false;
+            }
+            d.is_candidate[c] = 1;
+            d.candidates.push(col);
+            true
+        });
+    }
+
     /// updateActivityLbChange (upper = false) / updateActivityUbChange
     /// (upper = true)
     #[inline]
@@ -1498,7 +1655,8 @@ impl<'a> Dom<'a> {
         let inf = if upper { INF } else { -INF };
         let start = self.a_start[col] as usize;
         let mut end = self.a_start[col + 1] as usize;
-        let record = *self.record_redundant_rows;
+        let record = *self.record_redundant_rows && !self.dual_fix.applying_zero_cost;
+        let track = self.dual_fix.active && if upper { newbound < oldbound } else { newbound > oldbound };
         // local copies of the slices, so that they stay in registers
         let (mut amin, mut amax, mut nmin, mut nmax) =
             (self.activitymin, self.activitymax, self.activitymininf, self.activitymaxinf);
@@ -1520,6 +1678,9 @@ impl<'a> Dom<'a> {
                 if record && row_lower[row] != -INF && row_upper[row] == INF {
                     self.update_redundant_rows(row);
                 }
+                if track {
+                    self.dual_fix_track(row, false);
+                }
                 if delta <= 0.0 {
                     if thr_applies {
                         cap[row] = max3(cap[row], val.abs() * thr_range, feastol);
@@ -1540,6 +1701,9 @@ impl<'a> Dom<'a> {
                 amax[row] += delta;
                 if record && row_lower[row] == -INF && row_upper[row] != INF {
                     self.update_redundant_rows(row);
+                }
+                if track {
+                    self.dual_fix_track(row, true);
                 }
                 if delta >= 0.0 {
                     if thr_applies {
@@ -1930,7 +2094,7 @@ impl<'a> Dom<'a> {
                 return true;
             }
         }
-        false
+        !*self.infeasible && self.dual_fix.is_active()
     }
 
     /// The model-row part of propagate(): the bound changes of each row in
@@ -2224,6 +2388,111 @@ impl Ctx {
         }
     }
 
+    /// DualFixProbingPropagation::propagate: the columns that lose their
+    /// last lock by the sides that are redundant now
+    fn dual_fix_propagate(&mut self) {
+        let dom = self.dom();
+        let mut ptr = dom.dual_fix;
+        let d = &mut *ptr;
+        while d.num_propagated < d.sides.len() {
+            let side = d.sides[d.num_propagated];
+            d.num_propagated += 1;
+            let (index, value) = dom.row(side as usize / 2);
+            for (&col, &val) in index.iter().zip(value) {
+                let c = col as usize;
+                if dom.is_fixed(c) || val == 0.0 {
+                    continue;
+                }
+                let bound = ((val > 0.0) == (side % 2 == 1)) as usize;
+                let cost = dom.col_cost[c];
+                if if bound == 1 { cost > 0.0 } else { cost < 0.0 } {
+                    continue;
+                }
+                if d.unlocked[0][c] == 0 && d.unlocked[1][c] == 0 {
+                    d.touched.push(col);
+                }
+                d.unlocked[bound][c] += 1;
+                if d.unlocked[bound][c] == d.locks[bound][c] && d.is_candidate[c] == 0 {
+                    d.candidates.push(col);
+                    d.is_candidate[c] = 1;
+                }
+            }
+        }
+
+        // (a bound change below only adds sides)
+        let candidates = std::mem::take(&mut d.candidates);
+        for &col in &candidates {
+            let c = col as usize;
+            let dom = self.dom();
+            if dom.is_fixed(c) {
+                continue;
+            }
+            let mut ptr = dom.dual_fix;
+            let d = &mut *ptr;
+            let cost = dom.col_cost[c];
+            let (lower, upper) = (dom.col_lower[c], dom.col_upper[c]);
+            let to_lower = lower != -INF && cost >= 0.0 && d.unlocked[0][c] == d.locks[0][c];
+            let to_upper = upper != INF && cost <= 0.0 && d.unlocked[1][c] == d.locks[1][c];
+            if !to_lower && !to_upper {
+                continue;
+            }
+            if cost == 0.0 {
+                let bound = d.zero_cost_bound[c].unwrap_or(!to_lower as usize);
+                if [to_lower, to_upper][bound] {
+                    d.zero_cost.push((col, bound));
+                }
+                continue;
+            }
+            self.fix_at(col, !to_lower);
+            if self.infeasible() {
+                break;
+            }
+        }
+        let mut ptr = self.dom().dual_fix;
+        for &col in &candidates {
+            ptr.is_candidate[col as usize] = 0;
+        }
+    }
+
+    /// propagateZeroCosts
+    fn dual_fix_propagate_zero_costs(&mut self) {
+        let mut ptr = self.dom().dual_fix;
+        if ptr.zero_cost.is_empty() {
+            return;
+        }
+        if ptr.lifting.is_some() {
+            // SAFETY: reads the domain's redundant rows and stores them for
+            // the literal; no view is alive
+            unsafe { ((*self.c).store_lifting)((*self.c).dom) };
+            ptr.lifting = None;
+        }
+        ptr.applying_zero_cost = true;
+        if ptr.zero_cost_start == i32::MAX {
+            ptr.zero_cost_start = self.dom().domchgstack.len() as i32;
+        }
+        for (col, bound) in std::mem::take(&mut ptr.zero_cost) {
+            if self.dom().is_fixed(col as usize) {
+                continue;
+            }
+            self.fix_at(col, bound == 1);
+            if self.infeasible() {
+                break;
+            }
+            ptr.zero_cost_bound[col as usize] = Some(bound);
+        }
+    }
+
+    /// Fixes the column at its upper or lower bound
+    fn fix_at(&mut self, column: i32, at_upper: bool) {
+        let dom = self.dom();
+        let chg = if at_upper {
+            DomChg { boundval: dom.col_upper[column as usize], column, boundtype: LOWER }
+        } else {
+            DomChg { boundval: dom.col_lower[column as usize], column, boundtype: UPPER }
+        };
+        self.change_bound(chg, Reason::UNSPECIFIED);
+    }
+
     /// Whether chg would not tighten the current bound
     fn redundant(&mut self, chg: &DomChg) -> bool {
         let d = self.dom();
@@ -2467,6 +2736,13 @@ impl Ctx {
                     }
                 }
                 self.dom().scratch_inds.clear();
+            }
+
+            if !self.infeasible() && self.dom().dual_fix.is_active() {
+                self.dual_fix_propagate();
+            }
+            if !self.infeasible() && self.dom().dual_fix.enabled && !self.dom().have_propagation_rows() {
+                self.dual_fix_propagate_zero_costs();
             }
         }
         true

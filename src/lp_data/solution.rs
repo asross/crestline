@@ -58,8 +58,6 @@ pub struct Info {
     pub crossover_iteration_count: i32,
     pub pdlp_iteration_count: i32,
     pub qp_iteration_count: i32,
-    /// whether IPX centred its solution (CentringStatus)
-    pub centring_status: i32,
     pub primal_solution_status: i32,
     pub dual_solution_status: i32,
     pub basis_validity: i32,
@@ -92,6 +90,8 @@ pub struct Info {
     pub max_complementarity_violation: f64,
     pub primal_dual_objective_error: f64,
     pub primal_dual_integral: f64,
+    /// whether IPX centred its solution (CentringStatus)
+    pub centring_status: i32,
 }
 
 impl Info {
@@ -1663,10 +1663,11 @@ mod tests {
 
     #[test]
     fn layouts() {
-        // HighsInfoStruct and HighsPrimalDualErrors as the C++ lays them out
+        // HighsInfoStruct (of 1.15.1: the centring status is behind it) and
+        // HighsPrimalDualErrors as the C++ lays them out
         assert_eq!(offset_of!(Info, mip_node_count), 8);
         assert_eq!(offset_of!(Info, objective_function_value), 48);
-        assert_eq!(size_of::<Info>(), 280);
+        assert_eq!(offset_of!(Info, centring_status), 280);
         assert_eq!(size_of::<HError>(), 32);
         assert_eq!(size_of::<PrimalDualErrors>(), 184);
     }
