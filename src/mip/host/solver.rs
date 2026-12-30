@@ -303,7 +303,7 @@ impl MipSolver {
         if threads == 1 || !on || self.submip {
             return 1;
         }
-        if self.opts.mip_deterministic || crate::mip::domain::HIGHS_1_15 {
+        if self.opts.mip_deterministic || !self.opts.mip_parallel_rounds || crate::mip::domain::HIGHS_1_15 {
             // more tasks than threads, as their work differs
             return (1.7 * threads as f64).ceil() as i32;
         }
@@ -434,6 +434,7 @@ impl MipSolver {
                 mip_root_lp_effort_from_basis: o.mip_root_lp_effort_from_basis,
                 mip_graph_lns_deep_early: o.mip_graph_lns_deep_early,
                 mip_deterministic: o.mip_deterministic,
+                mip_parallel_rounds: o.mip_parallel_rounds,
                 mip_symmetry_static_orbitopes: o.mip_symmetry_static_orbitopes,
                 mip_graph_lns_flip_first: o.mip_graph_lns_flip_first,
                 mip_graph_lns_flip_memory: o.mip_graph_lns_flip_memory,

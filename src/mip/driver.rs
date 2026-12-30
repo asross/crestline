@@ -612,6 +612,7 @@ unsafe fn search(m: *mut MipData) {
         // (limits on nodes and leaves are only exact without further nodes)
         let o = &md.opts;
         let further_nodes = !o.mip_deterministic
+            && o.mip_parallel_rounds
             && !super::domain::HIGHS_1_15
             && [o.mip_max_nodes, o.mip_max_leaves, o.mip_max_stall_nodes] == [IINF; 3];
         let mut synced = Instant::now(); // the end of the last round
