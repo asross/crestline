@@ -73,6 +73,8 @@ needed them:
   a substitution ([#3268](https://github.com/ERGO-Code/HiGHS/pull/3268)); a merged column split the wrong way in
   postsolve ([#3285](https://github.com/ERGO-Code/HiGHS/pull/3285)); an equation made of a row with an infinite side
   ([#3392](https://github.com/ERGO-Code/HiGHS/pull/3392)); cuts from bounds read too early ([#3985](https://github.com/ERGO-Code/HiGHS/pull/3985));
+  columns fixed where an analytic center sits at a bound although IPX could not centre it
+  ([#3456](https://github.com/ERGO-Code/HiGHS/pull/3456); `3451.mps` in the tests);
 - precision: exact terms in the row activities ([#3184](https://github.com/ERGO-Code/HiGHS/pull/3184)), tolerances no
   smaller than the rounding of what they are compared with ([#3224](https://github.com/ERGO-Code/HiGHS/pull/3224)),
   double-double division ([#3687](https://github.com/ERGO-Code/HiGHS/pull/3687)), pivots below the tolerance
