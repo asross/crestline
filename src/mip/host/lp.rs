@@ -664,6 +664,11 @@ impl LpS {
             if devex_switch {
                 self.set_option("simplex_dse_to_devex_density", OptValue::Double(o.mip_root_lp_devex_density));
             }
+            // The first root LP is scaled where the others are not (new)
+            let scaled = !valid_basis && !ms.submip && !o.mip_lp_scaling && ms.num_row() >= 10000;
+            if scaled {
+                self.set_option("simplex_scale_strategy", OptValue::Int(2));
+            }
             if self.race_ipx == 1 && !valid_basis {
                 let (s, ipx_won) = self.lph().optimize_racing_ipx(o.random_seed, &mut out.extra_iterations);
                 callstatus = s;
@@ -678,6 +683,9 @@ impl LpS {
             }
             if devex_switch {
                 self.set_option("simplex_dse_to_devex_density", OptValue::Double(f64::INFINITY));
+            }
+            if scaled {
+                self.set_option("simplex_scale_strategy", OptValue::Int(0));
             }
         }
         self.set_option("solver", OptValue::Str(&solver));
