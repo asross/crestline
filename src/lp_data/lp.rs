@@ -117,11 +117,39 @@ impl Default for LpCore {
     }
 }
 
+/// Names an LP's data except its bounds: two LPs with the same stamp differ
+/// in their bounds at most. Every other edit must take it away. So a
+/// re-solve after bound changes copies the bounds, not the matrix
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stamp(u64);
+
+impl Stamp {
+    pub fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Stamp(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+    /// Both have one, and it is the same
+    pub fn matches(self, other: Stamp) -> bool {
+        self.0 != 0 && self.0 == other.0
+    }
+    pub fn clear(&mut self) {
+        self.0 = 0;
+    }
+}
+
+impl PartialEq for Stamp {
+    /// Not part of the LP's value
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// The Rust-owned LP: the data and the model name
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Lp {
     pub g: LpCore,
     pub model_name: Vec<u8>,
+    pub stamp: Stamp,
     /// The scaled matrix of the last solve, for the next one
     pub scaled: ScaledMatrix,
 }
@@ -367,6 +395,21 @@ impl Lp {
         lp.has_infinite_cost = v.has_infinite_cost;
         self.model_name.clear();
         self.model_name.extend_from_slice(model_name);
+        self.stamp.clear();
+    }
+
+    /// import from an LP with the same stamp: the bounds
+    ///
+    /// # Safety
+    /// As import
+    pub unsafe fn import_bounds(&mut self, v: &CLp, model_name: &[u8]) {
+        let lp = &mut self.g;
+        copy_into(&mut lp.col_lower, &v.col_lower);
+        copy_into(&mut lp.col_upper, &v.col_upper);
+        copy_into(&mut lp.row_lower, &v.row_lower);
+        copy_into(&mut lp.row_upper, &v.row_upper);
+        lp.is_moved = false;
+        debug_assert_eq!(self.differences(v, model_name), "");
     }
 
     /// The LP data into a C++ LP (the inverse of import; its is_moved_
@@ -470,6 +513,7 @@ impl Lp {
 
     /// HighsLp::clear (the vectors keep their capacity)
     pub fn clear(&mut self) {
+        self.stamp.clear();
         let lp = &mut self.g;
         for v in [&mut lp.col_cost, &mut lp.col_lower, &mut lp.col_upper, &mut lp.row_lower, &mut lp.row_upper] {
             v.clear();

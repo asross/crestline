@@ -1081,6 +1081,13 @@ fn lp_basic_infeasibilities(model_status: &mut i32, info: &mut Info, lp: &LpRef,
     let (mut max_semi, mut sum_semi) = (0.0, 0.0);
     let mut visit = |lower: f64, upper: f64, value: f64, dual: f64, integrality: u8| {
         let dual = dual * lp.sense;
+        // Nearly all are within their bounds, with a dual value of the
+        // right sign for the nearer one: nothing to add up
+        let middle = (lower + upper) * 0.5;
+        let dual_fits = dual == 0.0 || (dual > 0.0 && value < middle) || (dual < 0.0 && value >= middle) || lower == upper;
+        if lower <= value && value <= upper && dual_fits && integrality <= var_type::INTEGER {
+            return;
+        }
         let v = get_variable_kkt_failures(primal_tol, o.mip_feasibility_tolerance, lower, upper, value, dual, integrality);
         if v.primal_infeasibility > 0.0 {
             if v.primal_infeasibility > primal_tol {

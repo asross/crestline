@@ -797,6 +797,7 @@ unsafe fn solve_simplex(sc: &SolveCtx) -> i64 {
     if sc.which == 1 {
         h.incumbent = m.reduced_view();
         h.model_name = m.reduced_name();
+        h.incumbent_stamp = std::ptr::null_mut();
     }
     h.model_status = sc.ms;
     h.info = &mut r.info;

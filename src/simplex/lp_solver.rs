@@ -38,7 +38,7 @@ use crate::factor::HFactor;
 use crate::ffi::CHVec;
 use crate::hvector::OwnedHVec;
 use crate::lp_data::ffi::{CIndexCollection, CLp, RsMut};
-use crate::lp_data::lp::{rs, Lp};
+use crate::lp_data::lp::{rs, Lp, Stamp};
 use crate::sprintf;
 use crate::util::hash;
 use crate::util::random::HighsRandom;
@@ -444,6 +444,7 @@ pub struct LpSolver {
     random_vectors_drawn: bool,
     dual_values_scaled: bool,
     dual_values_cost_hash: u64,
+    cost_hash: (Stamp, u64),
     dual_values_basis_hash: u64,
     fresh_unperturbed_dual: bool,
     fresh_dual: bool,
@@ -619,6 +620,7 @@ impl Default for LpSolver {
             random_vectors_drawn: false,
             dual_values_scaled: false,
             dual_values_cost_hash: 0,
+            cost_hash: Default::default(),
             dual_values_basis_hash: 0,
             fresh_unperturbed_dual: false,
             fresh_dual: false,
@@ -2133,6 +2135,8 @@ impl LpSolver {
             dual_values_scaled: sh(&mut self.dual_values_scaled),
             dual_values_basis_hash: sh(&mut self.dual_values_basis_hash),
             dual_values_cost_hash: sh(&mut self.dual_values_cost_hash),
+            lp_stamp: self.lp.stamp,
+            cost_hash: sh(&mut self.cost_hash),
             fresh_unperturbed_dual: sh(&mut self.fresh_unperturbed_dual),
             fresh_dual: sh(&mut self.fresh_dual),
             fresh_primal: sh(&mut self.fresh_primal),

@@ -671,6 +671,7 @@ impl LpHandle {
     /// Highs::clearDerivedModelProperties: the presolve data and the ray
     /// records
     fn clear_derived_model_properties(&mut self) {
+        self.model.stamp.clear();
         self.presolve_status = super::run::PS_NOT_PRESOLVED;
         self.lps.run.presolve = Default::default();
         self.lps.clear_ray_records();
@@ -897,6 +898,9 @@ impl LpHandle {
                 // lpBack: the model takes the engine LP's scale (and its
                 // rebuilt matrix)
                 let e = &self.lps.lp.g;
+                if arg != 0 || e.scale.has_scaling || self.model.scale.has_scaling {
+                    self.model.stamp.clear();
+                }
                 let m = &mut self.model.g;
                 m.scale.clone_from(&e.scale);
                 m.is_scaled = e.is_scaled;
@@ -954,6 +958,7 @@ impl LpHandle {
         if !self.model.has_infinite_cost {
             return Status::Ok;
         }
+        self.model.stamp.clear();
         let n = self.model.num_col as usize;
         let (mut index, mut cost, mut lower, mut upper) = (vec![0i32; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
         let mut m = super::model::CInfCostMods {
@@ -999,6 +1004,7 @@ impl LpHandle {
         if self.inf_cost.index.is_empty() {
             return return_status;
         }
+        self.model.stamp.clear();
         let c = std::mem::take(&mut self.inf_cost);
         let r = &mut self.lps.run;
         let lp = &mut self.model.g;
@@ -1130,7 +1136,9 @@ impl LpHandle {
     /// Highs::changeColsBounds over an index collection (after its
     /// creation); `set` collections are sorted with their bounds
     fn change_col_bounds_ic(&mut self, ic: &IndexCollection, lower: Vec<f64>, upper: Vec<f64>) -> Status {
+        let stamp = self.model.stamp;
         self.clear_derived_model_properties();
+        self.model.stamp = stamp;
         let num = interface_data_size(ic);
         let call = if num <= 0 {
             Status::Ok
@@ -1194,7 +1202,9 @@ impl LpHandle {
             is_mask: false,
             mask: &[],
         };
+        let stamp = self.model.stamp;
         self.clear_derived_model_properties();
+        self.model.stamp = stamp;
         let num = interface_data_size(&ic);
         let call = if num <= 0 {
             Status::Ok
@@ -1465,13 +1475,21 @@ impl LpHandle {
             return 0;
         }
         if is!(EnsureColwise) {
+            if !self.model.a.is_colwise() {
+                self.model.stamp.clear();
+            }
             self.model.a.ensure_colwise();
             return 0;
         }
         if is!(HasLargeValue) {
+            // (not if the last solve had this matrix)
+            if self.model.stamp.matches(self.lps.lp.stamp) {
+                return 0;
+            }
             return self.model.a.has_large_value(self.opts.large_matrix_value) as i64;
         }
         if is!(DebugAssess) {
+            self.model.stamp.clear();
             let o = self.opts.lp_options(self.log());
             let mut v = self.model.view();
             let s = assess_lp(&mut v, &o);
@@ -1635,6 +1653,7 @@ impl LpHandle {
             return 0;
         }
         if is!(EmptyMatrix) {
+            self.model.stamp.clear();
             let n = self.model.num_col as usize;
             let a = &mut self.model.g.a;
             a.format = super::matrix_format::COLWISE;
@@ -1648,6 +1667,7 @@ impl LpHandle {
             return if arg != 0 { 1 } else { (self.model.a.is_colwise() || self.model.a.is_rowwise()) as i64 };
         }
         if is!(PrepareModelLp) {
+            self.model.stamp.clear();
             let m = &mut self.model.g;
             m.a.num_col = m.num_col;
             m.a.num_row = m.num_row;
@@ -1655,6 +1675,7 @@ impl LpHandle {
             return 0;
         }
         if is!(AssessLp) {
+            self.model.stamp.clear();
             let o = self.opts.lp_options(self.log());
             let mut v = self.model.view();
             let s = assess_lp(&mut v, &o);
@@ -1917,6 +1938,8 @@ impl LpHandle {
             lps: std::ptr::null_mut(),
             incumbent: m.view(),
             model_name: rm(&mut m.model_name),
+            // (the parts of a Highs object edit the model in more places)
+            incumbent_stamp: if self.top.is_none() && self.host.is_none() { &mut m.stamp } else { std::ptr::null_mut() },
             model_status: std::ptr::null_mut(),
             info: std::ptr::null_mut(),
             value_valid: std::ptr::null_mut(),
