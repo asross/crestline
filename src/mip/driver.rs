@@ -745,6 +745,7 @@ unsafe fn search(m: *mut MipData) {
             };
             glue::run_process_nodes(md, &search_indices, &ctx as *const ProcessCtx as *const std::ffi::c_void);
             synced = Instant::now();
+            let long_round = ctx.round.is_some();
             if let Some(r) = ctx.round {
                 // the nodes not taken go back
                 let sh = r.shared.into_inner().unwrap();
@@ -811,7 +812,7 @@ unsafe fn search(m: *mut MipData) {
             let multiple = md.d(op::NUM_WORKERS, 0, 0.0) > 1.0;
             md.reset_global_domain(spawn_more_workers, multiple, num_workers);
 
-            if node_lim == IINF && check_worker_restart_votes(md, &mut run, &worker_restart_votes) {
+            if node_lim == IINF && check_worker_restart_votes(md, &mut run, &worker_restart_votes, long_round) {
                 continue 'restart;
             }
 
@@ -832,7 +833,7 @@ unsafe fn search(m: *mut MipData) {
 }
 
 /// checkWorkerRestartVotes: true if the search restarts
-fn check_worker_restart_votes(md: &MipData, run: &mut Run, votes: &[Vote]) -> bool {
+fn check_worker_restart_votes(md: &MipData, run: &mut Run, votes: &[Vote], long_round: bool) -> bool {
     let mut num_voters = 0;
     let mut num_huge_tree_votes = 0;
     let mut num_restart_votes = 0;
@@ -857,7 +858,11 @@ fn check_worker_restart_votes(md: &MipData, run: &mut Run, votes: &[Vote]) -> bo
         return true;
     }
     // using joint information after workers are synced, query a restart
-    let joint = (num_restart_votes + num_huge_tree_votes + 2) / 2;
+    let mut joint = (num_restart_votes + num_huge_tree_votes + 2) / 2;
+    if long_round {
+        // it stands for as many checks as its nodes would have had, one per 100
+        joint = joint.max(1 + ((md.sc().num_nodes - run.next_check) / 100) as i32);
+    }
     let vote = md.check_restart(run, 0, joint);
     if vote == Vote::WouldRestart {
         perform_restart(md);
