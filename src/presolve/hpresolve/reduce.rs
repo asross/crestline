@@ -801,8 +801,7 @@ impl Presolve<'_> {
     /// right-hand side) and PR #3468 (issue 3461: terms whose largest
     /// contribution is within the feasibility tolerance are not dropped
     /// but counted, as is a cover's slack that small; dropped, a
-    /// strengthened row cut off the optimum). HiGHS 1.15.1's, for the CI
-    /// oracle, is strengthen_inequalities_1_15
+    /// strengthened row cut off the optimum)
     pub(crate) fn strengthen_inequalities(&mut self, num_strengthened: &mut i32) -> R {
         let mut complementation: Vec<i8> = Vec::new();
         let mut reducedcost: Vec<CDouble> = Vec::new();

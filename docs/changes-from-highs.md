@@ -101,8 +101,11 @@ the private suite, eight seeds each on two threads, take 1.006
 [0.997, 1.015] / 1.006 [0.996, 1.016] of the time to a 1% gap
 (arm64 / x86-64; runs 51659595838, 51659599175, 51658003806).
 
-The feature `highs_dual_proofs` restores 1.15.1's code for the CI oracle.
-What HiGHS has added since 1.15.1 to solve models faster is not here.
+The MIP presolve, and what it shares with the search (clique table,
+implications, propagation), is HiGHS's of 2026-12-23 (84acc16), the rules it
+has added since 1.15.1 included; [porting.md](./porting.md) lists what is
+left out. For the rest, the feature `highs_dual_proofs` restores 1.15.1's
+code, and what HiGHS has added since then to solve models faster is not here.
 
 ## 3. What Crestline changes
 
