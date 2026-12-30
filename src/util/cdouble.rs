@@ -52,6 +52,13 @@ impl CDouble {
         CDouble { hi, lo }
     }
 
+    /// a * b, exactly
+    #[inline]
+    pub fn product(a: f64, b: f64) -> Self {
+        let (hi, lo) = two_product(a, b);
+        CDouble { hi, lo }
+    }
+
     #[inline]
     pub fn to_f64(self) -> f64 {
         self.hi + self.lo

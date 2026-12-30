@@ -285,16 +285,14 @@ impl Presolve<'_> {
         let subst_upper = self.col_upper[sc];
 
         let implied = |bound: f64| ((CDouble::from(rhs) - substcoef * bound) / staycoef).to_f64();
+        let slack =
+            |bound: f64| self.rounding_slack(st, staycoef, || rounded_size(1.0, rhs) + rounded_size(substcoef, bound));
+        let implied_lower = |bound: f64| if bound.is_infinite() { -INF } else { implied(bound) - slack(bound) };
+        let implied_upper = |bound: f64| if bound.is_infinite() { INF } else { implied(bound) + slack(bound) };
         let (stay_impl_lower, stay_impl_upper) = if substcoef.is_sign_negative() != staycoef.is_sign_negative() {
-            (
-                if subst_lower == -INF { -INF } else { implied(subst_lower) },
-                if subst_upper == INF { INF } else { implied(subst_upper) },
-            )
+            (implied_lower(subst_lower), implied_upper(subst_upper))
         } else {
-            (
-                if subst_upper == INF { -INF } else { implied(subst_upper) },
-                if subst_lower == -INF { INF } else { implied(subst_lower) },
-            )
+            (implied_lower(subst_upper), implied_upper(subst_lower))
         };
 
         let lower_tightened = stay_impl_lower > old_stay_lower + self.primal_feastol;

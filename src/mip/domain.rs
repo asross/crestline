@@ -847,6 +847,32 @@ fn compute_delta(val: f64, oldbound: f64, newbound: f64, inf: f64, numinfs: &mut
 /// at each place (docs/changes-from-highs.md, section 2), or its own
 pub(crate) const HIGHS_1_15: bool = cfg!(feature = "highs_dual_proofs");
 
+/// The relative error of a sum of rounded numbers, taken generously
+pub(crate) const ROUNDING: f64 = 4.0 * f64::EPSILON;
+
+/// The size of the term a * b, for ROUNDING: 0 if both are integers, which
+/// are exact
+pub(crate) fn rounded_size(a: f64, b: f64) -> f64 {
+    if b.is_infinite() || (a.fract() == 0.0 && b.fract() == 0.0) {
+        0.0
+    } else {
+        (a * b).abs()
+    }
+}
+
+/// a * b as a term of a double-double sum: exact, where HiGHS 1.15.1 rounds
+/// the product first. When big coefficients cancel, that error stays in a
+/// cut or proof, times the columns' values: on traininstance6 a cut was off
+/// by 5e-6, and the next step cut off the optimum
+#[inline(always)]
+pub(crate) fn product(a: f64, b: f64) -> CDouble {
+    if HIGHS_1_15 {
+        CDouble::from(a * b)
+    } else {
+        CDouble::product(a, b)
+    }
+}
+
 /// HighsDomain::termIsZero (PR #3223): a term val * x with x in [lb, ub]
 /// may be dropped when it is at most epsilon in size
 #[inline]
@@ -962,12 +988,13 @@ impl<'a> Bounds<'a> {
         cap
     }
 
-    /// adjustedUb
-    fn adjusted_ub(&self, col: usize, bound_val: CDouble) -> (f64, bool) {
+    /// adjustedUb; `rounding` >= feastol: how far off bound_val can be, for
+    /// an integer column
+    fn adjusted_ub(&self, col: usize, bound_val: CDouble, rounding: f64) -> (f64, bool) {
         let feastol = self.feastol;
         let (lb, ub) = (self.col_lower[col], self.col_upper[col]);
         if !self.is_continuous(col) {
-            let bound = (bound_val + feastol).floor().to_f64();
+            let bound = (bound_val + rounding).floor().to_f64();
             let accept = bound < ub && ub - bound > 1000.0 * feastol * bound.abs();
             (bound, accept)
         } else {
@@ -990,12 +1017,12 @@ impl<'a> Bounds<'a> {
         }
     }
 
-    /// adjustedLb
-    fn adjusted_lb(&self, col: usize, bound_val: CDouble) -> (f64, bool) {
+    /// adjustedLb; `rounding` as in adjusted_ub
+    fn adjusted_lb(&self, col: usize, bound_val: CDouble, rounding: f64) -> (f64, bool) {
         let feastol = self.feastol;
         let (lb, ub) = (self.col_lower[col], self.col_upper[col]);
         if !self.is_continuous(col) {
-            let bound = (bound_val - feastol).ceil().to_f64();
+            let bound = (bound_val - rounding).ceil().to_f64();
             let accept = bound > lb && bound - lb > 1000.0 * feastol * bound.abs();
             (bound, accept)
         } else {
@@ -1027,20 +1054,12 @@ impl<'a> Bounds<'a> {
                 if self.col_upper[c] == INF {
                     return;
                 }
-                if HIGHS_1_15 {
-                    maxactivity += self.col_upper[c] * v;
-                } else {
-                    maxactivity += CDouble::from(self.col_upper[c]) * v;
-                }
+                maxactivity += product(self.col_upper[c], v);
             } else {
                 if self.col_lower[c] == -INF {
                     return;
                 }
-                if HIGHS_1_15 {
-                    maxactivity += self.col_lower[c] * v;
-                } else {
-                    maxactivity += CDouble::from(self.col_lower[c]) * v;
-                }
+                maxactivity += product(self.col_lower[c], v);
             }
         }
 
@@ -1131,6 +1150,8 @@ impl<'a> Bounds<'a> {
         }
         let feastol = self.feastol;
         let mut numchgs = 0;
+        // the sum of the terms' sizes (< 0: not computed yet)
+        let mut size = -1.0;
         let act = activity.to_f64();
         let inf = if lower { INF } else { -INF };
         for (&c, &val) in index.iter().zip(value) {
@@ -1187,18 +1208,35 @@ impl<'a> Bounds<'a> {
                 continue;
             }
 
-            if (val > 0.0) != lower {
-                let (bound, accept) = self.adjusted_ub(col, bound_val);
-                if accept {
-                    out[numchgs] = DomChg { boundval: bound, column: c, boundtype: UPPER };
-                    numchgs += 1;
+            let upper = (val > 0.0) != lower;
+            let adjusted = |rounding: f64| {
+                if upper {
+                    self.adjusted_ub(col, bound_val, rounding)
+                } else {
+                    self.adjusted_lb(col, bound_val, rounding)
                 }
-            } else {
-                let (bound, accept) = self.adjusted_lb(col, bound_val);
-                if accept {
-                    out[numchgs] = DomChg { boundval: bound, column: c, boundtype: LOWER };
-                    numchgs += 1;
+            };
+            let (mut bound, mut accept) = adjusted(feastol);
+            // Crestline: the side and the other columns' bounds are rounded
+            // numbers. Divided by a tiny coefficient, their last digit can
+            // be more than feastol: x <= 0.99998 for an x of 1, rounded down
+            // to 0, made feasible models infeasible (as it does in HiGHS)
+            if accept && !HIGHS_1_15 && !self.is_continuous(col) {
+                if size < 0.0 {
+                    size = rounded_size(1.0, rhs);
+                    for (&j, &a) in index.iter().zip(value) {
+                        let bounds = if (a > 0.0) == lower { &self.col_upper } else { &self.col_lower };
+                        size += rounded_size(a, bounds[j as usize]);
+                    }
                 }
+                let rounding = ROUNDING * size / val.abs();
+                if rounding > feastol {
+                    (bound, accept) = adjusted(rounding);
+                }
+            }
+            if accept {
+                out[numchgs] = DomChg { boundval: bound, column: c, boundtype: if upper { UPPER } else { LOWER } };
+                numchgs += 1;
             }
         }
         numchgs
@@ -2177,17 +2215,25 @@ impl Ctx {
         }
     }
 
-    /// checkChangeBound
-    pub fn check_change_bound(&mut self, boundtype: i32, col: usize, boundval: CDouble, reason: Reason) -> bool {
+    /// checkChangeBound; `rounding`: how far off boundval can be
+    pub fn check_change_bound(
+        &mut self,
+        boundtype: i32,
+        col: usize,
+        boundval: CDouble,
+        rounding: f64,
+        reason: Reason,
+    ) -> bool {
         let (bound, accept) = {
             let d = self.dom();
             if (boundval * K_HIGHS_TINY).to_f64().abs() > d.feastol {
                 return false;
             }
+            let rounding = if HIGHS_1_15 { d.feastol } else { max2(rounding, d.feastol) };
             if boundtype == LOWER {
-                d.bounds().adjusted_lb(col, boundval)
+                d.bounds().adjusted_lb(col, boundval, rounding)
             } else {
-                d.bounds().adjusted_ub(col, boundval)
+                d.bounds().adjusted_ub(col, boundval, rounding)
             }
         };
         if !accept {

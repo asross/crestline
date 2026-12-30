@@ -8,7 +8,7 @@
 //! here and owned by the C++ ObjectivePropagation shell.
 
 use super::domain::{bound_range, max2, Bounds, CBounds, CDomain, CSlice, Ctx, Dom, DomChg, StdVec, LOWER};
-use super::domain::{Reason, HIGHS_1_15, INF, REASON_OBJECTIVE, UPPER};
+use super::domain::{product, rounded_size, Reason, INF, REASON_OBJECTIVE, UPPER};
 use crate::ffi::sl;
 use crate::util::cdouble::CDouble;
 
@@ -781,11 +781,7 @@ impl<'a> Dom<'a> {
                     largest = max2(largest, -cost[cu]);
                 }
             }
-            if HIGHS_1_15 {
-                tmp_rhs += largest * clique[i].rhs as f64;
-            } else {
-                tmp_rhs += CDouble::from(largest) * clique[i].rhs as f64;
-            }
+            tmp_rhs += product(largest, clique[i].rhs as f64);
             if clique[i].multiplier != largest {
                 clique[i].multiplier = largest;
                 for j in start..end {
@@ -834,6 +830,14 @@ fn partition_position(pp: usize) -> i32 {
 }
 
 impl Ctx {
+    /// How far off a bound can be that the cutoff gives a column of this cost
+    /// (see propagate_row_impl)
+    fn objective_rounding(&mut self, cost: f64) -> f64 {
+        let d = self.dom();
+        let size = rounded_size(1.0, d.upper_limit) + rounded_size(1.0, d.obj().objective_lower.to_f64());
+        super::domain::ROUNDING * size / cost.abs()
+    }
+
     /// ObjectivePropagation::propagate
     pub(crate) fn obj_propagate(&mut self) {
         let (upper_limit, mut capacity, num_inf) = {
@@ -871,7 +875,9 @@ impl Ctx {
                     }
                     (col, cost)
                 };
-                self.check_change_bound(if cost > 0.0 { UPPER } else { LOWER }, col, capacity / cost, objective);
+                let rounding = self.objective_rounding(cost);
+                let boundtype = if cost > 0.0 { UPPER } else { LOWER };
+                self.check_change_bound(boundtype, col, capacity / cost, rounding, objective);
                 break;
             }
         } else {
@@ -968,7 +974,7 @@ impl Ctx {
                     (o.partition_starts[np] as usize, o.obj_nonzeros.len())
                 };
                 for i in start..n {
-                    let (col, boundtype, val) = {
+                    let (col, boundtype, val, cost) = {
                         let d = self.dom();
                         let o = d.obj();
                         let col = o.obj_nonzeros[i] as usize;
@@ -978,14 +984,11 @@ impl Ctx {
                         if d.obj_bound_hopeless(col, upper, capacity.to_f64(), b, cost) {
                             continue;
                         }
-                        let val = if HIGHS_1_15 {
-                            (capacity + b * cost) / cost
-                        } else {
-                            (capacity + CDouble::from(b) * cost) / cost
-                        };
-                        (col, if upper { UPPER } else { LOWER }, val)
+                        let val = (capacity + product(b, cost)) / cost;
+                        (col, if upper { UPPER } else { LOWER }, val, cost)
                     };
-                    if self.check_change_bound(boundtype, col, val, objective) {
+                    let rounding = self.objective_rounding(cost);
+                    if self.check_change_bound(boundtype, col, val, rounding, objective) {
                         num_bound_changes += 1;
                     }
                     if self.infeasible() {
