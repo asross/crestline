@@ -11,7 +11,7 @@ use std::process::Command;
 const NONE: f64 = f64::INFINITY;
 
 /// (model, presolve, optimum, seeds: some fail at a few of them only)
-const MODELS: [(&str, &str, f64, u32); 27] = [
+const MODELS: [(&str, &str, f64, u32); 28] = [
     ("2300.mps", "on", 4.07e-4, 1),
     ("2894.mps", "on", 23.633278882, 1),
     ("2894.mps", "off", 23.633278882, 1),
@@ -22,6 +22,8 @@ const MODELS: [(&str, &str, f64, u32); 27] = [
     ("3387.mps", "off", 1.0, 1),
     ("3389.mps", "on", 0.01, 1),
     ("3433.mps", "on", 19.0, 20),
+    // (right in 1.15.1 too: only another presolve leads to the bug)
+    ("3451.mps", "on", -135.865250363, 5),
     ("3478-1.lp", "on", -2085.42369217, 1),
     ("3478-2.lp", "on", -6254.734457, 1),
     ("3478-2.lp", "off", -6254.734457, 1),
