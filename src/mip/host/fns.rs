@@ -20,6 +20,7 @@ use crate::lp_data::lp_run::{Basis, Solution};
 use crate::lp_data::opts::{OptValue, Opts};
 use crate::lp_data::{Log, LogType};
 use crate::mip::concurrent::Pool;
+use crate::lp_data::solution::{CENTRING_STATUS_SUCCESS, MODEL_STATUS_UNKNOWN};
 use crate::mip::domain::{DomChg, Reason, HIGHS_1_15};
 use crate::mip::driver::CleanupResult;
 use crate::mip::glue::{
@@ -1092,7 +1093,11 @@ unsafe fn analytic_center(d: &mut SolverData) {
     if s.col_value.len() != ms.num_col() as usize {
         return;
     }
-    d.analytic_center_status.store(ipm.model_status(), Ordering::SeqCst);
+    // without costs every feasible point is optimal: only a centred one says
+    // that a column at a bound cannot leave it
+    let centred = crate::mip::domain::HIGHS_1_15 || ipm.info().centring_status == CENTRING_STATUS_SUCCESS;
+    let status = if centred { ipm.model_status() } else { MODEL_STATUS_UNKNOWN };
+    d.analytic_center_status.store(status, Ordering::SeqCst);
     let v = s.col_value.clone();
     d.vecs.set_f64(crate::mip::mip_data::vec::ANALYTIC_CENTER, &v);
 }
