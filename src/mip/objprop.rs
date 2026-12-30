@@ -876,7 +876,8 @@ impl Ctx {
                     (col, cost)
                 };
                 let rounding = self.objective_rounding(cost);
-                self.check_change_bound(if cost > 0.0 { UPPER } else { LOWER }, col, capacity / cost, rounding, objective);
+                let boundtype = if cost > 0.0 { UPPER } else { LOWER };
+                self.check_change_bound(boundtype, col, capacity / cost, rounding, objective);
                 break;
             }
         } else {
