@@ -3290,6 +3290,28 @@ mod tests {
         assert_eq!(mask, vec![0, 1, -1]);
         assert_eq!(h.optimize_lp(), Status::Ok);
         assert!((h.info().objective_function_value + 2.5).abs() < 1e-9);
+        // The engine's copy of the model stays valid, but for the bounds,
+        // until another edit
+        let same = |h: &LpHandle| h.model.stamp.matches(h.lps.lp.stamp);
+        assert!(same(&h));
+        // x + 2y <= 3: optimum (1, 1)
+        assert_eq!(h.change_row_bounds_set(&[0], &[-INF], &[3.0]), Status::Ok);
+        assert!(same(&h));
+        assert_eq!(h.optimize_lp(), Status::Ok);
+        assert!((h.info().objective_function_value + 2.0).abs() < 1e-9);
+        // min -x + y: optimum (1, 0)
+        assert_eq!(h.change_col_costs_interval(0, 1, &[-1.0, 1.0]), Status::Ok);
+        assert!(!same(&h));
+        assert_eq!(h.optimize_lp(), Status::Ok);
+        assert!((h.info().objective_function_value + 1.0).abs() < 1e-9);
+        // and back
+        assert_eq!(h.change_col_costs_interval(0, 1, &[-1.0, -1.0]), Status::Ok);
+        assert_eq!(h.change_row_bounds_set(&[0], &[-INF], &[4.0]), Status::Ok);
+        assert_eq!(h.optimize_lp(), Status::Ok);
+        assert!((h.info().objective_function_value + 2.5).abs() < 1e-9);
+        assert_eq!(h.add_rows(1, &[-INF], &[2.0], 2, &[0], &[0, 1], &[1.0, 1.0]), Status::Ok);
+        assert!(!same(&h));
+        assert_eq!(h.delete_rows_interval(2, 2), Status::Ok);
         // with presolve from scratch
         h.set_option("presolve", OptValue::Str(b"on"));
         assert_eq!(h.clear_solver(), Status::Ok);
