@@ -187,6 +187,10 @@ impl CHekk {
 
     /// HighsSimplexAnalysis::userInvertReport(header, force)
     fn user_invert_report_line(&self, header: bool, force: bool) {
+        // (every LP of a MIP ends here, without output)
+        if !self.output_flag {
+            return;
+        }
         let mut r = self.rep();
         r.highs_run_time = if r.timeless_log { r.highs_run_time + 1.0 } else { (self.host.timer_read)(self.host.ctx) };
         self.report.set(r);

@@ -1951,6 +1951,31 @@ could be three to five times faster, but on the models of everyday size the
 first root LP is 1.5 s of dual simplex against an estimated 1.2-1.3 s
 then: not pursued.
 
+## LP re-solves: work repeated at every solve (2026-12-30)
+
+In the plan-improving phase of graph LNS nearly all the time is LP
+re-solves after bound changes, two thirds of them with at most five
+iterations: the iterations are 6% of it, and the rest is a fixed cost per
+solve. Part of that was work whose result was known:
+
+| per solve | share of the working time | now |
+|---|---|---|
+| copy of the whole LP into the engine (about 2 MB: the matrix too) | 2.1% | the bounds only |
+| scan of the matrix for huge values, two hashes of the costs | 2.7% | not while the matrix and costs are the same |
+| infeasibilities of the solution (`lpBasicInfeasibilities`) | 6% | a close look only at entries that can violate something |
+| objective values at the start, dual infeasibilities counted twice, costs and bounds reset at the end | 5% | skipped where nothing reads or changes them |
+
+`lp_data::lp::Stamp` says which LPs differ in their bounds at most: every
+other edit of a model takes its stamp away. A build with debug assertions
+computes each skipped value and compares.
+
+Same paths, one thread, instructions against before: 0.968 over seven
+models of the private suite (0.937-0.998), 0.979-0.999 on MIPLIB models.
+The copies matter more where a core has little cache of its own.
+
+What is left per solve: the basic values twice (28%: at the start, and to
+confirm the end), the dual values once (15%).
+
 ## Other platforms
 
 - **gcc / libstdc++.** With the `libstdcxx` and `no_fma` features, Crestline

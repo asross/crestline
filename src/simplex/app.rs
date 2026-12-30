@@ -14,7 +14,7 @@ use super::lp_solver::LpSolver;
 use crate::lp_data::basis::refine_basis;
 use crate::lp_data::ffi::{CLp, RsMut, RsVec};
 use crate::lp_data::form_basis::accommodate_alien_basis;
-use crate::lp_data::lp::Lp;
+use crate::lp_data::lp::{Lp, Stamp};
 use crate::lp_data::ffi::CLpOptions;
 use crate::lp_data::lp_utils::{self, SCALE_CHOOSE, SCALE_OFF};
 use crate::lp_data::report::unscale_solution;
@@ -85,6 +85,8 @@ pub struct CSimplexApp {
     /// The incumbent LP and its model name
     pub incumbent: CLp,
     pub model_name: RsMut<u8>,
+    /// The incumbent's stamp, or null: copy it all
+    pub incumbent_stamp: *mut Stamp,
     pub model_status: *mut i32,
     pub info: *mut Info,
     pub value_valid: *mut bool,
@@ -287,6 +289,7 @@ pub fn scale_lp(o: &CLpOptions, lp: &mut Lp, force_scaling: bool) {
 pub fn dualize(lps: &mut LpSolver, log: &Log) {
     // The LP is rewritten: the matrix scaled in it is not the kept one
     lps.lp.scaled.reset();
+    lps.lp.stamp.clear();
     let lp = &mut lps.lp.g;
     let d = &mut lps.dz;
     debug_assert!(lp.is_colwise());
@@ -603,9 +606,20 @@ pub fn solve_lp_simplex(h: &mut CSimplexApp) -> Status {
         return h.return_from(Status::Error);
     }
     // Copy the incumbent LP: scaling, dualization and the solves work
-    // on the copy
-    // SAFETY: the incumbent's view and name
-    unsafe { h.lps().lp.import(&h.incumbent, h.model_name.get()) };
+    // on the copy. After bound changes alone, only the bounds
+    // SAFETY: the incumbent's view, name and stamp
+    unsafe {
+        let (lp, name) = (&mut h.lps().lp, h.model_name.get());
+        match h.incumbent_stamp.as_mut() {
+            Some(stamp) if stamp.matches(lp.stamp) => lp.import_bounds(&h.incumbent, name),
+            Some(stamp) => {
+                lp.import(&h.incumbent, name);
+                *stamp = Stamp::new();
+                lp.stamp = *stamp;
+            }
+            None => lp.import(&h.incumbent, name),
+        }
+    }
     if consider_scaling(&h.lp_options, &mut h.lps().lp) {
         let lps = h.lps();
         lps.sh.status.has_ar_matrix = false;
@@ -646,6 +660,10 @@ pub fn solve_lp_simplex(h: &mut CSimplexApp) -> Status {
     }
     // SAFETY: as above
     let basis_valid = unsafe { *h.basis_valid };
+    // (scaled, the copy is another LP)
+    if h.lps().lp.scale.has_scaling {
+        h.lps().lp.stamp.clear();
+    }
     // The LP is moved to EKK: the pointers and checks
     h.op0(OP_MOVE_LP, 0);
     if !h.lps().sh.status.has_basis {
