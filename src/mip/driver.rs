@@ -295,7 +295,7 @@ impl MipData {
     /// processNode (the task of processNodes for worker i), and further
     /// nodes while the round lasts
     pub fn process_node(&self, ctx: &ProcessCtx, i: i64) {
-        self.process_one_node(ctx, i, true);
+        let mut plunged = self.process_one_node(ctx, i, true);
         if let Some(r) = &ctx.round {
             r.first.fetch_sub(1, Relaxed);
             while !r.over() {
@@ -306,10 +306,10 @@ impl MipData {
                 if !self.next_node(r, i) {
                     break;
                 }
-                self.process_one_node(ctx, i, false);
+                plunged |= self.process_one_node(ctx, i, false);
             }
         }
-        if ctx.node_lim == IINF {
+        if plunged && ctx.node_lim == IINF {
             // SAFETY: each task writes its own worker's vote
             unsafe {
                 let run = &*ctx.run;
@@ -345,25 +345,25 @@ impl MipData {
     }
 
     /// A node of worker i: its LP and cuts, the heuristics (`first` only)
-    /// and a plunge from it
-    fn process_one_node(&self, ctx: &ProcessCtx, i: i64, first: bool) {
+    /// and a plunge from it; false if it ends before the plunge
+    fn process_one_node(&self, ctx: &ProcessCtx, i: i64, first: bool) -> bool {
         let parallel = self.parallel();
         let mut nodes_explored: i64 = -self.worker_nnodes(i);
         if !ctx.skip_separation {
             self.d(op::EVALUATE_NODE, i, 0.0);
             if self.d(op::PRUNE_NODE, i, 0.0) != 0.0 {
-                return;
+                return false;
             }
             if !parallel {
                 if self.check_limits_rs(0) {
-                    return;
+                    return false;
                 }
                 self.print_display_line(src::NONE);
             } else if self.d(op::SEARCH_CHECK_LOCAL_LIMITS, i, 0.0) != 0.0 {
-                return;
+                return false;
             }
             if self.d(op::SEPARATE_AND_STORE_BASIS, i, 0.0) != 0.0 {
-                return;
+                return false;
             }
         }
         self.d(op::CONFLICT_PERFORM_AGING, i, 0.0);
@@ -405,6 +405,7 @@ impl MipData {
                 self.print_display_line(src::NONE);
             }
         }
+        true
     }
 
     /// runHeuristics: true if the processing of the node stops
@@ -745,6 +746,7 @@ unsafe fn search(m: *mut MipData) {
             };
             glue::run_process_nodes(md, &search_indices, &ctx as *const ProcessCtx as *const std::ffi::c_void);
             synced = Instant::now();
+            let long_round = ctx.round.is_some();
             if let Some(r) = ctx.round {
                 // the nodes not taken go back
                 let sh = r.shared.into_inner().unwrap();
@@ -811,7 +813,7 @@ unsafe fn search(m: *mut MipData) {
             let multiple = md.d(op::NUM_WORKERS, 0, 0.0) > 1.0;
             md.reset_global_domain(spawn_more_workers, multiple, num_workers);
 
-            if node_lim == IINF && check_worker_restart_votes(md, &mut run, &worker_restart_votes) {
+            if node_lim == IINF && check_worker_restart_votes(md, &mut run, &worker_restart_votes, long_round) {
                 continue 'restart;
             }
 
@@ -832,7 +834,7 @@ unsafe fn search(m: *mut MipData) {
 }
 
 /// checkWorkerRestartVotes: true if the search restarts
-fn check_worker_restart_votes(md: &MipData, run: &mut Run, votes: &[Vote]) -> bool {
+fn check_worker_restart_votes(md: &MipData, run: &mut Run, votes: &[Vote], long_round: bool) -> bool {
     let mut num_voters = 0;
     let mut num_huge_tree_votes = 0;
     let mut num_restart_votes = 0;
@@ -857,7 +859,11 @@ fn check_worker_restart_votes(md: &MipData, run: &mut Run, votes: &[Vote]) -> bo
         return true;
     }
     // using joint information after workers are synced, query a restart
-    let joint = (num_restart_votes + num_huge_tree_votes + 2) / 2;
+    let mut joint = (num_restart_votes + num_huge_tree_votes + 2) / 2;
+    if long_round {
+        // it stands for as many checks as its nodes would have had, one per 100
+        joint = joint.max(1 + ((md.sc().num_nodes - run.next_check) / 100) as i32);
+    }
     let vote = md.check_restart(run, 0, joint);
     if vote == Vote::WouldRestart {
         perform_restart(md);
