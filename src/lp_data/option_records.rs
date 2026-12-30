@@ -1034,10 +1034,10 @@ pub const RECORDS: &[Meta] = &[
         type_: INT,
         advanced: false,
         name: "mip_node_cut_interval",
-        description: "Cut separation at nodes more than 6 branchings deep: at every how many of them (1: all)",
+        description: "While cuts at nodes gain little: separate them only at every how many nodes (1: at all)",
         bool_default: false,
         // (the C++ app: all)
-        int: (1, if cfg!(feature = "highs_dual_proofs") { 1 } else { 16 }, 2147483647),
+        int: (1, if cfg!(feature = "highs_dual_proofs") { 1 } else { 8 }, 2147483647),
         dbl: (0.0, 0.0, 0.0),
         str_default: "",
     },

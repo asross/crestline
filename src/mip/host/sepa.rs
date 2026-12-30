@@ -15,10 +15,16 @@ use crate::mip::cuts::ffi as cf;
 use crate::mip::cuts::path::PathSeparator;
 use crate::mip::cuts::round::{CSepaLp, Host, SepaRound, VarBound};
 use crate::mip::cuts::tableau::TableauSeparator;
+use crate::mip::lp_relaxation::scaled_optimal;
 use crate::mip::separation::{highs_rs_separation_round, highs_rs_separation_separate, CSepaFns};
 use std::ffi::c_void;
 
-/// Nodes down to this depth get cuts
+/// Node cuts pay while they close this share of the gap between a node's
+/// bound and the cutoff, on average. Models that need them are at 0.4-0.6
+/// (binkar10_1, mik-250-20-75-4, timtab1), and take up to 10 times as many
+/// nodes without; at 0.05-0.1 (mas76, pk1) they save no node
+const CLOSED_TO_PAY: f64 = 0.2;
+/// Nodes down to this depth get cuts anyway
 const CUT_DEPTH: i32 = 6;
 
 /// HighsSeparation
@@ -31,8 +37,11 @@ pub struct SepaS {
     num_calls: [i32; 3],
     num_cuts_found: [i32; 3],
     cutset: CutSet,
-    /// Nodes deeper than CUT_DEPTH seen
-    deep_nodes: i32,
+    /// The share of the gap that a node's cuts closed: 1 if they pruned it,
+    /// the average over the last 20 nodes or so
+    pub closed: f64,
+    /// Nodes since the last one with cuts, while they do not pay
+    skipped: i32,
 }
 
 // SAFETY: used by its worker's task
@@ -58,16 +67,17 @@ impl SepaS {
     /// HighsSeparation(mipworker)
     pub fn new(worker: *mut WorkerS) -> Box<SepaS> {
         // SAFETY: the live worker
-        let seed = unsafe { (*worker).ms().opts.random_seed };
+        let ms = unsafe { (*worker).ms() };
         Box::new(SepaS {
             worker,
             lp: std::ptr::null_mut(),
             tableau: cf::highs_rs_tableau_new(),
-            path: cf::highs_rs_path_new(seed as u32),
+            path: cf::highs_rs_path_new(ms.opts.random_seed as u32),
             num_calls: [0; 3],
             num_cuts_found: [0; 3],
             cutset: CutSet::default(),
-            deep_nodes: 0,
+            closed: ms.node_cuts_closed,
+            skipped: 0,
         })
     }
 
@@ -94,24 +104,30 @@ impl SepaS {
         }
     }
 
-    /// separate(propdomain). Crestline: of the nodes deep in the tree only
-    /// every mip_node_cut_interval-th. Cuts cost as much as many nodes, and
-    /// pay where the tree below is large
+    /// separate(propdomain). Crestline: while cuts do not pay, only at every
+    /// mip_node_cut_interval-th node deep in the tree. On small models a
+    /// round costs as much as 25 nodes
     pub fn separate(&mut self, propdomain: &mut DomS) {
         // SAFETY: the live worker and LP
         let (w, lp) = unsafe { (&*self.worker, &*self.lp) };
-        let interval = lp.ms().opts.mip_node_cut_interval;
-        if interval > 1 && w.search().current_depth() > CUT_DEPTH {
-            self.deep_nodes = (self.deep_nodes + 1) % interval;
-            if self.deep_nodes != 0 {
+        if self.closed < CLOSED_TO_PAY && w.search().current_depth() > CUT_DEPTH {
+            self.skipped = (self.skipped + 1) % lp.ms().opts.mip_node_cut_interval;
+            if self.skipped != 0 {
                 lp.perform_aging(true);
                 return;
             }
         }
+        let (before, limit) = (lp.objective(), w.st().upper_limit);
+        let counts = limit < INF && scaled_optimal(lp.status()) && !lp.frac().is_empty();
         let ctx = SepaCtx { sepa: self, propdomain };
         let f = self.fns(&ctx);
         // SAFETY: as separation_round
         unsafe { highs_rs_separation_separate(&f, &ctx as *const SepaCtx as *mut c_void, lp.rs_ptr()) }
+        if counts {
+            let pruned = w.get_global_domain().infeasible || !scaled_optimal(lp.status());
+            let closed = if pruned { 1.0 } else { ((lp.objective() - before) / (limit - before).max(f.feastol)).min(1.0) };
+            self.closed += 0.05 * (closed - self.closed);
+        }
     }
 
     /// The separators' runs on a transformed LP (HighsSeparator::run each)

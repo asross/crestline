@@ -134,10 +134,11 @@ impl WorkerS {
     }
     /// resetSepa
     pub fn reset_sepa(&mut self) {
-        self.sepa = None;
-        let wp: *mut WorkerS = self;
-        self.sepa = Some(Own::new(SepaS::new(wp)));
-        self.sepa.as_mut().unwrap().lp = self.lp;
+        let closed = self.sepa.take().map(|s| s.closed);
+        let mut sepa = SepaS::new(self);
+        sepa.lp = self.lp;
+        sepa.closed = closed.unwrap_or(sepa.closed);
+        self.sepa = Some(Own::new(sepa));
     }
 
     /// The glue.rs handle of this worker
