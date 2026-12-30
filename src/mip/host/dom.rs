@@ -81,6 +81,9 @@ pub struct DomS {
     cache: Option<Box<Cache>>,
     pub redundant_rows: HighsHashTable<i32>,
     pub record_redundant_rows: bool,
+    /// see cb_implications
+    implication_depth: i32,
+    pending_implications: Vec<i32>,
 }
 
 // SAFETY: as the solver's
@@ -112,6 +115,8 @@ impl DomS {
             cache: None,
             redundant_rows: HighsHashTable::new(),
             record_redundant_rows: false,
+            implication_depth: 0,
+            pending_implications: Vec::new(),
         })
     }
 
@@ -130,6 +135,8 @@ impl DomS {
             cache: None,
             redundant_rows: HighsHashTable::new(),
             record_redundant_rows: false,
+            implication_depth: 0,
+            pending_implications: Vec::new(),
         });
         let dp: *mut DomS = &mut *d;
         for cp in &other.cutprops {
@@ -863,16 +870,38 @@ fn dom<'a>(p: *mut c_void) -> &'a mut DomS {
     unsafe { &mut *(p as *mut DomS) }
 }
 
-/// the fixings implied by fixing binary col to val
-unsafe extern "C" fn cb_implications(p: *mut c_void, col: i32, val: i32) {
-    let d = dom(p);
-    let md = (*d.mipsolver).d();
-    let cd = d.cdom();
-    crate::mip::clique_ffi::highs_rs_clique_add_implications(&*md.cliquetable, &cd, col, val);
-    if !d.infeasible {
-        let cd = d.cdom();
-        crate::mip::implications_ffi::highs_rs_implics_apply(md.implications.rs(), &cd, col, val);
+/// The fixings implied by fixing binary col to val, each of which calls this
+/// again if it fixes a binary. The calls nest to a limited depth: columns
+/// fixed there wait for the call at the limit
+unsafe extern "C" fn cb_implications(p: *mut c_void, mut col: i32, mut val: i32) {
+    const MAX_DEPTH: i32 = 256;
+    if dom(p).implication_depth == MAX_DEPTH {
+        dom(p).pending_implications.push(col);
+        return;
     }
+    dom(p).implication_depth += 1;
+    let at_limit = dom(p).implication_depth == MAX_DEPTH;
+    loop {
+        let d = dom(p);
+        let md = (*d.mipsolver).d();
+        let cd = d.cdom();
+        crate::mip::clique_ffi::highs_rs_clique_add_implications(&*md.cliquetable, &cd, col, val);
+        if !dom(p).infeasible {
+            let cd = dom(p).cdom();
+            crate::mip::implications_ffi::highs_rs_implics_apply(md.implications.rs(), &cd, col, val);
+        }
+        let d = dom(p);
+        if !at_limit || d.infeasible {
+            break;
+        }
+        let Some(next) = d.pending_implications.pop() else { break };
+        col = next;
+        val = (d.v.col_lower.as_slice()[col as usize] > 0.5) as i32;
+    }
+    if at_limit {
+        dom(p).pending_implications.clear();
+    }
+    dom(p).implication_depth -= 1;
 }
 
 unsafe extern "C" fn cb_redundant_row(p: *mut c_void, row: i32) {

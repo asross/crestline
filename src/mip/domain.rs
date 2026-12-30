@@ -791,9 +791,8 @@ fn max3(a: f64, b: f64, c: f64) -> f64 {
     max2(max2(a, b), c)
 }
 
-/// The term of a column in an activity, exact (HiGHS PR #3184: the
-/// updates after bound changes always were, so an activity that began with
-/// rounded terms drifted from its bounds; with bounds of 1e18 by far)
+/// The term of a column in an activity, exact as the updates after bound
+/// changes are: with rounded terms an activity would drift from its bounds
 #[inline(always)]
 fn exact_contribution(coef: f64, lb: f64, ub: f64, max: bool) -> CDouble {
     CDouble::from(if (coef < 0.0) == max { lb } else { ub }) * coef
@@ -857,6 +856,10 @@ pub(crate) fn term_is_zero(val: f64, lb: f64, ub: f64, epsilon: f64) -> bool {
 
 #[inline(always)]
 pub(crate) fn bound_range(upper: f64, lower: f64, tolerance: f64, continuous: bool) -> f64 {
+    // (inf - inf below would be NaN, and the row never propagated)
+    if lower == -INF || upper == INF {
+        return INF;
+    }
     let range = upper - lower;
     range
         - if continuous {
@@ -918,8 +921,6 @@ impl<'a> Bounds<'a> {
                 };
                 if c == inf {
                     ninf += 1;
-                } else if HIGHS_1_15 {
-                    act += c;
                 } else {
                     act += exact_contribution(val, lb, ub, max);
                 }
@@ -935,8 +936,6 @@ impl<'a> Bounds<'a> {
                 };
                 if c == inf {
                     ninf += 1;
-                } else if HIGHS_1_15 {
-                    act += c;
                 } else {
                     act += exact_contribution(val, lb, ub, max);
                 }
@@ -971,8 +970,7 @@ impl<'a> Bounds<'a> {
             let accept = bound < ub && ub - bound > 1000.0 * feastol * bound.abs();
             (bound, accept)
         } else {
-            let bv = bound_val.to_f64();
-            let bound = if (bv - lb).abs() <= self.epsilon { lb } else { bv };
+            let bound = if (bound_val - lb).abs() <= self.epsilon { lb } else { bound_val.to_f64() };
             let accept = if ub == INF {
                 true
             } else if 1000.0f64.mul_add_c(feastol, bound) < ub {
@@ -999,8 +997,7 @@ impl<'a> Bounds<'a> {
             let accept = bound > lb && bound - lb > 1000.0 * feastol * bound.abs();
             (bound, accept)
         } else {
-            let bv = bound_val.to_f64();
-            let bound = if (ub - bv).abs() <= self.epsilon { ub } else { bv };
+            let bound = if (ub - bound_val).abs() <= self.epsilon { ub } else { bound_val.to_f64() };
             let accept = if lb == -INF {
                 true
             } else if (-1000.0f64).mul_add_c(feastol, bound) > lb {
@@ -1027,20 +1024,12 @@ impl<'a> Bounds<'a> {
                 if self.col_upper[c] == INF {
                     return;
                 }
-                if HIGHS_1_15 {
-                    maxactivity += self.col_upper[c] * v;
-                } else {
-                    maxactivity += CDouble::from(self.col_upper[c]) * v;
-                }
+                maxactivity += CDouble::from(self.col_upper[c]) * v;
             } else {
                 if self.col_lower[c] == -INF {
                     return;
                 }
-                if HIGHS_1_15 {
-                    maxactivity += self.col_lower[c] * v;
-                } else {
-                    maxactivity += CDouble::from(self.col_lower[c]) * v;
-                }
+                maxactivity += CDouble::from(self.col_lower[c]) * v;
             }
         }
 
@@ -1175,15 +1164,11 @@ impl<'a> Bounds<'a> {
                 if hopeless {
                     continue;
                 }
-                resact = if HIGHS_1_15 {
-                    activity - actcontribution
-                } else {
-                    activity - exact_contribution(val, lb, ub, lower)
-                };
+                resact = activity - exact_contribution(val, lb, ub, lower);
             }
 
             let bound_val = (rhs - resact) / val;
-            if (bound_val.to_f64() * K_HIGHS_TINY).abs() > feastol {
+            if bound_val.abs() * K_HIGHS_TINY > feastol {
                 continue;
             }
 
@@ -1303,10 +1288,23 @@ impl<'a> Dom<'a> {
         self.integrality[col] != 0 && self.col_lower[col] == 0.0 && self.col_upper[col] == 1.0
     }
 
+    /// isRowLowerRedundant
+    #[inline(always)]
+    fn row_lower_redundant(&self, row: usize) -> bool {
+        let lower = self.row_lower[row];
+        lower == -INF || (self.activitymininf[row] == 0 && lower - self.activitymin[row] <= self.feastol)
+    }
+
+    /// isRowUpperRedundant
+    #[inline(always)]
+    fn row_upper_redundant(&self, row: usize) -> bool {
+        let upper = self.row_upper[row];
+        upper == INF || (self.activitymaxinf[row] == 0 && self.activitymax[row] - upper <= self.feastol)
+    }
+
     /// isRedundantRow
     pub(crate) fn is_redundant_row(&self, row: usize) -> bool {
-        let (lower, upper) = self.row_bounds(row);
-        self.min_activity(row) >= lower - self.feastol && self.max_activity(row) <= upper + self.feastol
+        self.row_lower_redundant(row) && self.row_upper_redundant(row)
     }
 
     pub(crate) fn row_bounds(&self, row: usize) -> (f64, f64) {
@@ -1431,17 +1429,11 @@ impl<'a> Dom<'a> {
         if self.propagateflags[row] != 0 {
             return;
         }
-        let (rl, ru) = (self.row_lower[row], self.row_upper[row]);
-        let feastol = self.feastol;
         let cap = self.capacity_threshold[row];
-        let (amin, amax) = (self.activitymin[row], self.activitymax[row]);
-        let (nmin, nmax) = (self.activitymininf[row], self.activitymaxinf[row]);
-        let proplower = rl != -INF
-            && (nmin != 0 || amin < rl - feastol)
-            && (nmax == 1 || (amax.to_f64() - rl) <= cap);
-        let propupper = ru != INF
-            && (nmax != 0 || amax > ru + feastol)
-            && (nmin == 1 || (ru - amin.to_f64()) <= cap);
+        let proplower = !self.row_lower_redundant(row)
+            && (self.activitymaxinf[row] == 1 || self.activitymax[row] - self.row_lower[row] <= cap);
+        let propupper = !self.row_upper_redundant(row)
+            && (self.activitymininf[row] == 1 || self.row_upper[row] - self.activitymin[row] <= cap);
         if proplower || propupper {
             self.push_i32(self.propagateinds, row as i32);
             self.propagateflags[row] = 1;
@@ -1474,10 +1466,7 @@ impl<'a> Dom<'a> {
 
     /// updateRedundantRows
     fn update_redundant_rows(&mut self, row: usize) {
-        // isRedundantRow
-        let minact = if self.activitymininf[row] == 0 { self.activitymin[row].to_f64() } else { -INF };
-        let maxact = if self.activitymaxinf[row] == 0 { self.activitymax[row].to_f64() } else { INF };
-        if minact >= self.row_lower[row] - self.feastol && maxact <= self.row_upper[row] + self.feastol {
+        if self.is_redundant_row(row) {
             // SAFETY: inserts into the domain's hash table, which no view
             // points to
             unsafe { (self.c.redundant_row)(self.c.dom, row as i32) };
@@ -1616,7 +1605,7 @@ impl<'a> Dom<'a> {
     fn mark_propagate_cut_in(&self, cp: &mut CCutProp, cut: usize) {
         if cp.propagatecutflags[cut] == 0
             && (cp.activitycutsinf[cut] == 1
-                || (cp.rhs[cut] - cp.activitycuts[cut].to_f64() <= cp.capacity_threshold[cut]))
+                || (cp.rhs[cut] - cp.activitycuts[cut] <= cp.capacity_threshold[cut]))
         {
             self.push_i32(cp.propagatecutinds, cut as i32);
             cp.propagatecutflags[cut] |= 1;
@@ -1777,7 +1766,11 @@ impl<'a> Dom<'a> {
         let col = chg.column as usize;
         let prev_pos;
         let stacksize = self.domchgstack.len() as i32;
+        let integral = !self.is_continuous(col);
         if chg.boundtype == LOWER {
+            if integral {
+                chg.boundval = (chg.boundval - self.feastol).ceil();
+            }
             if chg.boundval <= self.col_lower[col] {
                 if reason.kind != REASON_BRANCHING {
                     return None;
@@ -1801,6 +1794,9 @@ impl<'a> Dom<'a> {
             prev_pos = self.col_lower_pos[col];
             self.col_lower_pos[col] = stacksize;
         } else {
+            if integral {
+                chg.boundval = (chg.boundval + self.feastol).floor();
+            }
             if chg.boundval >= self.col_upper[col] {
                 if reason.kind != REASON_BRANCHING {
                     return None;
@@ -1830,7 +1826,7 @@ impl<'a> Dom<'a> {
         }
 
         // isBinary
-        let binary = !self.is_continuous(col) && self.col_lower[col] == 0.0 && self.col_upper[col] == 1.0;
+        let binary = integral && self.col_lower[col] == 0.0 && self.col_upper[col] == 1.0;
 
         let oldbound = self.do_change_bound(chg);
 
@@ -1941,7 +1937,6 @@ impl<'a> Dom<'a> {
     /// `rows`, at changedbounds[2 * ARstart[row]..], their numbers (upper
     /// side, lower side) in `counts`
     pub fn propagate_model_rows(&mut self, rows: &[i32], counts: &mut [[i32; 2]], changedbounds: &mut [DomChg]) {
-        let feastol = self.feastol;
         for (k, &r) in rows.iter().enumerate() {
             let i = r as usize;
             let s = self.ar_start[i] as usize;
@@ -1952,7 +1947,7 @@ impl<'a> Dom<'a> {
             let mut cap = None;
             counts[k] = [0, 0];
 
-            if ru != INF && (self.activitymaxinf[i] != 0 || self.activitymax[i] > ru + feastol) {
+            if !self.row_upper_redundant(i) {
                 self.activitymin[i].renormalize();
                 let (n, c) = self.bounds().propagate_row_cap(
                     index,
@@ -1967,7 +1962,7 @@ impl<'a> Dom<'a> {
                 cap = Some(c);
             }
 
-            if rl != -INF && (self.activitymininf[i] != 0 || self.activitymin[i] < rl - feastol) {
+            if !self.row_lower_redundant(i) {
                 self.activitymax[i].renormalize();
                 let (amax, nmax) = (self.activitymax[i], self.activitymaxinf[i]);
                 let out = &mut changedbounds[2 * s + counts[k][0] as usize..];
@@ -2181,7 +2176,7 @@ impl Ctx {
     pub fn check_change_bound(&mut self, boundtype: i32, col: usize, boundval: CDouble, reason: Reason) -> bool {
         let (bound, accept) = {
             let d = self.dom();
-            if (boundval * K_HIGHS_TINY).to_f64().abs() > d.feastol {
+            if boundval.abs() * K_HIGHS_TINY > d.feastol {
                 return false;
             }
             if boundtype == LOWER {

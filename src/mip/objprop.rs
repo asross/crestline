@@ -8,7 +8,7 @@
 //! here and owned by the C++ ObjectivePropagation shell.
 
 use super::domain::{bound_range, max2, Bounds, CBounds, CDomain, CSlice, Ctx, Dom, DomChg, StdVec, LOWER};
-use super::domain::{Reason, HIGHS_1_15, INF, REASON_OBJECTIVE, UPPER};
+use super::domain::{Reason, INF, REASON_OBJECTIVE, UPPER};
 use crate::ffi::sl;
 use crate::util::cdouble::CDouble;
 
@@ -476,12 +476,12 @@ impl ObjPropState {
                 if b.col_lower[c] == -INF {
                     num_inf += 1;
                 } else {
-                    objective_lower += b.col_lower[c] * cost[c];
+                    objective_lower += CDouble::from(b.col_lower[c]) * cost[c];
                 }
             } else if b.col_upper[c] == INF {
                 num_inf += 1;
             } else {
-                objective_lower += b.col_upper[c] * cost[c];
+                objective_lower += CDouble::from(b.col_upper[c]) * cost[c];
             }
         }
         let capacity_threshold =
@@ -654,12 +654,12 @@ impl<'a> Dom<'a> {
             if oldbound == inf {
                 *o.num_inf -= 1;
             } else {
-                *o.objective_lower -= oldbound * cost;
+                *o.objective_lower -= CDouble::from(oldbound) * cost;
             }
             if newbound == inf {
                 *o.num_inf += 1;
             } else {
-                *o.objective_lower += newbound * cost;
+                *o.objective_lower += CDouble::from(newbound) * cost;
             }
 
             let relaxed = if upper { newbound > oldbound } else { newbound < oldbound };
@@ -781,11 +781,7 @@ impl<'a> Dom<'a> {
                     largest = max2(largest, -cost[cu]);
                 }
             }
-            if HIGHS_1_15 {
-                tmp_rhs += largest * clique[i].rhs as f64;
-            } else {
-                tmp_rhs += CDouble::from(largest) * clique[i].rhs as f64;
-            }
+            tmp_rhs += CDouble::from(largest) * clique[i].rhs as f64;
             if clique[i].multiplier != largest {
                 clique[i].multiplier = largest;
                 for j in start..end {
@@ -812,7 +808,7 @@ impl<'a> Dom<'a> {
         if upper_limit == INF {
             return false;
         }
-        if upper_limit - o.objective_lower.to_f64() > *o.capacity_threshold {
+        if upper_limit - *o.objective_lower > *o.capacity_threshold {
             return false;
         }
         true
@@ -978,11 +974,7 @@ impl Ctx {
                         if d.obj_bound_hopeless(col, upper, capacity.to_f64(), b, cost) {
                             continue;
                         }
-                        let val = if HIGHS_1_15 {
-                            (capacity + b * cost) / cost
-                        } else {
-                            (capacity + CDouble::from(b) * cost) / cost
-                        };
+                        let val = (capacity + CDouble::from(b) * cost) / cost;
                         (col, if upper { UPPER } else { LOWER }, val)
                     };
                     if self.check_change_bound(boundtype, col, val, objective) {
