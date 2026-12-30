@@ -869,7 +869,7 @@ pub(crate) fn product(a: f64, b: f64) -> CDouble {
     if HIGHS_1_15 {
         CDouble::from(a * b)
     } else {
-        CDouble::from(a) * b
+        CDouble::product(a, b)
     }
 }
 
