@@ -65,6 +65,7 @@ impl Info {
         self.crossover_iteration_count = -1;
         self.pdlp_iteration_count = -1;
         self.qp_iteration_count = -1;
+        self.centring_status = super::solution::CENTRING_STATUS_NONE;
         self.basis_validity = 0; // kBasisValidityInvalid
         self.objective_function_value = 0.0;
         self.mip_dual_bound = 0.0;
@@ -83,6 +84,7 @@ impl Info {
             && self.crossover_iteration_count == o.crossover_iteration_count
             && self.pdlp_iteration_count == o.pdlp_iteration_count
             && self.qp_iteration_count == o.qp_iteration_count
+            && self.centring_status == o.centring_status
             && self.primal_solution_status == o.primal_solution_status
             && self.dual_solution_status == o.dual_solution_status
             && self.basis_validity == o.basis_validity
