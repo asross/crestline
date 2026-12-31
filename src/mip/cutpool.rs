@@ -334,16 +334,25 @@ impl CutPool {
         }
     }
 
+    /// Whether ages wait for the next aging while the workers run. HiGHS
+    /// lets those of every pool wait, but only the shared pool is aged
+    /// between the rounds: a cut of a worker's own that left its LP never
+    /// came back, and one that kept propagating died all the same
+    fn waits(&self, thread_safe: bool) -> bool {
+        thread_safe && (HIGHS_1_15 || self.index == 0)
+    }
+
     /// resetAge
     ///
     /// # Safety
     /// `p` live; thread_safe calls may run at the same time on other
-    /// threads (only the atomic flag is written then)
+    /// threads for the shared pool (only the atomic flag is written then)
     pub unsafe fn reset_age(p: *mut CutPool, cut: i32, thread_safe: bool) {
         let c = cut as usize;
         if *(*p).ages.as_ptr().add(c) > 0 {
-            if thread_safe {
-                (&(*p).age_reset_while_locked)[c].store(1, Relaxed);
+            // (set in a worker's own pool, the cut goes to the shared one)
+            (&(*p).age_reset_while_locked)[c].store(thread_safe as u8, Relaxed);
+            if (*p).waits(thread_safe) {
                 return;
             }
             let s = &mut *p;
@@ -351,7 +360,6 @@ impl CutPool {
             s.age_distribution[s.ages[c] as usize] -= 1;
             s.age_distribution[0] += 1;
             s.ages[c] = 0;
-            s.age_reset_while_locked[c].store(0, Relaxed);
         }
     }
 
@@ -366,7 +374,7 @@ impl CutPool {
     /// as reset_age
     pub unsafe fn lp_cut_removed(p: *mut CutPool, cut: i32, thread_safe: bool) {
         let n = (&(*p).num_lps)[cut as usize].fetch_add(-1, Relaxed);
-        if thread_safe || n > 1 {
+        if (*p).waits(thread_safe) || n > 1 {
             return;
         }
         let s = &mut *p;
@@ -660,16 +668,45 @@ impl CutPool {
         row
     }
 
+    /// The score of a cut that `sol` violates by `viol`: the violation by
+    /// the norm over the entries not at their minimal activity
+    fn score(&self, cut: i32, viol: f64, sol: &[f64], col_lower: &[f64], col_upper: &[f64], feastol: f64) -> f64 {
+        let (start, end) = self.matrix.row_range(cut);
+        let mut rownorm = CDouble::from(0.0);
+        let mut num_active = 0;
+        for j in start..end {
+            let col = self.matrix.ar_index[j] as usize;
+            let v = self.matrix.ar_value[j];
+            let solval = sol[col];
+            let active = if v > 0.0 { solval > col_lower[col] + feastol } else { solval < col_upper[col] - feastol };
+            if active {
+                rownorm += v * v;
+                num_active += 1;
+            }
+        }
+        viol / (num_active as f64 * rownorm.to_f64().sqrt())
+    }
+
+    fn violation(&self, cut: i32, sol: &[f64]) -> f64 {
+        let (start, end) = self.matrix.row_range(cut);
+        let (ix, vx) = (&self.matrix.ar_index[start..end], &self.matrix.ar_value[start..end]);
+        dot_fused(end - start, -self.rhs[cut as usize], |j| (vx[j], sol[ix[j] as usize]))
+    }
+
     /// separate: ages the cuts not violated by `sol`, then selects the most
     /// efficacious violated ones that are not too parallel to the cuts of
     /// `cutset` (pairs of cut and pool index) or to each other. Returns the
-    /// selected cuts (to be appended to the cut set by the C++), None if no
-    /// cut is violated
+    /// selected cuts with their pools' indices, None if no cut is violated.
+    ///
+    /// `shared`: the pool that all workers share, for a worker with one of
+    /// its own. Their cuts compete with each other. (HiGHS selects from the
+    /// worker's pool first. New cuts then kept better ones of the root out
+    /// of the LP, and trees grew up to sevenfold with a second worker.)
     ///
     /// # Safety
-    /// `p` live; `pools` the live pools (`pools[self.index] == p`); with
-    /// `thread_safe` other threads may separate (thread safe) at the same
-    /// time; else no borrows held
+    /// `p` live; `pools` the live pools (`pools[self.index] == p`), `shared`
+    /// one of them or null; other threads may separate with the same
+    /// `shared` at the same time; no borrows held
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn separate(
         p: *mut CutPool,
@@ -679,10 +716,11 @@ impl CutPool {
         cutset: &[(i32, i32)],
         feastol: f64,
         pools: &[*const CutPool],
-        thread_safe: bool,
-    ) -> Option<Vec<i32>> {
+        shared: *const CutPool,
+    ) -> Option<Vec<(i32, i32)>> {
         let nrows = (*p).matrix.num_rows();
-        let mut efficacious: Vec<(f64, i32)> = Vec::new();
+        let me = (*p).index;
+        let mut efficacious: Vec<(f64, i32, i32)> = Vec::new();
         let agelim = {
             let s = &*p;
             let mut agelim = s.agelim;
@@ -699,38 +737,16 @@ impl CutPool {
             if *(*p).ages.as_ptr().add(iu) < 0 {
                 continue;
             }
-            let (start, end) = (*p).matrix.row_range(i);
-            let viol = {
-                let s = &*p;
-                let (ix, vx) = (&s.matrix.ar_index[start..end], &s.matrix.ar_value[start..end]);
-                dot_fused(end - start, -s.rhs[iu], |j| (vx[j], sol[ix[j] as usize]))
-            };
+            let viol = (*p).violation(i, sol);
             let propagated = (*p).matrix.columns_linked(i);
-            if !thread_safe {
-                let s = &mut *p;
-                s.age_distribution[s.ages[iu] as usize] -= 1;
-                if propagated {
-                    s.prop_rows.remove(&(s.ages[iu] as i32, i));
-                }
+            let s = &mut *p;
+            s.age_distribution[s.ages[iu] as usize] -= 1;
+            if propagated {
+                s.prop_rows.remove(&(s.ages[iu] as i32, i));
             }
             if viol <= feastol {
-                if thread_safe {
-                    continue;
-                }
-                let remove = {
-                    let s = &mut *p;
-                    s.ages[iu] += 1;
-                    if s.ages[iu] as i32 >= agelim {
-                        true
-                    } else {
-                        if propagated {
-                            s.prop_rows.insert((s.ages[iu] as i32, i));
-                        }
-                        s.age_distribution[s.ages[iu] as usize] += 1;
-                        false
-                    }
-                };
-                if remove {
+                s.ages[iu] += 1;
+                if s.ages[iu] as i32 >= agelim {
                     Self::deleted(p, i, false);
                     let s = &mut *p;
                     if propagated {
@@ -743,36 +759,36 @@ impl CutPool {
                     s.rhs[iu] = INF;
                     s.age_reset_while_locked[iu].store(0, Relaxed);
                     s.has_synced[iu] = false;
+                } else {
+                    if propagated {
+                        s.prop_rows.insert((s.ages[iu] as i32, i));
+                    }
+                    s.age_distribution[s.ages[iu] as usize] += 1;
                 }
                 continue;
             }
-
-            // the norm over the entries not at their minimal activity
-            let s = &*p;
-            let mut rownorm = CDouble::from(0.0);
-            let mut num_active = 0;
-            for j in start..end {
-                let col = s.matrix.ar_index[j] as usize;
-                let v = s.matrix.ar_value[j];
-                let solval = sol[col];
-                let active = if v > 0.0 { solval > col_lower[col] + feastol } else { solval < col_upper[col] - feastol };
-                if active {
-                    rownorm += v * v;
-                    num_active += 1;
-                }
+            s.ages[iu] = 0;
+            s.age_distribution[0] += 1;
+            if propagated {
+                s.prop_rows.insert((0, i));
             }
-            if !thread_safe {
-                let s = &mut *p;
-                s.ages[iu] = 0;
-                s.age_distribution[0] += 1;
-                if propagated {
-                    s.prop_rows.insert((0, i));
-                }
-            }
-            let score = viol / (num_active as f64 * rownorm.to_f64().sqrt());
-            efficacious.push((score, i));
+            efficacious.push((s.score(i, viol, sol, col_lower, col_upper, feastol), i, me));
         }
-        debug_assert!(thread_safe || (*p).prop_rows.len() as i32 == (*p).num_prop_rows);
+        debug_assert!((*p).prop_rows.len() as i32 == (*p).num_prop_rows);
+        if !shared.is_null() {
+            let s = &*shared;
+            for i in 0..s.matrix.num_rows() {
+                if s.ages[i as usize] < 0 {
+                    continue;
+                }
+                let viol = s.violation(i, sol);
+                if viol > feastol {
+                    // (its age is reset at the pool's next aging)
+                    s.age_reset_while_locked[i as usize].store(1, Relaxed);
+                    efficacious.push((s.score(i, viol, sol, col_lower, col_upper, feastol), i, s.index));
+                }
+            }
+        }
         if efficacious.is_empty() {
             return None;
         }
@@ -787,49 +803,35 @@ impl CutPool {
             }
             let ha = (((a.1 as u64) << 32).wrapping_add(n)).highs_hash();
             let hb = (((b.1 as u64) << 32).wrapping_add(n)).highs_hash();
-            (ha, a.1) > (hb, b.1)
+            (ha, a.1, a.2) > (hb, b.1, b.2)
         });
 
-        let (min_score, mut best, mut factor) = {
-            let s = &*p;
-            let best = efficacious[0].0.max(s.best_observed_score);
-            (s.min_score_factor * best, best, s.min_score_factor)
-        };
-        let _ = &mut best;
+        let s = &mut *p;
+        let best = efficacious[0].0.max(s.best_observed_score);
+        let min_score = s.min_score_factor * best;
         let mut numefficacious = efficacious.partition_point(|c| !(min_score > c.0));
         let lower = efficacious.len() / 20;
         let upper = efficacious.len() - 1;
         if numefficacious <= lower {
             numefficacious = (efficacious.len() / 2).max(1);
-            factor = efficacious[numefficacious - 1].0 / best;
+            s.min_score_factor = efficacious[numefficacious - 1].0 / best;
         } else if numefficacious > upper {
-            factor = efficacious[upper].0 / best;
+            s.min_score_factor = efficacious[upper].0 / best;
         }
-        if !thread_safe {
-            let s = &mut *p;
-            s.best_observed_score = best;
-            s.min_score_factor = factor;
-        }
+        s.best_observed_score = best;
         efficacious.truncate(numefficacious);
 
-        let me = (*p).index;
         let mut chosen: Vec<(i32, i32)> = cutset.to_vec();
-        let mut selected = Vec::new();
-        for &(_, cut) in &efficacious {
-            let s = &*p;
-            let mut discard = false;
-            for &(c, pool) in &chosen {
-                let par = if pool == me { s.parallelism(c, cut, s) } else { s.parallelism(cut, c, &*pools[pool as usize]) };
-                if par > 0.1 {
-                    discard = true;
-                    break;
-                }
-            }
-            if discard {
+        for &(_, cut, pool) in &efficacious {
+            let s = &*pools[pool as usize];
+            if chosen.iter().any(|&(c, other)| {
+                let par = if other == pool { s.parallelism(c, cut, s) } else { s.parallelism(cut, c, &*pools[other as usize]) };
+                par > 0.1
+            }) {
                 continue;
             }
             s.num_lps[cut as usize].fetch_add(1, Relaxed);
-            if !thread_safe {
+            if pool == me {
                 let s = &mut *p;
                 let c = cut as usize;
                 s.age_distribution[s.ages[c] as usize] -= 1;
@@ -837,10 +839,9 @@ impl CutPool {
                 s.prop_row_age(cut, -1);
                 s.ages[c] = -1;
             }
-            chosen.push((cut, me));
-            selected.push(cut);
+            chosen.push((cut, pool));
         }
-        Some(selected)
+        Some(chosen.split_off(cutset.len()))
     }
 
     /// separateLpCutsAfterRestart: marks all cuts as LP rows (the C++ fills
@@ -894,7 +895,7 @@ pub struct CMatrixView {
 
 pub(crate) mod ffi {
     use super::*;
-    use crate::ffi::{sl, sl_mut};
+    use crate::ffi::sl_mut;
 
     #[no_mangle]
     pub extern "C" fn highs_rs_cutpool_new(
@@ -1030,55 +1031,10 @@ pub(crate) mod ffi {
         CutPool::add_cut(p, global, &*model, sl_mut(index, len), sl_mut(value, len), rhs, integral, propagate, is_conflict)
     }
 
-    /// separate: the selected cuts (a buffer to free with
-    /// highs_rs_cutpool_free_buf, count in `*num`, -1 if no cut is
-    /// violated)
+    /// Frees the buffer of highs_rs_cutpool_cuts_to_sync
     ///
     /// # Safety
-    /// as CutPool::separate, arrays valid for their lengths
-    #[no_mangle]
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe extern "C" fn highs_rs_cutpool_separate(
-        p: *mut CutPool,
-        sol: *const f64,
-        ncol: i32,
-        col_lower: *const f64,
-        col_upper: *const f64,
-        cut_indices: *const i32,
-        cut_pools: *const i32,
-        ncuts: i32,
-        feastol: f64,
-        pools: *const *const CutPool,
-        npools: i32,
-        thread_safe: bool,
-        num: *mut i32,
-    ) -> *const i32 {
-        let cutset: Vec<(i32, i32)> = sl(cut_indices, ncuts).iter().copied().zip(sl(cut_pools, ncuts).iter().copied()).collect();
-        let sel = CutPool::separate(
-            p,
-            sl(sol, ncol),
-            sl(col_lower, ncol),
-            sl(col_upper, ncol),
-            &cutset,
-            feastol,
-            sl(pools, npools),
-            thread_safe,
-        );
-        let Some(sel) = sel else {
-            *num = -1;
-            return std::ptr::null();
-        };
-        *num = sel.len() as i32;
-        if sel.is_empty() {
-            return std::ptr::null();
-        }
-        Box::into_raw(sel.into_boxed_slice()) as *const i32
-    }
-
-    /// Frees the buffer of highs_rs_cutpool_separate
-    ///
-    /// # Safety
-    /// a buffer from highs_rs_cutpool_separate with its count
+    /// a buffer from there with its count
     #[no_mangle]
     pub unsafe extern "C" fn highs_rs_cutpool_free_buf(buf: *mut i32, num: i32) {
         if !buf.is_null() && num > 0 {
@@ -1154,6 +1110,63 @@ mod tests {
             let (mut i, mut v) = ([1], [1.0]);
             assert_eq!(CutPool::add_cut(p, std::ptr::null(), &model, &mut i, &mut v, 1.0, false, true, false), 0);
             drop(Box::from_raw(p));
+        }
+    }
+
+    #[test]
+    fn cuts_of_both_pools_compete() {
+        // two nearly parallel cuts that x = (1, 1) violates: the shared
+        // pool's by more
+        let mut shared = CutPool::new(2, 10, 100, 0, added, deleted);
+        let mut own = CutPool::new(2, 10, 100, 1, added, deleted);
+        let model = ModelSize { num_nonzero: 10, num_row: 5 };
+        let (s, p) = (&raw mut shared, &raw mut own);
+        // SAFETY: live pools without propagation domains, no borrows held
+        unsafe {
+            let add = |pool, y, rhs| {
+                CutPool::add_cut(pool, std::ptr::null(), &model, &mut [0, 1], &mut [1.0, y], rhs, false, true, false)
+            };
+            assert_eq!((add(s, 1.0, 1.0), add(p, 1.001, 1.9)), (0, 0));
+            let pools = [s as *const CutPool, p];
+            let separate = |x: [f64; 2]| CutPool::separate(p, &x, &[0.0; 2], &[1.0; 2], &[], 1e-6, &pools, s);
+            // six rounds in which nothing is violated would end its life
+            for _ in 0..5 {
+                CutPool::perform_aging(s);
+            }
+            assert_eq!(separate([1.0, 1.0]), Some(vec![(0, 0)]));
+            // chosen, it is in an LP; the worker's own is still there
+            assert_eq!((&(*s).num_lps)[0].load(Relaxed), 1);
+            assert_eq!((&(*p).num_lps)[0].load(Relaxed), 0);
+            // violated, but not chosen: it is young again after the aging
+            (&(*s).num_lps)[0].store(0, Relaxed);
+            CutPool::perform_aging(s);
+            assert_eq!((*s).num_cuts(), 1);
+            assert_eq!(separate([0.0, 0.0]), None);
+        }
+    }
+
+    #[test]
+    fn a_workers_own_cuts_come_back() {
+        let mut own = CutPool::new(2, 10, 100, 1, added, deleted);
+        let model = ModelSize { num_nonzero: 10, num_row: 5 };
+        let p = &raw mut own;
+        // SAFETY: a live pool without propagation domains, no borrows held
+        unsafe {
+            let (mut i, mut v) = ([0, 1], [1.0, 1.0]);
+            assert_eq!(CutPool::add_cut(p, std::ptr::null(), &model, &mut i, &mut v, 1.0, false, true, false), 0);
+            let pools = [std::ptr::null(), p as *const CutPool];
+            let separate =
+                |x: [f64; 2]| CutPool::separate(p, &x, &[0.0; 2], &[1.0; 2], &[], 1e-6, &pools, std::ptr::null());
+            assert_eq!(separate([1.0, 1.0]), Some(vec![(0, 1)]));
+            // out of the LP while the workers run
+            CutPool::lp_cut_removed(p, 0, true);
+            assert_eq!(separate([1.0, 1.0]), Some(vec![(0, 1)]));
+            CutPool::lp_cut_removed(p, 0, true);
+            // it propagates: no age, and it goes to the shared pool
+            assert_eq!((&(*p).ages)[0], 1);
+            CutPool::reset_age(p, 0, true);
+            assert_eq!((&(*p).ages)[0], 0);
+            assert_eq!((*p).cuts_to_sync(), [0]);
         }
     }
 
