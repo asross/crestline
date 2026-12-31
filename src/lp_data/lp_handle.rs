@@ -3319,6 +3319,93 @@ mod tests {
         assert!((h.info().objective_function_value + 2.5).abs() < 1e-9);
     }
 
+    /// Random bound changes, one at a time and in groups, as a dive or a
+    /// neighbourhood search makes them, with iterates put and got: light
+    /// re-solves end as full ones do
+    #[test]
+    fn light_resolves_end_as_full_ones() {
+        use super::super::run::{MS_INFEASIBLE, MS_OPTIMAL};
+        let (n, m) = (60, 30);
+        let (mut light_solves, mut optimal) = (0, 0);
+        for seed in 0..5 {
+            let mut r = crate::util::random::HighsRandom::new(seed);
+            let mut lp = small_lp();
+            let g = &mut lp.g;
+            (g.num_col, g.num_row, g.a.num_col, g.a.num_row) = (n, m, n, m);
+            let upper: Vec<f64> = (0..n).map(|_| r.integer_between(1, 5) as f64).collect();
+            g.col_cost = (0..n).map(|_| r.fraction() * 9.0 - 3.0).collect();
+            (g.col_lower, g.col_upper) = (vec![0.0; n as usize], upper.clone());
+            (g.a.start, g.a.index, g.a.value) = (vec![0], vec![], vec![]);
+            let mut activity = vec![0.0; m as usize];
+            for j in 0..n as usize {
+                for i in (0..m).filter(|_| r.integer_below(6) == 0).collect::<Vec<_>>() {
+                    let v = (r.integer_between(1, 9) as f64) * if r.integer_below(3) == 0 { -1.0 } else { 1.0 };
+                    g.a.index.push(i);
+                    g.a.value.push(v);
+                    activity[i as usize] += v * 0.5 * upper[j];
+                }
+                g.a.start.push(g.a.index.len() as i32);
+            }
+            // equations and one-sided rows around the middle of the box
+            let side = |i: usize, k: usize, other: f64| if i % 5 == 0 || i % 2 == k { activity[i] } else { other };
+            g.row_lower = (0..m as usize).map(|i| side(i, 0, -INF)).collect();
+            g.row_upper = (0..m as usize).map(|i| side(i, 1, INF)).collect();
+            let mut h = [false, true].map(|light| {
+                let mut h = LpHandle::new();
+                h.set_option("output_flag", OptValue::Bool(false));
+                h.set_option("presolve", OptValue::Str(b"off"));
+                h.set_option("simplex_light_resolves", OptValue::Bool(light));
+                assert_eq!(h.pass_model(lp.clone()), Status::Ok);
+                h.optimize_lp();
+                h
+            });
+            for step in 0..300 {
+                let set: Vec<i32> = (0..r.integer_between(1, 5)).map(|_| r.integer_below(n)).collect();
+                let (lo, up): (Vec<f64>, Vec<f64>) = set
+                    .iter()
+                    .map(|&j| {
+                        let u = upper[j as usize];
+                        let v = r.integer_below(u as i32 + 1) as f64;
+                        if r.integer_below(3) > 0 { (0.0, u) } else { (v, v) }
+                    })
+                    .unzip();
+                let iterate = r.integer_below(8);
+                for h in &mut h {
+                    match iterate {
+                        0 if h.has_invert() => drop(h.put_iterate()),
+                        1 => drop(h.get_iterate()),
+                        _ => {}
+                    }
+                    assert_eq!(h.change_col_bounds_set(&set, &lo, &up), Status::Ok);
+                    h.optimize_lp();
+                }
+                let [full, light] = &h;
+                assert_eq!(full.model_status(), light.model_status(), "seed {seed} step {step}");
+                assert!(matches!(full.model_status(), MS_OPTIMAL | MS_INFEASIBLE));
+                if full.model_status() == MS_OPTIMAL {
+                    optimal += 1;
+                    let (a, b) = (full.info().objective_function_value, light.info().objective_function_value);
+                    assert!((a - b).abs() <= 1e-7 * (1.0 + a.abs()), "seed {seed} step {step}: {a} {b}");
+                    // its solution is one of the LP
+                    let x = &light.solution().col_value;
+                    let mut row = vec![0.0; m as usize];
+                    for j in 0..n as usize {
+                        let (l, u) = (light.model.g.col_lower[j], light.model.g.col_upper[j]);
+                        assert!(x[j] >= l - 1e-7 && x[j] <= u + 1e-7);
+                        for k in lp.g.a.start[j] as usize..lp.g.a.start[j + 1] as usize {
+                            row[lp.g.a.index[k] as usize] += lp.g.a.value[k] * x[j];
+                        }
+                    }
+                    for (i, v) in row.iter().enumerate() {
+                        assert!(*v >= lp.g.row_lower[i] - 1e-6 && *v <= lp.g.row_upper[i] + 1e-6);
+                    }
+                }
+            }
+            light_solves += h[1].lps.records.light.solves;
+        }
+        assert!(optimal > 500 && light_solves > 700, "of 1500 re-solves {optimal} optimal, {light_solves} light");
+    }
+
     #[test]
     fn options_default_to_highs_options() {
         let h = LpHandle::new();

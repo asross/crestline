@@ -61,6 +61,8 @@ pub struct Light {
     /// since the primal values, were computed from scratch
     pub dual_age: i32,
     pub primal_age: i32,
+    /// how many solves were light
+    pub solves: i64,
 }
 
 /// What a solve in Rust (hekk.rs) leaves for HEkk's C++-owned vectors,

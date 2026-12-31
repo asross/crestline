@@ -2039,6 +2039,7 @@ pub fn solve(x: &CHekk, force_phase2: bool) -> i32 {
     if x.light_resolves {
         // SAFETY: as in dual_solve
         if let Some(status) = unsafe { Dual::light_solve(x) } {
+            x.records().light.solves += 1;
             return status;
         }
     }
