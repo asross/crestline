@@ -40,7 +40,7 @@ gzip -c $I/qptestnw.lp > $tmp/qptestnw.lp.gz
 for f in $I/*.lp $tmp/25fv47.mps.gz $tmp/qptestnw.lp.gz; do
   for o in "" "--presolve off"; do
     a=$(cd $tmp && $CPP $o --options_file mip.opts "$f" 2>&1 | mask)
-    c=$(cd $tmp && $CREST $o --options_file crest.opts "$f" 2>&1 | grep -vE "^Set option (mip_graph_lns_cost_perturbation|mip_root_lp_devex_density|mip_symmetry_static_orbitopes|mip_lp_scaling|mip_graph_lns_flip_first|mip_graph_lns_flip_memory|mip_graph_lns_stall_nodes|mip_heuristic_min_gap_ratio|mip_lp_refactor_clock|mip_graph_lns_deep_rounds|mip_graph_lns_second_dive)" | mask)
+    c=$(cd $tmp && $CREST $o --options_file crest.opts "$f" 2>&1 | grep -vE "^Set option (mip_graph_lns_cost_perturbation|mip_root_lp_devex_density|mip_symmetry_static_orbitopes|mip_lp_scaling|mip_graph_lns_flip_first|mip_graph_lns_flip_memory|mip_graph_lns_stall_nodes|mip_heuristic_min_gap_ratio|mip_lp_refactor_clock|mip_graph_lns_deep_rounds|mip_graph_lns_second_dive|mip_graph_lns_light_lp)" | mask)
     n=$((n+1)); [ "$a" == "$c" ] || { echo "DIFF $(basename $f) $o"; diff <(echo "$a") <(echo "$c") | head -10; fail=1; }
   done
 done
