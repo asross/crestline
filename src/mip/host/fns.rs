@@ -390,7 +390,6 @@ unsafe extern "C" fn sub_mip(m: P, w: P, spec: *const SubMipSpec, r: *mut SubMip
     sub.pscostinit = &pscostinit;
     sub.clqtableinit = &*d.cliquetable;
     sub.implicinit = &*d.implications;
-    sub.node_cuts_closed = worker.sepa().closed;
     let was_running_solve = prof.running(prof::SOLVE_TIME);
     if was_running_solve {
         prof.stop(prof::SOLVE_TIME);

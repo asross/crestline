@@ -89,8 +89,6 @@ pub struct MipSolver {
     pub lns_target_reached: *const Pool,
     pub pscostinit: *const PscostInit,
     pub clqtableinit: *const CliqueTable,
-    /// What cuts at nodes gained where a sub-MIP was called (SepaS::closed)
-    pub node_cuts_closed: f64,
     pub implicinit: *const ImplicsS,
     pub mipdata: Option<Own<SolverData>>,
     /// this solver (its own address, for the views of its fields)
@@ -150,7 +148,6 @@ impl MipSolver {
             lns_target_reached: std::ptr::null(),
             pscostinit: std::ptr::null(),
             clqtableinit: std::ptr::null(),
-            node_cuts_closed: 1.0,
             implicinit: std::ptr::null(),
             mipdata: None,
             this: std::ptr::null_mut(),
