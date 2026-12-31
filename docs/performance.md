@@ -2007,13 +2007,15 @@ A re-solve of one to ten iterations takes 0.8-1.2 ms instead of 2.9 ms, and
 graph LNS gets through 2.2 times as many per second on the model where it
 runs longest. Time to a 1% gap against before, two threads:
 
-| | |
-|---|---|
-| 16 models of everyday size, 2 seeds, M1 (instruction clock) | 0.76 [0.67, 0.86] |
-| the 10 models of the screening set, 8 seeds, GitHub arm64 / x86-64 | 0.93 [0.88, 0.99] / 0.94 [0.89, 0.99] |
+| | time | solved |
+|---|---|---|
+| 36 models, 3 seeds, GitHub arm64 | 0.88 [0.83, 0.93] | 104 = 104 of 108 |
+| the same, x86-64 | 0.85 [0.80, 0.89] | 105 = 105 of 108 |
+| the 16 models of everyday size, 3 seeds, M1 (instruction clock) | 0.79 [0.70, 0.90] | 45 -> 44 of 48 |
 
-Good solutions come sooner too: within 1% of the best known in 0.88
-[0.83, 0.93] of the time (M1), 0.94 [0.93, 0.96] (GitHub, both).
+On GitHub no model takes more than 1.01 of the time (run 52950159200).
+Good solutions come sooner too: within 1% of the best known in 0.94
+[0.92, 0.95] of the time.
 
 In the tree search the same steps give little on small models, whose LPs
 have few rows to pass over: 1-8% more nodes on pk1, mas76, gen-ip002 and

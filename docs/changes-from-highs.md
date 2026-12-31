@@ -138,7 +138,7 @@ otherwise.
 | A second thread races IPX against the simplex at the root, then runs graph LNS beside the search | `mip_concurrent_helper` (on) | 1.57 / 1.58 times as fast as one thread |
 | From three threads: more LNS threads (up to the physical cores) and a parallel tree search | `threads`, `parallel` | 0.879 / 1.013 at four threads; 4 more MIPLIB models solved |
 | Reproducible two-thread runs | `mip_deterministic` (off) | slower |
-| LP re-solves of graph LNS go on with the values of the last one, updated for the bounds that changed | `mip_graph_lns_light_lp` (on) | 0.93 [0.88, 0.99] / 0.94 [0.89, 0.99] on two threads; 0.76 [0.67, 0.86] on the 16 models of everyday size (M1) |
+| LP re-solves of graph LNS go on with the values of the last one, updated for the bounds that changed | `mip_graph_lns_light_lp` (on) | 0.88 [0.83, 0.93] / 0.85 [0.80, 0.89] on two threads |
 | LP factors are renewed by work done, over several re-solves | `mip_lp_refactor_clock` (on) | 0.961 on one thread, 0.958 / 0.953 on two |
 | Root LPs of 10,000 rows or more switch to Devex pricing when steepest edge gets dense; sparse solves use a bitmap | `mip_root_lp_devex_density` (0.7) | 0.882 / 0.915 on one thread, 0.929 / 0.939 on two |
 | LPs of MIPs of 10,000 rows or more are solved unscaled | `mip_lp_scaling` (off) | root LP instructions 0.82; 0.91 on 60 MIPLIB relaxations |
