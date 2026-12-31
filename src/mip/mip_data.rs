@@ -562,7 +562,7 @@ impl MipData {
         if !self.submip
             && !super::domain::HIGHS_1_15
             && sc.upper_bound < f64::INFINITY
-            && sc.tree_submip_work > 0.1 * sc.tree_work
+            && sc.tree_submip_work > self.opts.mip_submip_share * sc.tree_work
         {
             return false;
         }

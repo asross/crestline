@@ -695,6 +695,8 @@ options! {
     run_centring: bool = false;
     max_centring_steps: int = 5;
     centring_ratio_tolerance: double = 100.0;
+    mip_submip_share: double = 0.1;
+    mip_submip_feasibility_jump: bool = false;
     mip_deterministic: bool = false;
 }
 
@@ -786,7 +788,7 @@ mod tests {
     #[test]
     fn names_set_and_get() {
         let mut o = Opts::default();
-        assert_eq!(NAMES.len(), 178);
+        assert_eq!(NAMES.len(), 180);
         assert!(o.set("presolve", OptValue::Str(b"off")));
         assert_eq!(o.presolve, b"off");
         assert!(o.set("time_limit", OptValue::Int(3)));

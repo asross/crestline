@@ -359,6 +359,8 @@ pub struct MipOptions {
     pub mip_root_lp_effort_from_basis: bool,
     pub mip_graph_lns_deep_early: bool,
     pub mip_deterministic: bool,
+    pub mip_submip_share: f64,
+    pub mip_submip_feasibility_jump: bool,
     pub mip_symmetry_static_orbitopes: bool,
     pub mip_graph_lns_flip_first: bool,
     pub mip_graph_lns_flip_memory: bool,
