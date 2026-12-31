@@ -451,7 +451,10 @@ unsafe fn search(m: *mut MipData) {
                 return cleanup_solve(md);
             }
             // the feasibility jump heuristic (if enabled)
-            if md.opts.run_feasibility_jump {
+            // (a sub-MIP needs a better solution than the one there is, which
+            // it does not look for)
+            let better_only = md.submip && md.opts.objective_bound < INF && !super::domain::HIGHS_1_15;
+            if md.opts.run_feasibility_jump && !better_only {
                 md.dstart(clk::FEASIBILITY_JUMP);
                 let returned = md.d(op::FEASIBILITY_JUMP, 0, 0.0) as i32;
                 md.dstop(clk::FEASIBILITY_JUMP);
