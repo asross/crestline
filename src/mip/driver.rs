@@ -519,6 +519,7 @@ unsafe fn search(m: *mut MipData) {
         search_indices.reserve(max_num_workers.max(0) as usize);
         let mut worker_restart_votes: Vec<Vote> = vec![Vote::NoCheck; max_num_workers.max(0) as usize];
         let mut root_node = true; // don't separate the root node again
+        md.sc().tree_submip_work = 0.0; // the root's do not count
         let mut node_lim: i32 = if max_num_workers > 1 { 1 } else { IINF }; // for ramp up
         while md.nodequeue().num_active_nodes() != 0 {
             md.sync_concurrent_lns();
@@ -1016,9 +1017,5 @@ pub unsafe extern "C" fn highs_rs_mip_process_node(f: *const glue::CMipFns, ctx:
     let md = &*ctx.md;
     let before = super::primal::work();
     md.process_node(ctx, i as i64);
-    let after = super::primal::work();
-    let w = super::workers::worker(md, i);
-    let h = w.heur();
-    h.tree_work += after.0 - before.0;
-    h.tree_submip_work += after.1 - before.1;
+    super::workers::worker(md, i).heur().tree_work += super::primal::work() - before;
 }
