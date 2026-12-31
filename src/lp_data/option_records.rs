@@ -1813,6 +1813,16 @@ pub const RECORDS: &[Meta] = &[
         str_default: "",
     },
     Meta {
+        type_: INT,
+        advanced: false,
+        name: "mip_parallel_rounds",
+        description: "Experiment: a round of the parallel search takes further nodes up to this fraction (1/n) of those before it (0: none)",
+        bool_default: false,
+        int: (0, 8, i32::MAX),
+        dbl: (0.0, 0.0, 0.0),
+        str_default: "",
+    },
+    Meta {
         type_: BOOL,
         advanced: false,
         name: "mip_deterministic",
