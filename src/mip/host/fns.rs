@@ -932,7 +932,7 @@ unsafe fn root_op(ms: &mut MipSolver, which: i32, w: P, i: i64, x: f64) -> f64 {
         133 => {
             let mut cutset = CutSet::default();
             let sol = d.get_lp().col_value().to_vec();
-            d.get_cut_pool().separate(&sol, d.get_domain(), &mut cutset, d.sc.feastol, &d.cutpools, false);
+            d.get_cut_pool().separate(&sol, d.get_domain(), &mut cutset, d.sc.feastol, &d.cutpools, None);
             if cutset.is_empty() {
                 return 0.0;
             }
