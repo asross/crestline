@@ -106,8 +106,10 @@ CI (`.github/workflows/ci.yml`) runs on Linux x86_64:
   (MIPs at a 200-node limit, the full logs of every LP-format test model,
   the 166 command lines of `bench/cli_cases.txt`) has no reference
 
-Locally, against a clang build of the C++ app on macOS, a build with
-`--features "hyper_dfs highs_dual_proofs"` matches (and so does an x86-64-v3 build under Rosetta): `HIGHS_DIR=<HiGHS
-checkout> bench/quick_check.sh <highs> target/release/crest`.
+Locally, on macOS, a build with `--features "hyper_dfs highs_dual_proofs"`
+passes the same two checks against clang builds of the C++ app:
+`bench/presolve_check.py <highs 84acc16> target/release/crest <HiGHS
+checkout>/check/instances`, and `LP_ONLY=1 HIGHS_DIR=<HiGHS checkout>
+bench/quick_check.sh <highs> target/release/crest`.
 
 _Crestline is MIT-licensed; it derives from HiGHS (Copyright (c) HiGHS developers, MIT)._
