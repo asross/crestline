@@ -486,6 +486,7 @@ impl Opts {
             output_flag: self.output_flag,
             timeless_log: self.timeless_log,
             presolve_rule_logging: self.presolve_rule_logging,
+            graph_lns: self.mip_heuristic_run_graph_lns && self.mip_rel_gap >= 1e-3,
         }
     }
 

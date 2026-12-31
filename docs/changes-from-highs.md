@@ -128,6 +128,12 @@ on one thread and HiGHS 84acc16, built with the same flags, 93: in 0.926
 integral (x86-64, run 52866550397; that build left out some cuts at nodes,
 which made no difference in run 52957255938 and is gone).
 
+One of its rules, dual fixing while probing, stays off where graph LNS runs
+(section 3): it cuts off solutions that are feasible but not the best, and
+LNS moves through these. With it 20 synthetic models of the private suite
+took 1.058 [1.035, 1.083] of the time to a 1% gap, the 16 real ones 0.991
+[0.944, 1.036] (runs 52957262475 and 52983967334).
+
 For the rest, the feature `highs_dual_proofs` restores 1.15.1's code, and
 what HiGHS has added since then to solve models faster is not here.
 
