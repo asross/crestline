@@ -281,6 +281,8 @@ pub struct MipScalars {
     pub total_repair_lp_iterations: i64,
     pub total_lp_iterations: i64,
     pub heuristic_lp_iterations: i64,
+    /// the tree search's LP work, and its sub-MIPs' since one improved the
+    /// solution
     pub tree_work: f64,
     pub tree_submip_work: f64,
     pub sepa_lp_iterations: i64,
@@ -528,9 +530,11 @@ pub struct HeurStats {
     pub num_infeas_observations: i32,
     pub max_submip_level: i32,
     pub termination_status: i32,
-    /// the work (primal.rs `work`) of the tree search and of its sub-MIPs
+    /// the LP work (primal.rs `work`) of the tree search, and of sub-MIPs;
+    /// one of these improved the solution
     pub tree_work: f64,
-    pub tree_submip_work: f64,
+    pub submip_work: f64,
+    pub submip_improved: bool,
 }
 
 /// A HighsMipWorker: its fields in place and its objects

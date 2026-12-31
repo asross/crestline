@@ -557,8 +557,8 @@ impl MipData {
             return false;
         }
         // LP iterations say little of what sub-MIPs cost: each starts with
-        // presolve and a root node and solves sub-MIPs of its own. With a
-        // solution at hand they get a tenth of the tree search's LP work
+        // presolve and a root node and solves sub-MIPs of its own. Those
+        // since the last improvement get a fifth of the tree's LP work
         if !self.submip
             && !super::domain::HIGHS_1_15
             && sc.upper_bound < f64::INFINITY

@@ -821,7 +821,7 @@ pub fn flush_heur_statistics(ms: &mut MipSolver, w: &WorkerS) {
     d.sc.heuristic_lp_iterations += h.lp_iterations;
     d.sc.total_lp_iterations += h.lp_iterations;
     d.sc.tree_work += h.tree_work;
-    d.sc.tree_submip_work += h.tree_submip_work;
+    d.sc.tree_submip_work = if h.submip_improved { 0.0 } else { d.sc.tree_submip_work + h.submip_work };
     ms.max_submip_level = ms.max_submip_level.max(h.max_submip_level);
     if h.termination_status != MODEL_STATUS_NOTSET && ms.termination_status == MODEL_STATUS_NOTSET {
         ms.termination_status = h.termination_status;

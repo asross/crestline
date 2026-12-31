@@ -695,7 +695,7 @@ options! {
     run_centring: bool = false;
     max_centring_steps: int = 5;
     centring_ratio_tolerance: double = 100.0;
-    mip_submip_share: double = 0.1;
+    mip_submip_share: double = 0.2;
     mip_submip_feasibility_jump: bool = false;
     mip_deterministic: bool = false;
 }

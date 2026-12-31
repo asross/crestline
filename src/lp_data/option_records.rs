@@ -1797,7 +1797,7 @@ pub const RECORDS: &[Meta] = &[
         description: "Experiment: the share of the tree search's LP work that sub-MIPs get",
         bool_default: false,
         int: (0, 0, 0),
-        dbl: (0.0, 0.1, f64::INFINITY),
+        dbl: (0.0, 0.2, f64::INFINITY),
         str_default: "",
     },
     Meta {
