@@ -183,6 +183,9 @@ impl SearchS {
     pub fn current_node_pruned(&self) -> bool {
         self.run(7, 0, 0, std::ptr::null_mut()) != 0
     }
+    pub fn current_depth(&self) -> i32 {
+        self.run(8, 0, 0, std::ptr::null_mut())
+    }
     pub fn get_current_estimate(&self) -> f64 {
         // SAFETY: the live search
         unsafe { sf::highs_rs_search_value(self.rs, 0) }

@@ -13,6 +13,7 @@ use super::glue::{self, fns, MipData};
 use super::mip_data::{op as mop, src, status, vec};
 use super::root::op as rop;
 use crate::lp_data::LogType;
+use crate::presolve::postsolve::{NONBASIC, ROW_ORIGINAL};
 use crate::util::cdouble::CDouble;
 
 const INF: f64 = f64::INFINITY;
@@ -66,8 +67,8 @@ pub mod op {
     pub const RESTART_MODEL: i32 = 320;
     /// globalOrbits.reset()
     pub const RESET_GLOBAL_ORBITS: i32 = 321;
-    /// postSolveStack.numReductions() (i 0), getOrigNumCol() (i 1),
-    /// getOrigNumRow() (i 2)
+    /// postSolveStack.numReductions() (i 0), getNextColIndex() (i 1),
+    /// getNextRowIndex() (i 2)
     pub const NUM_REDUCTIONS: i32 = 322;
     /// postSolveStack.removeCutsFromModel(i)
     pub const REMOVE_CUTS: i32 = 323;
@@ -118,6 +119,8 @@ pub mod vptr {
     pub const USER_SOLUTION: i32 = 6;
     /// the scratch solution's col_value
     pub const SCRATCH_COL: i32 = 7;
+    /// postSolveStack's row types
+    pub const ORIG_ROW_TYPE: i32 = 8;
 }
 
 /// The bases set through CMipFns::set_basis
@@ -488,7 +491,11 @@ impl MipData {
         let rrow = vec_of::<u8>(self, vptr::ROOTBASIS_ROW);
         let orig_col = vec_of::<i32>(self, vptr::ORIG_COL_INDEX);
         let orig_row = vec_of::<i32>(self, vptr::ORIG_ROW_INDEX);
-        let row: Vec<u8> = (0..self.num_row as usize).map(|i| rrow[orig_row[i] as usize]).collect();
+        // (rows that presolve added have no status)
+        let row_type = vec_of::<u8>(self, vptr::ORIG_ROW_TYPE);
+        let row: Vec<u8> = (0..self.num_row as usize)
+            .map(|i| if row_type[i] == ROW_ORIGINAL { rrow[orig_row[i] as usize] } else { NONBASIC })
+            .collect();
         let col: Vec<u8> = (0..self.num_col as usize).map(|i| rcol[orig_col[i] as usize]).collect();
         set_basis(self, basis::FIRSTROOTBASIS, &col, &row, true, true, true);
     }
@@ -840,15 +847,15 @@ impl MipData {
         }
         // without presolve, sets of equalities and redundant rows can put a
         // valid centre close to a bound: no fixings then, and a smaller
-        // tolerance otherwise (HiGHS PR #3408)
-        if !HIGHS_1_15 && self.opts.presolve_off {
+        // tolerance otherwise
+        if self.opts.presolve_off {
             return;
         }
         let gd = self.domain();
         let b = gd.bnd();
         let ac = self.analytic_center();
         let (col_lower, col_upper, integrality) = (self.col_lower(), self.col_upper(), self.integrality());
-        let feastol = self.sc().feastol / if HIGHS_1_15 { 1.0 } else { 10.0 };
+        let feastol = self.sc().feastol / 10.0;
         let mut nfixed: i32 = 0;
         let mut nintfixed: i32 = 0;
         for i in 0..self.num_col as usize {
@@ -953,10 +960,8 @@ pub fn perform_restart(md: &MipData) {
         let frb_row = vec_of::<u8>(md, vptr::FIRSTROOTBASIS_ROW);
         let orig_col = vec_of::<i32>(md, vptr::ORIG_COL_INDEX);
         let orig_row = vec_of::<i32>(md, vptr::ORIG_ROW_INDEX);
-        let orig_num_col = md.oi(op::NUM_REDUCTIONS, 1) as usize;
-        let orig_num_row = md.oi(op::NUM_REDUCTIONS, 2) as usize;
-        let mut col = vec![0u8; orig_num_col];
-        let mut row = vec![BASIS_BASIC; orig_num_row];
+        let mut col = vec![0u8; md.oi(op::NUM_REDUCTIONS, 1) as usize];
+        let mut row = vec![BASIS_BASIC; md.oi(op::NUM_REDUCTIONS, 2) as usize];
         for i in 0..md.num_col as usize {
             col[orig_col[i] as usize] = frb_col[i];
         }

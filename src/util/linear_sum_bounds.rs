@@ -110,6 +110,28 @@ impl LinearSumBounds {
         self.sums.is_empty()
     }
 
+    /// implBndsValidAfterCoefChange: replaces a coefficient (0 for none) in a
+    /// sum; whether its activity bounds are at least as tight as before, so
+    /// that the bounds derived from them still hold
+    pub fn impl_bnds_valid_after_coef_change(
+        &mut self,
+        sum: i32,
+        var: i32,
+        old_coef: f64,
+        new_coef: f64,
+        b: &VarBounds,
+    ) -> bool {
+        let old = self.sums[sum as usize];
+        if old_coef != 0.0 {
+            self.remove(sum, var, old_coef, b);
+        }
+        if new_coef != 0.0 {
+            self.add(sum, var, new_coef, b);
+        }
+        let s = &self.sums[sum as usize];
+        s.ninf_lower <= old.ninf_lower && s.lower >= old.lower && s.ninf_upper <= old.ninf_upper && s.upper <= old.upper
+    }
+
     /// Empties a sum, before its terms are added again
     pub fn clear_sum(&mut self, sum: i32) {
         self.sums[sum as usize] = Sum::default();

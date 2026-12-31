@@ -8,7 +8,6 @@
 //! model on a restart.
 
 use super::dom::DomS;
-use crate::mip::domain::HIGHS_1_15;
 use super::solver::MipSolver;
 use super::tables::{self, ObjFunc};
 use crate::lp_data::lp::Lp;
@@ -18,7 +17,7 @@ use crate::lp_data::LogType;
 use crate::presolve::hpresolve::driver::Input;
 use crate::presolve::hpresolve::ffi::{CModel, CSlice, Host, LiftOpp, MipEnv};
 use crate::presolve::hpresolve::{MipInfo, Presolve};
-use crate::presolve::postsolve::{self, compress_index_maps, Reduction, Stack, Tolerances};
+use crate::presolve::postsolve::{self, Reduction, Stack, Tolerances};
 use std::ffi::{c_char, c_void, CStr};
 
 /// HighsPresolveStatus::kNotSet
@@ -38,8 +37,8 @@ pub fn undo_primal(ms: &MipSolver, s: &PostsolveStack, sol: &mut Solution) {
         mip_feasibility: o.mip_feasibility_tolerance,
     };
     sol.dual_valid = false;
-    sol.col_value.resize(s.orig_num_col as usize, 0.0);
-    sol.row_value.resize(s.orig_num_row as usize, 0.0);
+    sol.col_value.resize(s.next_col_index as usize, 0.0);
+    sol.row_value.resize(s.next_row_index as usize, 0.0);
     let mut x = postsolve::Solution {
         col_value: &mut sol.col_value,
         row_value: &mut sol.row_value,
@@ -49,35 +48,17 @@ pub fn undo_primal(ms: &MipSolver, s: &PostsolveStack, sol: &mut Solution) {
     };
     let mut basis = postsolve::Basis { col_status: &mut [], row_status: &mut [], valid: false };
     postsolve::undo(&stack_of(s), &tol, &mut x, &mut basis, 0, -1);
+    sol.col_value.truncate(s.orig_num_col as usize);
+    sol.row_value.truncate(s.orig_num_row as usize);
 }
 
 /// getReducedPrimalSolution(origPrimalSolution)
 pub fn reduced_primal(s: &PostsolveStack, orig: &[f64]) -> Vec<f64> {
     let mut v = orig.to_vec();
+    v.resize(s.next_col_index as usize, 0.0);
     postsolve::reduced_primal_solution(&stack_of(s), &mut v);
     v.truncate(s.orig_col_index.len());
     v
-}
-
-/// appendCutsToModel(numCuts)
-pub fn append_cuts_to_model(s: &mut PostsolveStack, num_cuts: i32) {
-    for _ in 0..num_cuts {
-        s.orig_row_index.push(s.orig_num_row);
-        s.orig_num_row += 1;
-    }
-}
-
-/// removeCutsFromModel(numCuts)
-pub fn remove_cuts_from_model(s: &mut PostsolveStack, num_cuts: i32) {
-    s.orig_num_row -= num_cuts;
-    let mut size = s.orig_row_index.len();
-    for i in (1..=s.orig_row_index.len()).rev() {
-        if s.orig_row_index[i - 1] < s.orig_num_row {
-            break;
-        }
-        size -= 1;
-    }
-    s.orig_row_index.truncate(size);
 }
 
 /// The state of a presolve run (HPresolveRust.cpp's Ctx)
@@ -193,10 +174,7 @@ extern "C" fn h_shrink(c: *mut c_void, new_col: *const i32, nc: usize, new_row: 
     let d = ms.d();
     // SAFETY: the presolve's index maps of these lengths
     let (new_col, new_row) = unsafe { (sl(new_col, nc).to_vec(), sl(new_row, nr).to_vec()) };
-    let s = &mut d.postsolve_stack;
-    let (num_row, num_col) = compress_index_maps(&mut s.orig_row_index, &mut s.orig_col_index, &new_row, &new_col);
-    s.orig_row_index.truncate(num_row);
-    s.orig_col_index.truncate(num_col);
+    d.postsolve_stack.compress_index_maps(&new_row, &new_col);
     d.sc.row_matrix_set = false;
     d.objective_function = ObjFunc::new(ms);
     let fresh = DomS::new(ms);
@@ -204,7 +182,7 @@ extern "C" fn h_shrink(c: *mut c_void, new_col: *const i32, nc: usize, new_row: 
     drop(fresh);
     let lp_num_col = d.presolved_model.num_col;
     tables::rebuild_cliques(ms, lp_num_col, &new_col);
-    d.implications.rebuild(lp_num_col, &new_col);
+    d.implications.rebuild(lp_num_col, d.presolved_model.num_row, &new_col, &new_row);
     let (age, soft) = (ms.opts.mip_pool_age_limit, ms.opts.mip_pool_soft_limit);
     let ncol = ms.num_col();
     d.get_cut_pool().replace(ncol, age, soft, 0);
@@ -225,20 +203,18 @@ extern "C" fn h_profiling(c: *mut c_void, start: bool, clock: i32) {
     }
 }
 
-/// the C++ part of prepareProbing; true if infeasible
-extern "C" fn h_probing_prepare(c: *mut c_void, _nnz: i32, first_call: *mut bool) -> bool {
+/// The part of prepareProbing on the solver's domain and clique table; true
+/// if infeasible
+extern "C" fn h_probing_prepare(c: *mut c_void, first_call: bool) -> bool {
     let ms = msx(c);
     let d = ms.d();
     ms.mip_data().setup_domain_propagation();
-    let fc = !d.sc.cliques_extracted;
-    // SAFETY: the caller's output
-    unsafe { *first_call = fc };
     let gd = d.get_domain();
     gd.propagate();
     if gd.infeasible {
         return true;
     }
-    if fc {
+    if first_call {
         d.sc.cliques_extracted = true;
         tables::extract_cliques(ms, true);
         if d.get_domain().infeasible {
@@ -277,6 +253,13 @@ extern "C" fn h_probe(c: *mut c_void, col: i32, num_bound_chgs: *mut i32) -> boo
     msx(c).d().implications.run_probing(col, unsafe { &mut *num_bound_chgs })
 }
 
+extern "C" fn h_append_rows(c: *mut c_void, n: i32) -> i32 {
+    let stack = &mut msx(c).d().postsolve_stack;
+    let first = stack.next_row_index;
+    stack.append_rows_to_model(n);
+    first
+}
+
 extern "C" fn h_set_lifting(c: *mut c_void, on: bool) {
     let x = cx(c);
     let imp = &mut msx(c).d().implications;
@@ -298,7 +281,7 @@ extern "C" fn h_finalise_begin(c: *mut c_void, first_call: bool, deleted: *mut C
     let x = cx(c);
     let ms = msx(c);
     let d = ms.d();
-    let infeasible = || !HIGHS_1_15 && d.get_domain().infeasible;
+    let infeasible = || d.get_domain().infeasible;
     tables::cleanup_fixed(ms, d.get_domain());
     if infeasible() {
         return true;
@@ -310,11 +293,10 @@ extern "C" fn h_finalise_begin(c: *mut c_void, first_call: bool, deleted: *mut C
     if infeasible() {
         return true;
     }
-    if !HIGHS_1_15 {
-        tables::fix_substituted_cols(ms, d.get_domain());
-        if infeasible() {
-            return true;
-        }
+    // (for the substitutions with one fixed column, applied next)
+    tables::fix_substituted_cols(ms, d.get_domain());
+    if infeasible() {
+        return true;
     }
     let t = &mut d.cliquetable;
     x.ints = std::mem::take(&mut t.deletedrows);
@@ -344,7 +326,6 @@ extern "C" fn h_domain_bounds(c: *mut c_void, lower: *mut CSlice<f64>, upper: *m
 
 extern "C" fn h_mip_finish_presolve(c: *mut c_void, nnz: i32) {
     let d = msx(c).d();
-    d.cliquetable.in_presolve = false;
     d.cliquetable.set_max_entries(nnz);
     let (cp, cfp) = (d.get_cut_pool() as *mut super::pools::CutPoolS, d.get_conflict_pool() as *mut super::pools::ConflictPoolS);
     // SAFETY: the solver's pools
@@ -398,6 +379,7 @@ pub fn run_mip_presolve(ms: &mut MipSolver, limit: i32) {
         probing_prepare: h_probing_prepare,
         mip_env: h_mip_env,
         probe: h_probe,
+        append_rows: h_append_rows,
         set_lifting: h_set_lifting,
         lifting_opps: h_lifting_opps,
         finalise_begin: h_finalise_begin,
@@ -407,15 +389,16 @@ pub fn run_mip_presolve(ms: &mut MipSolver, limit: i32) {
         upper_limit: h_upper_limit,
         set_lower_bound_zero: h_set_lower_bound_zero,
     };
+    d.implications.imp().resize(ms.num_col(), ms.num_row());
     let opts = ms.opts.presolve();
     let mi = MipInfo {
         epsilon: d.sc.epsilon,
         feastol: d.sc.feastol,
         cliquetable: &mut *d.cliquetable,
         implications: d.implications.rs(),
-        orig_num_row: ms.orig().num_row,
         num_restarts: d.sc.num_restarts,
         submip: ms.submip,
+        cliques_extracted: d.sc.cliques_extracted,
     };
     let mut p = {
         // the presolve copies its input: the borrows end before the
@@ -437,6 +420,7 @@ pub fn run_mip_presolve(ms: &mut MipSolver, limit: i32) {
             a_value: &lp.a.value,
             orig_col_index: &s.orig_col_index,
             orig_row_index: &s.orig_row_index,
+            orig_row_type: &s.orig_row_type,
             stack_data_size: s.data.len(),
             num_reductions: s.reductions.len(),
             presolve_reduction_limit: limit.max(-1),

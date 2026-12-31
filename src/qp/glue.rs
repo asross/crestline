@@ -13,9 +13,12 @@
 use super::vector::{MatrixBase, QpVector};
 use super::{solve, BasisStatus, Callbacks, Instance, ModelStatus, Phase1Start, Settings};
 use crate::lp_data::basis::COut;
+use crate::lp_data::edit::calculate_row_values_quad;
 use crate::lp_data::ffi::{CLp, RsMut};
+use crate::lp_data::lp_handle::LpHandle;
 use crate::lp_data::solution::Info;
 use crate::lp_data::{Log, LogType, Status, INF};
+use crate::mip::domain::HIGHS_1_15;
 use crate::util::printf::sprintf;
 use crate::{log_dev, log_user};
 use std::ffi::c_void;
@@ -63,6 +66,7 @@ pub struct CQpHost {
     pub timeless_log: bool,
     pub qp_regularization_value: f64,
     pub time_limit: f64,
+    pub primal_feasibility_tolerance: f64,
     pub dual_feasibility_tolerance: f64,
     /// The Highs solution and basis (read by the hot start check)
     pub col_value: RsMut<f64>,
@@ -215,6 +219,7 @@ fn infeasibility_count(lower: &[f64], upper: &[f64], value: &[f64], tol: f64) ->
 }
 
 /// The outcome of the phase 1 LP
+#[derive(Clone)]
 struct Phase1Lp {
     model_status: i32,
     simplex_iteration_count: i32,
@@ -224,6 +229,55 @@ struct Phase1Lp {
     row_value: Vec<f64>,
 }
 
+impl Phase1Lp {
+    fn of(h: &LpHandle) -> Self {
+        let mut p = Phase1Lp {
+            model_status: h.model_status(),
+            simplex_iteration_count: h.info().simplex_iteration_count,
+            col_status: Vec::new(),
+            row_status: Vec::new(),
+            col_value: Vec::new(),
+            row_value: Vec::new(),
+        };
+        if p.model_status == MS_OPTIMAL {
+            let (b, s) = (&h.basis().b, h.solution());
+            p.col_status = b.col_status.clone();
+            p.row_status = b.row_status.clone();
+            p.col_value = s.col_value.clone();
+            p.row_value = s.row_value.clone();
+        }
+        p
+    }
+
+    /// trimSolution: the solution with its small values at zero, which
+    /// columns and rows had one, and whether all rows hold (the row
+    /// activities are then those of the trimmed solution)
+    ///
+    /// # Safety
+    /// The LP view valid
+    unsafe fn trimmed(&self, v: &CLp, feastol: f64) -> (Self, [Vec<i32>; 2], bool) {
+        let trim = |values: &mut [f64], lower: &[f64], upper: &[f64]| {
+            let small: Vec<i32> = (0..values.len())
+                .filter(|&i| values[i] != 0.0 && values[i].abs() <= 1e-4 && lower[i] <= 0.0 && upper[i] >= 0.0)
+                .map(|i| i as i32)
+                .collect();
+            for &i in &small {
+                values[i as usize] = 0.0;
+            }
+            small
+        };
+        let (lower, upper) = (v.row_lower.get(), v.row_upper.get());
+        let mut t = self.clone();
+        let small = [trim(&mut t.col_value, v.col_lower.get(), v.col_upper.get()), trim(&mut t.row_value, lower, upper)];
+        if small.iter().all(Vec::is_empty) {
+            return (t, small, true);
+        }
+        calculate_row_values_quad(v.a.start.get(), v.a.index.get(), v.a.value.get(), &t.col_value, &mut t.row_value);
+        let holds = (0..lower.len()).all(|i| t.row_value[i] >= lower[i] - feastol && t.row_value[i] <= upper[i] + feastol);
+        (t, small, holds)
+    }
+}
+
 /// The feasibility LP of computeStartingPointHighs (the QP's constraints,
 /// zero costs) solved by a silent LP solver with presolve and the time
 /// left, as the C++ passModel'd it to a silent Highs; None if the run
@@ -231,9 +285,8 @@ struct Phase1Lp {
 ///
 /// # Safety
 /// The LP view valid
-unsafe fn phase1_lp(v: &CLp, time_limit: f64) -> Option<Phase1Lp> {
+unsafe fn phase1_lp(v: &CLp, time_limit: f64, feastol: f64) -> Option<Phase1Lp> {
     use crate::lp_data::lp::Lp;
-    use crate::lp_data::lp_handle::LpHandle;
     use crate::lp_data::opts::OptValue;
     let mut h = LpHandle::new();
     h.set_option("output_flag", OptValue::Bool(false));
@@ -257,23 +310,39 @@ unsafe fn phase1_lp(v: &CLp, time_limit: f64) -> Option<Phase1Lp> {
     if h.run_lp() == Status::Error {
         return None;
     }
-    let model_status = h.model_status();
-    let mut p = Phase1Lp {
-        model_status,
-        simplex_iteration_count: h.info().simplex_iteration_count,
-        col_status: Vec::new(),
-        row_status: Vec::new(),
-        col_value: Vec::new(),
-        row_value: Vec::new(),
-    };
-    if model_status == MS_OPTIMAL {
-        let (b, s) = (&h.basis().b, h.solution());
-        p.col_status = b.col_status.clone();
-        p.row_status = b.row_status.clone();
-        p.col_value = s.col_value.clone();
-        p.row_value = s.row_value.clone();
+    let mut first = Phase1Lp::of(&h);
+    if HIGHS_1_15 || first.model_status != MS_OPTIMAL {
+        return Some(first);
     }
-    Some(p)
+
+    // getUseBasisSolution (HiGHS PR #3836): the start needs its small values
+    // at zero, but only if the rows still hold. Otherwise the LP is solved
+    // again with these values fixed there
+    let (t, small, holds) = first.trimmed(v, feastol);
+    if holds {
+        return Some(t);
+    }
+    let zeros = small.each_ref().map(|s| vec![0.0; s.len()]);
+    h.change_col_bounds_set(&small[0], &zeros[0], &zeros[0]);
+    h.change_row_bounds_set(&small[1], &zeros[1], &zeros[1]);
+    if h.run_lp() == Status::Error {
+        return Some(first);
+    }
+    let mut second = Phase1Lp::of(&h);
+    second.simplex_iteration_count += first.simplex_iteration_count;
+    first.simplex_iteration_count = second.simplex_iteration_count;
+    if second.model_status != MS_OPTIMAL {
+        return Some(first);
+    }
+    let (t, small_again, holds) = second.trimmed(v, feastol);
+    let count = |small: &[Vec<i32>; 2]| small[0].len() + small[1].len();
+    Some(if holds {
+        t
+    } else if count(&small) <= count(&small_again) {
+        first
+    } else {
+        second
+    })
 }
 
 /// computeStartingPointHighs: the start and the phase 1 iterations
@@ -307,7 +376,7 @@ fn compute_starting_point(h: &CQpHost, inst: &Bounds, settings: &Settings) -> (P
         let time = h.op(OP_TIMER_READ, std::ptr::null_mut());
         let left = settings.time_limit - time;
         // SAFETY: the host's LP view
-        let p = unsafe { phase1_lp(&h.lp, if left < 0.001 { 0.001 } else { left }) };
+        let p = unsafe { phase1_lp(&h.lp, if left < 0.001 { 0.001 } else { left }, h.primal_feasibility_tolerance) };
         let Some(p) = p else {
             return (empty(ModelStatus::Error), iterations);
         };
@@ -338,7 +407,9 @@ fn compute_starting_point(h: &CQpHost, inst: &Bounds, settings: &Settings) -> (P
         lp_row_status.truncate(m);
         (&lp_col_status, &lp_row_status, &lp_col_value, &lp_row_value)
     };
-    let tol = if have_starting_point { 0.0 } else { 1e-4 };
+    // (1.15.1 set the small values of the LP's solution to zero whatever the
+    // rows)
+    let tol = if HIGHS_1_15 && !have_starting_point { 1e-4 } else { 0.0 };
     let mut x0 = vec![0.0; n];
     let mut ra = vec![0.0; m];
     for i in 0..n {

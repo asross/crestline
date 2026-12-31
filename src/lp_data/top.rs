@@ -1344,8 +1344,10 @@ impl LpHandle {
         let o = &self.opts;
         let (qp_iteration_limit, qp_nullspace_limit, simplex_primal_edge_weight_strategy) =
             (o.qp_iteration_limit, o.qp_nullspace_limit, o.simplex_primal_edge_weight_strategy);
-        let (qp_allow_hot_start, timeless_log, qp_regularization_value, time_limit, dual_feasibility_tolerance) =
-            (o.qp_allow_hot_start, o.timeless_log, o.qp_regularization_value, o.time_limit, o.dual_feasibility_tolerance);
+        let (qp_allow_hot_start, timeless_log, qp_regularization_value, time_limit) =
+            (o.qp_allow_hot_start, o.timeless_log, o.qp_regularization_value, o.time_limit);
+        let (primal_feasibility_tolerance, dual_feasibility_tolerance) =
+            (o.primal_feasibility_tolerance, o.dual_feasibility_tolerance);
         let ctx = self as *mut LpHandle as *mut c_void;
         let lp = self.model.view();
         let h = &mut self.top.as_mut().expect("top").hessian;
@@ -1368,6 +1370,7 @@ impl LpHandle {
             timeless_log,
             qp_regularization_value,
             time_limit,
+            primal_feasibility_tolerance,
             dual_feasibility_tolerance,
             col_value: rmv(&mut r.solution.col_value),
             row_value: rmv(&mut r.solution.row_value),

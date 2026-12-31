@@ -23,7 +23,7 @@ pub unsafe extern "C" fn highs_rs_clique_free(t: *mut CliqueTable) {
     }
 }
 
-/// The scalar settings and counters (`which`: 0 inPresolve, 1 numEntries,
+/// The scalar settings and counters (`which`: 0 inPresolveProbing, 1 numEntries,
 /// 2 nfixings, 3 numCliques, 4 isFull, 5 allowParallel)
 ///
 /// # Safety
@@ -32,7 +32,7 @@ pub unsafe extern "C" fn highs_rs_clique_free(t: *mut CliqueTable) {
 pub unsafe extern "C" fn highs_rs_clique_get(t: *const CliqueTable, which: i32) -> i32 {
     let t = &*t;
     match which {
-        0 => t.in_presolve as i32,
+        0 => t.in_presolve_probing as i32,
         1 => t.num_entries,
         2 => t.nfixings,
         3 => t.num_cliques_total(),
@@ -41,7 +41,7 @@ pub unsafe extern "C" fn highs_rs_clique_get(t: *const CliqueTable, which: i32) 
     }
 }
 
-/// `which`: 0 inPresolve, 1 maxEntries from a nonzero count (setMaxEntries),
+/// `which`: 0 inPresolveProbing, 1 maxEntries from a nonzero count (setMaxEntries),
 /// 2 minEntriesForParallelism, 3 allowParallel
 ///
 /// # Safety
@@ -50,7 +50,7 @@ pub unsafe extern "C" fn highs_rs_clique_get(t: *const CliqueTable, which: i32) 
 pub unsafe extern "C" fn highs_rs_clique_set(t: *mut CliqueTable, which: i32, value: i32) {
     let t = &mut *t;
     match which {
-        0 => t.in_presolve = value != 0,
+        0 => t.in_presolve_probing = value != 0,
         1 => t.set_max_entries(value),
         2 => t.min_entries_for_parallelism = value,
         _ => t.allow_parallel = value != 0,
@@ -104,7 +104,7 @@ pub unsafe extern "C" fn highs_rs_clique_vec(t: *mut CliqueTable, which: i32, le
 pub unsafe extern "C" fn highs_rs_clique_vec_clear(t: *mut CliqueTable, which: i32) {
     let t = &mut *t;
     match which {
-        0 => t.substitutions.clear(),
+        0 => t.clear_substitutions(),
         1 => t.deletedrows.clear(),
         _ => t.cliqueextensions.clear(),
     }
@@ -258,7 +258,7 @@ pub unsafe extern "C" fn highs_rs_clique_do_add_clique(
     equality: bool,
     origin: i32,
 ) {
-    (*t).do_add_clique(sl(vars, n), equality, origin);
+    (*t).do_add_clique(sl(vars, n), equality, origin, true);
 }
 
 /// cliquePartition (with the objective if `objective` is not null): the

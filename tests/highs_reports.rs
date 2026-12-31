@@ -11,7 +11,7 @@ use std::process::Command;
 const NONE: f64 = f64::INFINITY;
 
 /// (model, presolve, optimum, seeds: some fail at a few of them only)
-const MODELS: [(&str, &str, f64, u32); 28] = [
+const MODELS: [(&str, &str, f64, u32); 29] = [
     ("2300.mps", "on", 4.07e-4, 1),
     ("2894.mps", "on", 23.633278882, 1),
     ("2894.mps", "off", 23.633278882, 1),
@@ -36,6 +36,8 @@ const MODELS: [(&str, &str, f64, u32); 28] = [
     ("3694-2.lp", "off", -62498.55, 10),
     ("3740-1.mps", "on", 0.0, 20),
     ("3740-2.mps", "on", 0.0, 20),
+    // (right in 1.15.1 too: only another start of the QP leads to the bug)
+    ("3835.mps", "on", 49.9999, 1),
     ("3866.lp", "on", 128.125, 1),
     ("klein1.mps", "on", NONE, 5),
     ("klein1.mps", "off", NONE, 5),

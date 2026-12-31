@@ -73,6 +73,8 @@ needed them:
   a substitution ([#3268](https://github.com/ERGO-Code/HiGHS/pull/3268)); a merged column split the wrong way in
   postsolve ([#3285](https://github.com/ERGO-Code/HiGHS/pull/3285)); an equation made of a row with an infinite side
   ([#3392](https://github.com/ERGO-Code/HiGHS/pull/3392)); cuts from bounds read too early ([#3985](https://github.com/ERGO-Code/HiGHS/pull/3985));
+  columns fixed where an analytic center sits at a bound although IPX could not centre it
+  ([#3456](https://github.com/ERGO-Code/HiGHS/pull/3456); `3451.mps` in the tests);
 - precision: exact terms in the row activities ([#3184](https://github.com/ERGO-Code/HiGHS/pull/3184)), tolerances no
   smaller than the rounding of what they are compared with ([#3224](https://github.com/ERGO-Code/HiGHS/pull/3224)),
   double-double division ([#3687](https://github.com/ERGO-Code/HiGHS/pull/3687)), pivots below the tolerance
@@ -91,6 +93,9 @@ Fixed after 0.1.8:
   ([#3322](https://github.com/ERGO-Code/HiGHS/pull/3322)); the QP of
   [#2894](https://github.com/ERGO-Code/HiGHS/issues/2894) ended in "Solve
   error" for 23.633;
+- the QP solver's start: the small values of the feasibility LP's solution
+  were set to zero even if that left rows infeasible
+  ([#3836](https://github.com/ERGO-Code/HiGHS/pull/3836));
 - columns are fixed at their value in the analytic center only if IPX
   could centre it ([#3456](https://github.com/ERGO-Code/HiGHS/pull/3456);
   `3451.mps` in the tests): with HiGHS's newer presolve that gave a wrong
@@ -112,8 +117,11 @@ the private suite, eight seeds each on two threads, take 1.006
 [0.997, 1.015] / 1.006 [0.996, 1.016] of the time to a 1% gap
 (arm64 / x86-64; runs 51659595838, 51659599175, 51658003806).
 
-The feature `highs_dual_proofs` restores 1.15.1's code for the CI oracle.
-What HiGHS has added since 1.15.1 to solve models faster is not here.
+The MIP presolve, and what it shares with the search (clique table,
+implications, propagation), is HiGHS's of 2026-12-23 (84acc16), the rules it
+has added since 1.15.1 included; [porting.md](./porting.md) lists what is
+left out. For the rest, the feature `highs_dual_proofs` restores 1.15.1's
+code, and what HiGHS has added since then to solve models faster is not here.
 
 ## 3. What Crestline changes
 

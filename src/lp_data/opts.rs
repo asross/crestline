@@ -465,6 +465,7 @@ impl Opts {
 
     /// The option values HPresolve reads (rsOptions)
     pub fn presolve(&self) -> crate::presolve::hpresolve::Options {
+        let pdlp = self.solver == b"pdlp" || self.solver == b"hipdlp";
         crate::presolve::hpresolve::Options {
             primal_feasibility_tolerance: self.primal_feasibility_tolerance,
             dual_feasibility_tolerance: self.dual_feasibility_tolerance,
@@ -480,10 +481,10 @@ impl Opts {
             mip_lifting_for_probing: self.mip_lifting_for_probing,
             presolve_off: self.presolve == b"off",
             lp_presolve_requires_basis_postsolve: self.lp_presolve_requires_basis_postsolve,
-            presolve_remove_slacks: self.presolve_remove_slacks,
+            may_require_dual_postsolve: pdlp || (super::run::use_ipm(&self.solver) && self.run_crossover != b"on"),
+            pdlp,
             output_flag: self.output_flag,
             timeless_log: self.timeless_log,
-            use_implied_bounds_from_presolve: self.use_implied_bounds_from_presolve,
             presolve_rule_logging: self.presolve_rule_logging,
         }
     }
@@ -623,6 +624,7 @@ options! {
     mip_heuristic_run_zi_round: bool = false;
     mip_heuristic_run_shifting: bool = false;
     mip_allow_cut_separation_at_nodes: bool = true;
+    mip_node_cut_interval: int = if cfg!(feature = "highs_dual_proofs") { 1 } else { 8 };
     mip_rel_gap: double = 0.0001;
     mip_abs_gap: double = 1e-06;
     mip_min_logging_interval: double = 5.0;
@@ -791,7 +793,7 @@ mod tests {
     #[test]
     fn names_set_and_get() {
         let mut o = Opts::default();
-        assert_eq!(NAMES.len(), 181);
+        assert_eq!(NAMES.len(), 182);
         assert!(o.set("presolve", OptValue::Str(b"off")));
         assert_eq!(o.presolve, b"off");
         assert!(o.set("time_limit", OptValue::Int(3)));
