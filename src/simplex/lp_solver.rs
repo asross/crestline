@@ -306,8 +306,9 @@ struct Iterate {
     basis: SimplexBasis,
     dual_edge_weight: Vec<f64>,
     /// the values that a light re-solve goes on with, if they are known:
-    /// work_lower, work_upper, work_value, work_dual and base_value
-    values: Option<[Vec<f64>; 5]>,
+    /// work_lower, work_upper, work_value, work_dual and base_value, and
+    /// the dual objective value
+    values: Option<([Vec<f64>; 5], f64)>,
 }
 
 /// The option values that the simplex reads: mirrored by LpsOptions in
@@ -1710,7 +1711,8 @@ impl LpSolver {
         }
         let known = self.sh.dual_values_valid && self.records.light.primal == Some(self.basis.hash);
         self.iterate.values = known.then(|| {
-            [&self.work_lower, &self.work_upper, &self.work_value, &self.work_dual, &self.base_value].map(Vec::clone)
+            let v = [&self.work_lower, &self.work_upper, &self.work_value, &self.work_dual, &self.base_value];
+            (v.map(Vec::clone), self.info.updated_dual_objective_value)
         });
     }
 
@@ -1731,7 +1733,8 @@ impl LpSolver {
             self.sh.status.has_dual_steepest_edge_weights = false;
         }
         self.sh.status.has_invert = true;
-        if let Some([lower, upper, value, dual, base]) = &self.iterate.values {
+        if let Some(([lower, upper, value, dual, base], objective)) = &self.iterate.values {
+            self.info.updated_dual_objective_value = *objective;
             self.work_lower.clone_from(lower);
             self.work_upper.clone_from(upper);
             for ((r, l), u) in self.work_range.iter_mut().zip(lower).zip(upper) {
