@@ -206,6 +206,8 @@ pub struct CKktOptions {
     pub kkt_tolerance: f64,
     pub log_dev_level: i32,
     pub full_lp_kkt_check: bool,
+    /// simplex_light_resolves: the simplex solver's infeasibilities do
+    pub light: bool,
 }
 
 /// Borrowed arrays of an LP
@@ -1162,6 +1164,9 @@ pub fn lp_kkt_check(
     message: &str,
 ) {
     if !sol.value_valid {
+        return;
+    }
+    if basis_valid && o.light && *model_status != MODEL_STATUS_UNBOUNDED_OR_INFEASIBLE {
         return;
     }
     if basis_valid && !o.full_lp_kkt_check {

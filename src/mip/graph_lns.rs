@@ -775,6 +775,9 @@ impl Heur {
             stall_perturbation = lp.cost_perturbation();
             lp.set_option(4);
         }
+        if m.opts.graph_lns_light_lp {
+            lp.set_light_resolves();
+        }
         let iters_fac = if deep { 10.0 } else { 3.0 };
         // (with the root LP counted at its estimated effort, see
         // mip_root_lp_effort_from_basis)
