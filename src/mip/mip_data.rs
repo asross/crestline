@@ -558,8 +558,11 @@ impl MipData {
         }
         // LP iterations say little of what sub-MIPs cost: each starts with
         // presolve and a root node and solves sub-MIPs of its own. Those
-        // since the last improvement get a fifth of the tree's LP work
+        // since the last improvement get a fifth of the tree's LP work. Not
+        // for a loose gap target, which a better solution closes sooner
+        // than the tree does
         if !self.submip
+            && self.opts.mip_rel_gap < 1e-3
             && !super::domain::HIGHS_1_15
             && sc.upper_bound < f64::INFINITY
             && sc.tree_submip_work > 0.2 * sc.tree_work
