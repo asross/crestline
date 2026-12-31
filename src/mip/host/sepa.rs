@@ -15,19 +15,8 @@ use crate::mip::cuts::ffi as cf;
 use crate::mip::cuts::path::PathSeparator;
 use crate::mip::cuts::round::{CSepaLp, Host, SepaRound, VarBound};
 use crate::mip::cuts::tableau::TableauSeparator;
-use crate::mip::lp_relaxation::scaled_optimal;
 use crate::mip::separation::{highs_rs_separation_round, highs_rs_separation_separate, CSepaFns};
 use std::ffi::c_void;
-
-/// Cuts at nodes deep in the tree are left out at most nodes once more than
-/// this share of the rounds close nothing of the gap between a node's bound
-/// and the cutoff: 0.5-0.9 on gen-ip054, glass4, markshare_4_0 and
-/// rocI-4-11, which are faster for it. How much a round closes does not tell:
-/// pg5_34 closes 1-2% in nearly every round, and without them its tree is
-/// three times as large
-const FRUITLESS: f64 = 0.5;
-/// Nodes down to this depth get cuts anyway
-const CUT_DEPTH: i32 = 6;
 
 /// HighsSeparation
 pub struct SepaS {
@@ -39,11 +28,6 @@ pub struct SepaS {
     num_calls: [i32; 3],
     num_cuts_found: [i32; 3],
     cutset: CutSet,
-    /// The share of the rounds at nodes that closed nothing of the gap, over
-    /// the last 20 or so
-    pub fruitless: f64,
-    /// Nodes since the last one with cuts, while they do not pay
-    skipped: i32,
 }
 
 // SAFETY: used by its worker's task
@@ -69,17 +53,15 @@ impl SepaS {
     /// HighsSeparation(mipworker)
     pub fn new(worker: *mut WorkerS) -> Box<SepaS> {
         // SAFETY: the live worker
-        let ms = unsafe { (*worker).ms() };
+        let seed = unsafe { (*worker).ms().opts.random_seed };
         Box::new(SepaS {
             worker,
             lp: std::ptr::null_mut(),
             tableau: cf::highs_rs_tableau_new(),
-            path: cf::highs_rs_path_new(ms.opts.random_seed as u32),
+            path: cf::highs_rs_path_new(seed as u32),
             num_calls: [0; 3],
             num_cuts_found: [0; 3],
             cutset: CutSet::default(),
-            fruitless: ms.node_cuts_fruitless,
-            skipped: 0,
         })
     }
 
@@ -106,30 +88,12 @@ impl SepaS {
         }
     }
 
-    /// separate(propdomain). Crestline: while cuts do not pay, only at every
-    /// mip_node_cut_interval-th node deep in the tree. On small models a
-    /// round costs as much as 25 nodes
+    /// separate(propdomain)
     pub fn separate(&mut self, propdomain: &mut DomS) {
-        // SAFETY: the live worker and LP
-        let (w, lp) = unsafe { (&*self.worker, &*self.lp) };
-        if self.fruitless > FRUITLESS && w.search().current_depth() > CUT_DEPTH {
-            self.skipped = (self.skipped + 1) % lp.ms().opts.mip_node_cut_interval;
-            if self.skipped != 0 {
-                lp.perform_aging(true);
-                return;
-            }
-        }
-        let (before, limit) = (lp.objective(), w.st().upper_limit);
-        let counts = limit < INF && scaled_optimal(lp.status()) && !lp.frac().is_empty();
         let ctx = SepaCtx { sepa: self, propdomain };
         let f = self.fns(&ctx);
         // SAFETY: as separation_round
-        unsafe { highs_rs_separation_separate(&f, &ctx as *const SepaCtx as *mut c_void, lp.rs_ptr()) }
-        if counts {
-            let pruned = w.get_global_domain().infeasible || !scaled_optimal(lp.status());
-            let nothing = !pruned && lp.objective() - before < 1e-3 * (limit - before).max(f.feastol);
-            self.fruitless += 0.05 * (nothing as i32 as f64 - self.fruitless);
-        }
+        unsafe { highs_rs_separation_separate(&f, &ctx as *const SepaCtx as *mut c_void, (*self.lp).rs_ptr()) }
     }
 
     /// The separators' runs on a transformed LP (HighsSeparator::run each)

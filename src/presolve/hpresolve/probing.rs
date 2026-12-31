@@ -119,7 +119,10 @@ impl Presolve<'_> {
         let mut log_tt = tt0;
         let mut log_i_bin_probed = i_bin_probed;
 
-        let dual_fix = self.analysis.allow_rule[RULE_DUAL_FIX_PROBING] && !submip;
+        // Crestline: nor with graph LNS. The rule cuts off solutions that are
+        // feasible but not the best, and LNS took 10% longer with it on
+        // small models
+        let dual_fix = self.analysis.allow_rule[RULE_DUAL_FIX_PROBING] && !submip && !self.opt.graph_lns;
         if dual_fix {
             d.dom().dual_fix_start();
         }

@@ -89,8 +89,6 @@ pub struct MipSolver {
     pub lns_target_reached: *const Pool,
     pub pscostinit: *const PscostInit,
     pub clqtableinit: *const CliqueTable,
-    /// SepaS::fruitless where a sub-MIP was called
-    pub node_cuts_fruitless: f64,
     pub implicinit: *const ImplicsS,
     pub mipdata: Option<Own<SolverData>>,
     /// this solver (its own address, for the views of its fields)
@@ -150,7 +148,6 @@ impl MipSolver {
             lns_target_reached: std::ptr::null(),
             pscostinit: std::ptr::null(),
             clqtableinit: std::ptr::null(),
-            node_cuts_fruitless: 0.0,
             implicinit: std::ptr::null(),
             mipdata: None,
             this: std::ptr::null_mut(),
@@ -303,8 +300,6 @@ impl MipSolver {
         if threads == 1 || !on || self.submip {
             return 1;
         }
-        // more than threads, as their work differs; on mik-250-20-75-4 one
-        // per thread also doubles the tree
         (1.7 * threads as f64).ceil() as i32
     }
 

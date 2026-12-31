@@ -186,6 +186,8 @@ pub struct Options {
     pub output_flag: bool,
     pub timeless_log: bool,
     pub presolve_rule_logging: bool,
+    /// graph LNS is on (MipData::graph_lns_on)
+    pub graph_lns: bool,
 }
 
 /// The MIP solver's values HPresolve reads (when presolving a MIP)
