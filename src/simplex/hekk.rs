@@ -308,6 +308,7 @@ pub struct CHekk {
     /// The values of the last solve are updated, not computed again
     /// (option simplex_light_resolves)
     pub light_resolves: bool,
+    pub light_check: bool,
     pub rebuild_refactor_solution_error_tolerance: f64,
     pub option_simplex_strategy: i32,
     pub simplex_min_concurrency: i32,

@@ -888,6 +888,18 @@ impl<'a> Dual<'a> {
         hekk::record_dual_values(e, x);
         hekk::record_primal_values(e, x);
         d.flush_analysis_data();
+        if x.light_check {
+            // The primal and the dual objective are the same but for the
+            // errors of the values
+            let status = d.return_from_solve(STATUS_OK);
+            let (primal, dual) = (*d.e.primal_objective_value, *d.e.dual_objective_value);
+            if (primal - dual).abs() > 1e-9 * (1.0 + primal.abs()) {
+                x.dual_values_valid.set(false);
+                x.records().light.primal = None;
+                return None;
+            }
+            return Some(status);
+        }
         Some(hekk::return_from_solve_with(&mut d.e, x, STATUS_OK, true))
     }
 
