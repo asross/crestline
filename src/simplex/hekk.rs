@@ -305,6 +305,9 @@ pub struct CHekk {
     pub dual_steepest_edge_weight_error_tolerance: f64,
     pub no_unnecessary_rebuild_refactor: bool,
     pub refactor_clock_over_rebuilds: bool,
+    /// The values of the last solve are updated, not computed again
+    /// (option simplex_light_resolves)
+    pub light_resolves: bool,
     pub rebuild_refactor_solution_error_tolerance: f64,
     pub option_simplex_strategy: i32,
     pub simplex_min_concurrency: i32,
@@ -586,6 +589,7 @@ pub fn record_dual_values(e: &EkkView, x: &CHekk) {
 /// HEkk::computeDual with scratch vectors
 pub fn compute_dual(e: &mut EkkView, x: &CHekk) {
     x.dual_values_valid.set(false);
+    x.records().light.dual_age = 0;
     let mut col = OwnedHVec::new(e.num_row as i32);
     let mut row = OwnedHVec::new(e.num_col as i32);
     col.with(|c| row.with(|r| e.compute_dual(c, r)));
@@ -595,6 +599,44 @@ pub fn compute_dual(e: &mut EkkView, x: &CHekk) {
 pub fn compute_primal(e: &mut EkkView) {
     let mut col = OwnedHVec::new(e.num_row as i32);
     col.with(|c| e.compute_primal(c));
+}
+
+/// How many iterations (for the primal values: and solves) values are
+/// updated over before they are computed again
+pub const LIGHT_MAX_AGE: i32 = 100;
+
+/// The values stand for the optimal basis: for the next light re-solve
+pub fn record_primal_values(e: &EkkView, x: &CHekk, iterations: i32) {
+    let l = &mut x.records().light;
+    l.primal = x.light_resolves.then_some(*e.basis_hash);
+    l.primal_age += iterations + 1;
+}
+
+/// The basic values after changes of nonbasic ones from `old`; false (and
+/// nothing done) if there are too many
+fn update_primal(e: &mut EkkView, old: &[f64]) -> bool {
+    let changed: Vec<usize> =
+        (0..e.num_tot()).filter(|&i| e.nonbasic_flag[i] != 0 && e.work_value[i] != old[i]).collect();
+    if changed.len() > e.num_row / 10 {
+        return false;
+    }
+    let mut col = OwnedHVec::new(e.num_row as i32);
+    col.with(|c| {
+        for &i in &changed {
+            e.a.collect_aj(c, i, e.work_value[i] - old[i]);
+        }
+        if c.count != 0 {
+            let density = *e.col_aq_density;
+            e.ftran(c, density);
+        }
+        for i in 0..e.num_row {
+            let col = e.basic_index[i] as usize;
+            e.base_value[i] -= c.array[i];
+            e.base_lower[i] = e.work_lower[col];
+            e.base_upper[i] = e.work_upper[col];
+        }
+    });
+    true
 }
 
 /// HEkk::computeSimplexInfeasible
@@ -1842,9 +1884,22 @@ fn initialise_for_solve(e: &mut EkkView, x: &CHekk) {
     }
     initialise_partitioned_rowwise_matrix(e, x);
     initialise_cost(e, x, ALGORITHM_PRIMAL, false);
+    // (the dual values are only valid if nothing but bounds has changed)
+    let light = &mut x.records().light;
+    let hold = light.primal.take() == Some(*e.basis_hash)
+        && x.dual_values_valid.get()
+        && x.dual_values_scaled.get() == x.lp_is_scaled
+        && light.primal_age < LIGHT_MAX_AGE;
+    if hold {
+        light.old_value.clear();
+        light.old_value.extend_from_slice(e.work_value);
+    }
     e.initialise_bound(ALGORITHM_PRIMAL, PHASE_UNKNOWN, false);
     e.initialise_nonbasic_value_and_move();
-    compute_primal(e);
+    if !(hold && update_primal(e, &light.old_value)) {
+        light.primal_age = 0;
+        compute_primal(e);
+    }
     // after bound changes alone, the dual values of the last solve still
     // hold
     if !(x.dual_values_valid.get()
@@ -2010,6 +2065,7 @@ pub fn solve(x: &CHekk, force_phase2: bool) -> i32 {
     x.clear_fresh_values();
     initialise_for_solve(&mut e, x);
     if x.model_status.get() == MS_OPTIMAL {
+        record_primal_values(&e, x, 0);
         return STATUS_OK;
     }
     let mut return_status = STATUS_OK;

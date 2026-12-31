@@ -472,6 +472,7 @@ impl<'a> Dual<'a> {
     /// HEkk::computeDual
     fn compute_dual(&mut self) {
         self.x.dual_values_valid.set(false);
+        self.records().light.dual_age = 0;
         self.work_col.clear();
         self.work_row.clear();
         let e = &mut self.e;
@@ -481,6 +482,7 @@ impl<'a> Dual<'a> {
 
     /// HEkk::computePrimal
     fn compute_primal(&mut self) {
+        self.records().light.primal_age = 0;
         self.work_col.clear();
         let e = &mut self.e;
         self.work_col.with(|c| e.compute_primal(c));
@@ -562,6 +564,7 @@ impl<'a> Dual<'a> {
 
     pub fn solve(&mut self, pass_force_phase2: bool) -> i32 {
         let x = self.x;
+        let iteration_count0 = x.iteration_count.get();
         self.initialise_solve();
         if !self.start() {
             return self.return_from_solve(STATUS_ERROR);
@@ -732,6 +735,9 @@ impl<'a> Dual<'a> {
             && !*self.e.costs_shifted
         {
             hekk::record_dual_values(&self.e, self.x);
+            let iterations = x.iteration_count.get() - iteration_count0;
+            hekk::record_primal_values(&self.e, x, iterations);
+            self.records().light.dual_age += iterations;
         }
         self.return_from_solve(STATUS_OK)
     }
@@ -1157,7 +1163,8 @@ impl<'a> Dual<'a> {
             if x.solve_bailout.get() {
                 break;
             }
-            let finished = x.has_fresh_rebuild.get() && !self.rebuild_refactor(self.rebuild_reason);
+            let fresh = x.has_fresh_rebuild.get() || self.light_end();
+            let finished = fresh && !self.rebuild_refactor(self.rebuild_reason);
             if finished && self.records().taboo() {
                 self.solve_phase = PHASE_TABOO_BASIS;
                 return;
@@ -1196,6 +1203,23 @@ impl<'a> Dual<'a> {
             // Can only be that primal infeasibility has been detected
             self.dev(msg::PROBLEM_PRIMAL_INFEASIBLE, &[], &[]);
         }
+    }
+
+    /// Whether the values updated since the rebuild are good enough to end
+    /// a light re-solve with: the basis is optimal for the LP's costs, and
+    /// they are not too old
+    fn light_end(&self) -> bool {
+        let (x, e) = (self.x, &self.e);
+        // SAFETY: as for records()
+        let records = unsafe { &*x.basis_records };
+        x.light_resolves
+            && self.rebuild_reason == RR_POSSIBLY_OPTIMAL
+            && !*e.costs_perturbed
+            && !*e.costs_shifted
+            && !*e.bounds_perturbed
+            && !*e.bounds_shifted
+            && !records.taboo()
+            && records.light.dual_age < hekk::LIGHT_MAX_AGE
     }
 
     fn rebuild(&mut self) {
@@ -1324,7 +1348,7 @@ impl<'a> Dual<'a> {
         // Without perturbed or shifted costs, and no basis change since the
         // rebuild computed the dual values, they hold
         let costs_hold = !*self.e.costs_perturbed && !*self.e.costs_shifted;
-        let duals_hold = costs_hold && x.has_fresh_rebuild.get();
+        let duals_hold = costs_hold && (x.has_fresh_rebuild.get() || x.light_resolves);
         // Phase 2 has the LP's bounds
         let bounds_hold = self.solve_phase == PHASE_2 && !*self.e.bounds_perturbed && !*self.e.bounds_shifted;
         // Remove perturbation and don't permit further perturbation

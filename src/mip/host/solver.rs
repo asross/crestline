@@ -423,6 +423,7 @@ impl MipSolver {
                 mip_improving_solution_save: o.mip_improving_solution_save,
                 mip_concurrent_crossover: o.mip_concurrent_crossover,
                 graph_lns_cost_perturbation: o.mip_graph_lns_cost_perturbation,
+                graph_lns_light_lp: o.mip_graph_lns_light_lp,
                 mip_root_lp_ipx: o.mip_root_lp_ipx,
                 mip_root_lp_effort_from_basis: o.mip_root_lp_effort_from_basis,
                 mip_graph_lns_deep_early: o.mip_graph_lns_deep_early,

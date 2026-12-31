@@ -48,6 +48,21 @@ pub struct BasisRecords {
     pub bad: Vec<BadBasisChange>,
     /// Results of a solve in Rust that C++ takes when it returns
     pub out: SolveOut,
+    pub light: Light,
+}
+
+/// The values that light re-solves (CHekk::light_resolves) go on with
+#[derive(Default)]
+pub struct Light {
+    /// base_value and work_value are those of the basis with this hash,
+    /// but for changes of bounds since
+    pub primal: Option<u64>,
+    /// the iterations since the dual values, and the iterations and solves
+    /// since the primal values, were computed from scratch
+    pub dual_age: i32,
+    pub primal_age: i32,
+    /// scratch: the nonbasic values before the bound changes
+    pub old_value: Vec<f64>,
 }
 
 /// What a solve in Rust (hekk.rs) leaves for HEkk's C++-owned vectors,
