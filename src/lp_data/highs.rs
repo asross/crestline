@@ -668,6 +668,13 @@ impl Highs {
                 let lp = &mut self.presolved.lp;
                 lp.g.a.num_col = lp.num_col;
                 lp.g.a.num_row = lp.num_row;
+                // presolve minimizes; the presolved model has the sense of
+                // the model again (HiGHS after 1.15.1)
+                if lp.sense != self.e.model.sense {
+                    lp.sense = self.e.model.sense;
+                    lp.offset = -lp.offset;
+                    lp.col_cost.iter_mut().for_each(|c| *c = -*c);
+                }
             }
         }
     }

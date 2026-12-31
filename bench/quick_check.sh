@@ -4,6 +4,7 @@
 # off, MIPs at 200 nodes, the whole log of every check/instances/*.lp and
 # two gzip models, and cli_compare.sh.
 #   HIGHS_DIR=<HiGHS checkout> bench/quick_check.sh HIGHS_BIN CREST_BIN
+# LP_ONLY=1: only the LPs, without presolve.
 # Optional: MIPLIB_DIR (air05, neos17, ... .mps.gz) and PRIVATE_MIPS (model
 # files of your own) add MIPs when present. Exit status 0 iff everything
 # matches.
@@ -23,10 +24,14 @@ filt() { grep -E "iterations:|Objective value|Model status|^  Nodes|^  LP iterat
 n=0
 for f in 25fv47 80bau3b greenbea perold stair afiro adlittle etamacro israel shell woodinfe gas11; do
   for o in "" "--presolve off"; do
+    [ -n "${LP_ONLY:-}" ] && [ -z "$o" ] && continue
     a=$($CPP $o $I/$f.mps 2>&1 | filt); c=$($CREST $o $I/$f.mps 2>&1 | filt)
     n=$((n+1)); [ "$a" == "$c" ] || { echo "LP DIFF $f $o"; fail=1; }
   done
 done
+if [ -n "${LP_ONLY:-}" ]; then
+  rm -rf $tmp; echo "quick_check: $n LPs compared without presolve, $( [ $fail = 0 ] && echo OK || echo FAILED )"; exit $fail
+fi
 for f in $MIPLIB/{air05,neos17,nu25-pr12,neos-911970,gen-ip002}.mps.gz ${PRIVATE_MIPS:-} $I/{egout,bell5,rgn}.mps; do
   [ -f "$f" ] || continue
   a=$($CPP --options_file $tmp/mip.opts "$f" 2>&1 | filt); c=$($CREST --options_file $tmp/crest.opts "$f" 2>&1 | filt)

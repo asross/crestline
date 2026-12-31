@@ -94,15 +94,17 @@ CI (`.github/workflows/ci.yml`) runs on Linux x86_64:
 
 - `cargo test --release` (unit tests against C++ reference values) and
   `cargo build --release --bin crest`;
-- an oracle job: it builds the C++ `highs` app from a pinned HiGHS commit
-  with gcc and `-ffp-contract=off`, builds crest with the `libstdcxx`,
+- an oracle job: it builds the C++ `highs` app from two pinned HiGHS commits
+  with gcc and `-ffp-contract=off`, and crest with the `libstdcxx`,
   `no_fma`, `hyper_dfs` and `highs_dual_proofs` features (which follow
   libstdc++'s tie orders, unfused multiply-adds, HiGHS's hyper-sparse
-  solves and its dual proofs), and runs `bench/quick_check.sh`: Netlib LPs with presolve
-  on and off, MIPs at a 200-node limit, the full logs of every LP-format
-  test model and gzip models, and the 166 command lines of
-  `bench/cli_cases.txt` (`bench/cli_compare.sh`), comparing outputs and
-  written files.
+  solves and its dual proofs). The presolved models of all MIPs in HiGHS's
+  check/instances must equal those of HiGHS 84acc16 byte for byte
+  (`bench/presolve_check.py`), and the logs of Netlib LPs without presolve
+  those of HiGHS 1.15.1 (`bench/quick_check.sh`). The search is on its way
+  between the two; until it is ported, `bench/quick_check.sh` as a whole
+  (MIPs at a 200-node limit, the full logs of every LP-format test model,
+  the 166 command lines of `bench/cli_cases.txt`) has no reference
 
 Locally, against a clang build of the C++ app on macOS, a build with
 `--features "hyper_dfs highs_dual_proofs"` matches (and so does an x86-64-v3 build under Rosetta): `HIGHS_DIR=<HiGHS
