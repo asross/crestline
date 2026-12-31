@@ -134,10 +134,10 @@ impl WorkerS {
     }
     /// resetSepa
     pub fn reset_sepa(&mut self) {
-        let closed = self.sepa.take().map(|s| s.closed);
+        let fruitless = self.sepa.take().map(|s| s.fruitless);
         let mut sepa = SepaS::new(self);
         sepa.lp = self.lp;
-        sepa.closed = closed.unwrap_or(sepa.closed);
+        sepa.fruitless = fruitless.unwrap_or(sepa.fruitless);
         self.sepa = Some(Own::new(sepa));
     }
 
