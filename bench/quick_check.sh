@@ -18,7 +18,7 @@ fail=0
 tmp=$(mktemp -d)
 printf "threads = 1\nrandom_seed = 0\nmip_rel_gap = 0.01\nmip_max_nodes = 200\n" > $tmp/mip.opts
 # crest with the C++ app's setting of its own options that change paths
-{ cat $tmp/mip.opts; printf "mip_graph_lns_cost_perturbation = true\nmip_root_lp_devex_density = inf\nmip_symmetry_static_orbitopes = false\nmip_lp_scaling = true\nmip_graph_lns_flip_first = false\nmip_graph_lns_flip_memory = false\nmip_graph_lns_stall_nodes = 0\nmip_heuristic_min_gap_ratio = 0\nmip_lp_refactor_clock = false\nmip_graph_lns_deep_rounds = false\nmip_graph_lns_second_dive = false\n"; } > $tmp/crest.opts
+{ cat $tmp/mip.opts; printf "mip_graph_lns_cost_perturbation = true\nmip_root_lp_devex_density = inf\nmip_symmetry_static_orbitopes = false\nmip_lp_scaling = true\nmip_graph_lns_flip_first = false\nmip_graph_lns_flip_memory = false\nmip_graph_lns_stall_nodes = 0\nmip_heuristic_min_gap_ratio = 0\nmip_lp_refactor_clock = false\nmip_graph_lns_deep_rounds = false\nmip_graph_lns_second_dive = false\nmip_graph_lns_light_lp = false\n"; } > $tmp/crest.opts
 filt() { grep -E "iterations:|Objective value|Model status|^  Nodes|^  LP iterations|Primal bound|Dual bound"; }
 n=0
 for f in 25fv47 80bau3b greenbea perold stair afiro adlittle etamacro israel shell woodinfe gas11; do

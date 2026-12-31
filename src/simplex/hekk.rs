@@ -614,10 +614,10 @@ pub fn compute_primal(e: &mut EkkView) {
 pub const LIGHT_MAX_AGE: i32 = 100;
 
 /// The primal values are those of the basis: for the next light re-solve
-pub fn record_primal_values(e: &EkkView, x: &CHekk, iterations: i32) {
+pub fn record_primal_values(e: &EkkView, x: &CHekk) {
     let l = &mut x.records().light;
     l.primal = x.light_resolves.then_some(*e.basis_hash);
-    l.primal_age += iterations + 1;
+    l.primal_age += 1;
 }
 
 /// HEkk::computeSimplexInfeasible
@@ -1879,7 +1879,7 @@ fn initialise_for_solve(e: &mut EkkView, x: &CHekk) {
     compute_primal(e);
     // after bound changes alone, the dual values of the last solve still
     // hold
-    if !dual_values_hold(e, x) || x.records().light.dual_age >= LIGHT_MAX_AGE {
+    if !dual_values_hold(e, x) || (x.light_resolves && x.records().light.dual_age >= LIGHT_MAX_AGE) {
         compute_dual(e, x);
     }
     x.fresh_primal.set(true);
@@ -2045,7 +2045,7 @@ pub fn solve(x: &CHekk, force_phase2: bool) -> i32 {
     }
     initialise_for_solve(&mut e, x);
     if x.model_status.get() == MS_OPTIMAL {
-        record_primal_values(&e, x, 0);
+        record_primal_values(&e, x);
         return STATUS_OK;
     }
     let mut return_status = STATUS_OK;

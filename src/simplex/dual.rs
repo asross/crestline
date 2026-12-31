@@ -565,7 +565,6 @@ impl<'a> Dual<'a> {
 
     pub fn solve(&mut self, pass_force_phase2: bool) -> i32 {
         let x = self.x;
-        let iteration_count0 = x.iteration_count.get();
         self.initialise_solve();
         if !self.start() {
             return self.return_from_solve(STATUS_ERROR);
@@ -736,9 +735,7 @@ impl<'a> Dual<'a> {
             && !*self.e.costs_shifted
         {
             hekk::record_dual_values(&self.e, self.x);
-            let iterations = x.iteration_count.get() - iteration_count0;
-            hekk::record_primal_values(&self.e, x, iterations);
-            self.records().light.dual_age += iterations;
+            hekk::record_primal_values(&self.e, x);
         }
         self.return_from_solve(STATUS_OK)
     }
@@ -855,8 +852,7 @@ impl<'a> Dual<'a> {
             let status = hekk::return_from_solve_with(&mut d.e, x, status, hold);
             if hold {
                 hekk::record_dual_values(&d.e, x);
-                hekk::record_primal_values(&d.e, x, iterations);
-                x.records().light.dual_age += iterations;
+                hekk::record_primal_values(&d.e, x);
             }
             return Some(status);
         }
@@ -879,8 +875,7 @@ impl<'a> Dual<'a> {
         (*e.num_primal_infeasibilities, *e.max_primal_infeasibility, *e.sum_primal_infeasibilities) = (0, 0.0, 0.0);
         (*e.num_dual_infeasibilities, *e.max_dual_infeasibility, *e.sum_dual_infeasibilities) = (0, 0.0, 0.0);
         hekk::record_dual_values(e, x);
-        hekk::record_primal_values(e, x, iterations);
-        x.records().light.dual_age += iterations;
+        hekk::record_primal_values(e, x);
         Some(d.return_from_solve(STATUS_OK))
     }
 
@@ -2283,6 +2278,9 @@ impl<'a> Dual<'a> {
         x.has_fresh_invert.set(false);
         x.has_fresh_rebuild.set(false);
         x.iteration_count.set(x.iteration_count.get() + 1);
+        let light = &mut self.records().light;
+        light.dual_age += 1;
+        light.primal_age += 1;
         // HEkk::updateFactor: the update invalidates the refactorization
         // information of the INVERT
         if self.refactor_info_dirty {
