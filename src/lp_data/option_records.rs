@@ -954,6 +954,16 @@ pub const RECORDS: &[Meta] = &[
     Meta {
         type_: BOOL,
         advanced: false,
+        name: "mip_lp_light_resolves",
+        description: "Whether the LP relaxation of a MIP is solved with simplex_light_resolves",
+        bool_default: true,
+        int: (0, 0, 0),
+        dbl: (0.0, 0.0, 0.0),
+        str_default: "",
+    },
+    Meta {
+        type_: BOOL,
+        advanced: false,
         name: "mip_graph_lns_flip_first",
         description: "Whether graph LNS's quick search starts with its flip search, rather than ending with it, when the root dive leaves the incumbent within three times the target gap of the bound or some decision column shares no row with another integer column",
         bool_default: true,

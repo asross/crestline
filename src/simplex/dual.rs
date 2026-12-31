@@ -881,7 +881,17 @@ impl<'a> Dual<'a> {
         hekk::record_dual_values(e, x);
         hekk::record_primal_values(e, x, iterations);
         x.records().light.dual_age += iterations;
-        Some(d.return_from_solve(STATUS_OK))
+        let status = d.return_from_solve(STATUS_OK);
+        // The primal and the dual objective are the same sum but for the
+        // errors of the values
+        let e = &d.e;
+        let (primal, dual) = (*e.primal_objective_value, *e.dual_objective_value);
+        if (primal - dual).abs() > 1e-9 * (1.0 + primal.abs()) {
+            x.dual_values_valid.set(false);
+            x.records().light.primal = None;
+            return None;
+        }
+        Some(status)
     }
 
     fn initialise_solve(&mut self) {
