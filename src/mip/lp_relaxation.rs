@@ -1293,6 +1293,7 @@ impl LpRelax {
             itercount = std::cmp::max(0, v.simplex_iteration_count) as i64;
             self.sh.numlpiters += itercount;
             super::concurrent::add_work(itercount);
+            super::primal::count_lp_work(v.num_col as usize + v.num_row as usize + self.lph().model.a.index.len(), itercount);
         }
         if out.callstatus == CALL_ERROR {
             drop(lb);

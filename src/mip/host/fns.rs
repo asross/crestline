@@ -60,6 +60,8 @@ pub fn scalars_default() -> MipScalars {
         total_repair_lp_iterations: 0,
         total_lp_iterations: 0,
         heuristic_lp_iterations: 0,
+        tree_work: 0.0,
+        tree_submip_work: 0.0,
         sepa_lp_iterations: 0,
         sb_lp_iterations: 0,
         total_lp_iterations_before_run: 0,
@@ -818,6 +820,8 @@ pub fn flush_heur_statistics(ms: &mut MipSolver, w: &WorkerS) {
     d.sc.total_repair_lp_iterations += h.total_repair_lp_iterations;
     d.sc.heuristic_lp_iterations += h.lp_iterations;
     d.sc.total_lp_iterations += h.lp_iterations;
+    d.sc.tree_work += h.tree_work;
+    d.sc.tree_submip_work += h.tree_submip_work;
     ms.max_submip_level = ms.max_submip_level.max(h.max_submip_level);
     if h.termination_status != MODEL_STATUS_NOTSET && ms.termination_status == MODEL_STATUS_NOTSET {
         ms.termination_status = h.termination_status;

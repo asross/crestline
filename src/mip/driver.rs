@@ -1013,5 +1013,12 @@ pub unsafe extern "C" fn highs_rs_mip_cleanup_solve(f: *const glue::CMipFns, m: 
 pub unsafe extern "C" fn highs_rs_mip_process_node(f: *const glue::CMipFns, ctx: *const std::ffi::c_void, i: i32) {
     glue::set_fns(f);
     let ctx = &*(ctx as *const ProcessCtx);
-    (*ctx.md).process_node(ctx, i as i64)
+    let md = &*ctx.md;
+    let before = super::primal::work();
+    md.process_node(ctx, i as i64);
+    let after = super::primal::work();
+    let w = super::workers::worker(md, i);
+    let h = w.heur();
+    h.tree_work += after.0 - before.0;
+    h.tree_submip_work += after.1 - before.1;
 }

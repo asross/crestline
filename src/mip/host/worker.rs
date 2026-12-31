@@ -164,16 +164,6 @@ impl WorkerS {
     }
     /// resetHeurStats
     pub fn reset_heur_stats(&self) {
-        let h = &mut self.st().heur;
-        h.total_repair_lp = 0;
-        h.total_repair_lp_feasible = 0;
-        h.total_repair_lp_iterations = 0;
-        h.lp_iterations = 0;
-        h.max_submip_level = 0;
-        h.termination_status = 0;
-        h.success_observations = 0.0;
-        h.num_success_observations = 0;
-        h.infeas_observations = 0.0;
-        h.num_infeas_observations = 0;
+        self.st().heur = Default::default();
     }
 }
