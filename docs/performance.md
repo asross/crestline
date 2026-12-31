@@ -1974,7 +1974,52 @@ models of the private suite (0.937-0.998), 0.979-0.999 on MIPLIB models.
 The copies matter more where a core has little cache of its own.
 
 What is left per solve: the basic values twice (28%: at the start, and to
-confirm the end), the dual values once (15%).
+confirm the end), the dual values once (15%). The next section takes
+these away in graph LNS.
+
+## Light LP re-solves in graph LNS: `mip_graph_lns_light_lp` (2026-12-31)
+
+On the private suite's models of everyday size a re-solve of one to ten
+iterations took 2.9 ms, of which the iterations 0.1-0.8 ms: the rest is
+a dozen passes over all rows and columns, most of them to compute again
+what the last solve ended with. A light re-solve
+(`simplex_light_resolves`, `Dual::light_solve`) keeps those values:
+
+- it looks for the bounds that differ from the last solve's, moves the
+  nonbasic columns among them (to the other bound, where the dual value
+  asks for it) and updates the basic values by one FTRAN of the sum of these
+  moves;
+- it iterates as the dual simplex does after its first rebuild;
+- it ends with the values that the iterations updated, without a last
+  rebuild. After costs were shifted the dual values are computed again;
+- an infeasible LP still needs HiGHS's proof, and an LP cut off by the
+  objective its dual objective computed from scratch;
+- anything else (a column without bounds, a refactorization that is due, a
+  hundred iterations since the values were computed from scratch) goes to
+  the full solve, from the basis there is.
+
+An iterate that is kept to go back to keeps its values too. Rounding errors
+can add up over a hundred iterations, so this is for LPs whose solutions
+are checked anyway: those of graph LNS. A test compares 1,500 re-solves of
+random LPs with full ones.
+
+A re-solve of one to ten iterations takes 0.8-1.2 ms instead of 2.9 ms, and
+graph LNS gets through 2.2 times as many per second on the model where it
+runs longest. Time to a 1% gap against before, two threads:
+
+| | time | solved |
+|---|---|---|
+| 36 models, 3 seeds, GitHub arm64 | 0.88 [0.83, 0.93] | 104 = 104 of 108 |
+| the same, x86-64 | 0.85 [0.80, 0.89] | 105 = 105 of 108 |
+| the 16 models of everyday size, 3 seeds, M1 (instruction clock) | 0.79 [0.70, 0.90] | 45 -> 44 of 48 |
+
+On GitHub no model takes more than 1.01 of the time (run 52950159200).
+Good solutions come sooner too: within 1% of the best known in 0.94
+[0.92, 0.95] of the time.
+
+In the tree search the same steps give little on small models, whose LPs
+have few rows to pass over: 1-8% more nodes on pk1, mas76, gen-ip002 and
+gen-ip054.
 
 ## Other platforms
 

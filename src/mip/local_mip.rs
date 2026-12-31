@@ -695,6 +695,13 @@ impl<'a> Search<'a> {
         let (mut progress, mut next_check, mut last_report) = (0, 0, 0);
         let mut pending = false;
         while self.effort < lim.effort {
+            // no solution is better than another
+            if self.found && self.obj_cols.is_empty() {
+                break;
+            }
+            // (a step without moves to try must count too: the limits are
+            // only checked as the effort grows)
+            self.effort += 1;
             if self.effort >= next_check {
                 next_check = self.effort + CHECK_EFFORT;
                 if pending && self.effort - last_report >= REPORT_EFFORT {
@@ -931,5 +938,25 @@ mod tests {
         let r = best(&[1.0, 1.0], &[true, true], 5.0, &rows, 200_000);
         assert_eq!((r.2.solutions, r.2.first_effort), (0, -1));
         assert!(r.2.effort >= 200_000 && r.2.min_violated > 0);
+    }
+
+    #[test]
+    fn stops_if_no_solution_can_be_better() {
+        // min x with all columns fixed and an equation, from the solution:
+        // no step has a move to try
+        let p = Model {
+            col_lower: &[6.0, 1.0],
+            col_upper: &[6.0, 1.0],
+            col_cost: &[1.0, 0.0],
+            col_integer: &[true, true],
+            ar_start: &[0, 2],
+            ar_index: &[0, 1],
+            ar_value: &[1.0, 1.0],
+            row_lower: &[7.0],
+            row_upper: &[7.0],
+        };
+        let lim = Limits { seed: 0, effort: 100_000, stall_effort: 50_000, start: Some(&[6.0, 1.0]), cutoff: 6.0 };
+        let r = solve(&p, &lim, &mut || false, &mut |_, _| panic!("no better solution"));
+        assert_eq!(r.solutions, 0);
     }
 }

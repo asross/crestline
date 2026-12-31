@@ -381,7 +381,10 @@ iteration counts unchanged):
   an unchanged factor, and passes whose results only feed the log are
   skipped without output;
 - the dual simplex's clock for refactorization keeps running over
-  rebuilds that do not refactor (`mip_lp_refactor_clock`).
+  rebuilds that do not refactor (`mip_lp_refactor_clock`);
+- graph LNS's own re-solves go on with the values of the last one
+  (`mip_graph_lns_light_lp`), so that a solve of a few iterations takes a
+  third of the time.
 
 See docs/performance.md for each. Cut separation also skips an
 aggregation whose transformation has no integer column at a fractional
@@ -399,6 +402,7 @@ model).
 | `mip_graph_lns_cost_perturbation` | false: graph LNS's LP solves without dual cost perturbation (true as in HiGHS; see [performance.md](./performance.md)) |
 | `mip_root_lp_ipx` | false (see [performance.md](./performance.md)) |
 | `mip_root_lp_effort_from_basis` | false (see [performance.md](./performance.md)) |
+| `mip_graph_lns_light_lp` | true: an LP re-solve of graph LNS updates the values of the last one for the bounds that changed, and ends with those its iterations updated (false: both computed again at every solve, as in HiGHS) |
 | `mip_graph_lns_deep_early` | false (see above and [performance.md](./performance.md)) |
 | `mip_symmetry_static_orbitopes` | true (packing orbitopes in a static order; see [performance.md](./performance.md)) |
 | `mip_lp_scaling` | false: the LPs of MIPs of at least 10000 rows (before presolve) are solved unscaled (true: scaled, as in HiGHS; see [performance.md](./performance.md)) |

@@ -1544,36 +1544,33 @@ impl EkkView<'_> {
                 continue;
             }
             // Nonbasic variable
-            let lower = self.work_lower[i_var];
-            let upper = self.work_upper[i_var];
-            let original_move = self.nonbasic_move[i_var];
-            let (value, mv) = if lower == upper {
-                // Fixed
-                (lower, MOVE_ZE)
-            } else if !is_inf(-lower) {
-                // Finite lower bound so boxed or lower
-                if !is_inf(upper) {
-                    // Boxed: set at the bound given by the move, correcting
-                    // an invalid move to lower
-                    if original_move == MOVE_DN {
-                        (upper, MOVE_DN)
-                    } else {
-                        (lower, MOVE_UP)
-                    }
-                } else {
-                    // Lower
-                    (lower, MOVE_UP)
-                }
-            } else if !is_inf(upper) {
-                // Upper
-                (upper, MOVE_DN)
-            } else {
-                // FREE
-                (0.0, MOVE_ZE)
-            };
-            self.nonbasic_move[i_var] = mv;
-            self.work_value[i_var] = value;
+            (self.work_value[i_var], self.nonbasic_move[i_var]) =
+                nonbasic_value_and_move(self.work_lower[i_var], self.work_upper[i_var], self.nonbasic_move[i_var]);
         }
+    }
+}
+
+/// The value and move of a nonbasic variable with these bounds, that had
+/// this move
+#[inline(always)]
+pub fn nonbasic_value_and_move(lower: f64, upper: f64, original_move: i8) -> (f64, i8) {
+    if lower == upper {
+        // Fixed
+        (lower, MOVE_ZE)
+    } else if !is_inf(-lower) {
+        // Finite lower bound so boxed or lower: a boxed one is set at the
+        // bound given by the move, correcting an invalid move to lower
+        if !is_inf(upper) && original_move == MOVE_DN {
+            (upper, MOVE_DN)
+        } else {
+            (lower, MOVE_UP)
+        }
+    } else if !is_inf(upper) {
+        // Upper
+        (upper, MOVE_DN)
+    } else {
+        // FREE
+        (0.0, MOVE_ZE)
     }
 }
 

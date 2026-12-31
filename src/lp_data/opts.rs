@@ -392,6 +392,7 @@ impl Opts {
             output_flag: self.output_flag,
             no_unnecessary_rebuild_refactor: self.no_unnecessary_rebuild_refactor,
             refactor_clock_over_rebuilds: self.simplex_refactor_clock_over_rebuilds,
+            light_resolves: self.simplex_light_resolves,
             allow_unbounded_or_infeasible: self.allow_unbounded_or_infeasible,
             less_infeasible_dse_check: self.less_infeasible_DSE_check,
             less_infeasible_dse_choose_row: self.less_infeasible_DSE_choose_row,
@@ -412,6 +413,7 @@ impl Opts {
             kkt_tolerance: self.kkt_tolerance,
             log_dev_level: self.log_dev_level,
             full_lp_kkt_check: self.full_lp_kkt_check,
+            light: self.simplex_light_resolves,
         }
     }
 
@@ -605,6 +607,7 @@ options! {
     mip_concurrent_crossover: bool = false;
     mip_root_lp_devex_density: double = 0.7;
     mip_graph_lns_cost_perturbation: bool = false;
+    mip_graph_lns_light_lp: bool = true;
     mip_root_lp_ipx: bool = false;
     mip_root_lp_effort_from_basis: bool = false;
     mip_graph_lns_deep_early: bool = false;
@@ -674,6 +677,7 @@ options! {
     simplex_unscaled_solution_strategy: int = 1;
     no_unnecessary_rebuild_refactor: bool = true;
     simplex_refactor_clock_over_rebuilds: bool = false;
+    simplex_light_resolves: bool = false;
     rebuild_refactor_solution_error_tolerance: double = 1e-08;
     dual_steepest_edge_weight_error_tolerance: double = INF;
     dual_steepest_edge_weight_log_error_threshold: double = 10.0;
@@ -789,7 +793,7 @@ mod tests {
     #[test]
     fn names_set_and_get() {
         let mut o = Opts::default();
-        assert_eq!(NAMES.len(), 180);
+        assert_eq!(NAMES.len(), 182);
         assert!(o.set("presolve", OptValue::Str(b"off")));
         assert_eq!(o.presolve, b"off");
         assert!(o.set("time_limit", OptValue::Int(3)));
