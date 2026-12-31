@@ -339,10 +339,14 @@ impl Presolve<'_> {
         let small = self.opt.small_matrix_value;
 
         // checkRowInfeasible
-        if self.implied_row_bounds.sum_lower(row) > self.row_upper[r] + feastol
-            || self.implied_row_bounds.sum_upper(row) < self.row_lower[r] - feastol
-        {
-            return Err(Stop::PrimalInfeasible);
+        // (beyond the rounding errors of its terms)
+        for (side, over) in [
+            (self.row_upper[r], self.implied_row_bounds.sum_lower(row) - self.row_upper[r]),
+            (self.row_lower[r], self.row_lower[r] - self.implied_row_bounds.sum_upper(row)),
+        ] {
+            if over > feastol && (HIGHS_1_15 || over > feastol + ROUNDING * self.row_size(row, side)) {
+                return Err(Stop::PrimalInfeasible);
+            }
         }
         // checkRowDualInfeasible: a row dual with a sign that its missing
         // side excludes

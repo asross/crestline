@@ -1740,7 +1740,7 @@ impl Presolve<'_> {
     }
 
     /// The sum of the sizes of a row's terms and side
-    fn row_size(&self, row: i32, side: f64) -> f64 {
+    pub(crate) fn row_size(&self, row: i32, side: f64) -> f64 {
         let mut w = PreOrder::new(self.rowroot[row as usize]);
         let mut size = self.side_size(row as usize, side);
         while let Some(p) = w.next(&self.ar_left, &self.ar_right) {
