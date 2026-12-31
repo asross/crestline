@@ -49,6 +49,13 @@ pub struct OpenNode {
     pub depth: i32,
 }
 
+impl OpenNode {
+    /// What popBestNode goes by (clang fuses 0.5 * lb + 0.5 * estimate)
+    pub fn hybrid_estimate(&self) -> f64 {
+        0.5f64.mul_add_c(self.lower_bound, 0.5 * self.estimate)
+    }
+}
+
 type LowerKey = (Ordf, i32, Ordf, i64);
 type HybridKey = (Ordf, i32, i64);
 type SubKey = (Ordf, i64);
@@ -96,8 +103,7 @@ impl NodeQueue {
 
     fn hybrid_key(&self, n: i64) -> HybridKey {
         let x = &self.nodes[n as usize];
-        // clang fuses 0.5 * lb + 0.5 * estimate
-        (Ordf(0.5f64.mul_add_c(x.lower_bound, 0.5 * x.estimate)), -(x.domchgstack.len() as i32), n)
+        (Ordf(x.hybrid_estimate()), -(x.domchgstack.len() as i32), n)
     }
 
     fn sub_key(&self, n: i64) -> SubKey {
@@ -273,6 +279,17 @@ impl NodeQueue {
         let n = n.expect("pop from an empty node queue");
         self.unlink(n);
         std::mem::swap(&mut self.popped, &mut self.nodes[n as usize]);
+    }
+
+    /// The hybrid estimate of the node popBestNode takes, INF without one
+    pub fn best_estimate(&self) -> f64 {
+        self.hybrid.first().map_or(INF, |x| x.0 .0)
+    }
+
+    /// pop, the node taken out
+    pub fn pop_node(&mut self, best_bound: bool) -> OpenNode {
+        self.pop(best_bound);
+        std::mem::take(&mut self.popped)
     }
 
     pub fn best_lower_bound(&self) -> f64 {

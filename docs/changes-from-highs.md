@@ -167,7 +167,8 @@ otherwise.
 | Local-MIP, a local search without LPs, before the root LP | `mip_heuristic_run_local_mip` (on) | MIPLIB at 300 s: 92 to 97 solved on one thread, 99 to 105 on four; good solutions sooner (primal integral 0.62 [0.53, 0.71]), a solution on 216 of 240 models instead of 204. The other threads, idle until the root LP is solved, search from other seeds: primal integral 0.89 [0.84, 0.94] at 60 s on four |
 | A second thread races IPX against the simplex at the root, then runs graph LNS beside the search | `mip_concurrent_helper` (on) | 1.57 / 1.58 times as fast as one thread |
 | From three threads: more LNS threads (up to the physical cores) and a parallel tree search | `threads`, `parallel` | 0.879 / 1.013 at four threads; 4 more MIPLIB models solved |
-| Reproducible two-thread runs | `mip_deterministic` (off) | slower |
+| In that search, a worker that is done early goes on with other nodes until every worker is done with its first one; HiGHS's wait for the slowest. A round takes at most an eighth more nodes than the tree has | off with `mip_deterministic` | the 153 MIPLIB models with a search tree, 300 s on four threads: 64 to 70 solved, time 0.962 [0.943, 0.981] |
+| Reproducible runs on several threads | `mip_deterministic` (off) | slower |
 | LP re-solves of graph LNS go on with the values of the last one, updated for the bounds that changed | `mip_graph_lns_light_lp` (on) | 0.88 [0.83, 0.93] / 0.85 [0.80, 0.89] on two threads |
 | LP factors are renewed by work done, over several re-solves | `mip_lp_refactor_clock` (on) | 0.961 on one thread, 0.958 / 0.953 on two |
 | Root LPs of 10,000 rows or more switch to Devex pricing when steepest edge gets dense; sparse solves use a bitmap | `mip_root_lp_devex_density` (0.7) | 0.882 / 0.915 on one thread, 0.929 / 0.939 on two |
