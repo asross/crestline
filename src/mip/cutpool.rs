@@ -416,7 +416,7 @@ impl CutPool {
     ///
     /// # Safety
     /// as deleted
-    pub unsafe fn perform_aging(p: *mut CutPool) {
+    pub unsafe fn perform_aging(p: *mut CutPool, steps: i16) {
         let (end, agelim) = {
             let s = &*p;
             let mut agelim = s.agelim;
@@ -465,7 +465,7 @@ impl CutPool {
                     s.prop_rows.remove(&(s.ages[iu] as i32, i));
                 }
                 s.age_distribution[s.ages[iu] as usize] -= 1;
-                s.ages[iu] += 1;
+                s.ages[iu] += if reset { 1 } else { steps };
                 if s.ages[iu] as i32 > agelim {
                     Some(propagated)
                 } else {
@@ -989,7 +989,7 @@ pub(crate) mod ffi {
             1 => CutPool::lp_cut_removed(p, i, j != 0),
             2 => (*p).increase_num_lps(i, j),
             3 => (*p).set_age_limit(i),
-            4 => CutPool::perform_aging(p),
+            4 => CutPool::perform_aging(p, i.min(1000) as i16),
             5 => (*p).prop_domains.push(d),
             6 => {
                 let s = &mut *p;
@@ -1077,7 +1077,7 @@ mod tests {
         assert_eq!(add(&mut pool, 1.0, 1.0), 0);
         for _ in 0..6 {
             // SAFETY: the only access to this pool.
-            unsafe { CutPool::perform_aging(&mut pool) };
+            unsafe { CutPool::perform_aging(&mut pool, 1) };
         }
         assert_eq!(pool.num_cuts(), 0);
         // The weaker cut reuses slot 0. Its normal is almost parallel to
@@ -1103,7 +1103,7 @@ mod tests {
             assert_eq!(CutPool::add_cut(p, std::ptr::null(), &model, &mut i, &mut v, 2.0, false, true, false), -1);
             assert_eq!((*p).num_cuts(), 1);
             for _ in 0..10 {
-                CutPool::perform_aging(p);
+                CutPool::perform_aging(p, 1);
             }
             assert_eq!((*p).num_cuts(), 0);
             // the index is reused
@@ -1131,7 +1131,7 @@ mod tests {
             let separate = |x: [f64; 2]| CutPool::separate(p, &x, &[0.0; 2], &[1.0; 2], &[], 1e-6, &pools, s);
             // six rounds in which nothing is violated would end its life
             for _ in 0..5 {
-                CutPool::perform_aging(s);
+                CutPool::perform_aging(s, 1);
             }
             assert_eq!(separate([1.0, 1.0]), Some(vec![(0, 0)]));
             // chosen, it is in an LP; the worker's own is still there
@@ -1139,7 +1139,7 @@ mod tests {
             assert_eq!((&(*p).num_lps)[0].load(Relaxed), 0);
             // violated, but not chosen: it is young again after the aging
             (&(*s).num_lps)[0].store(0, Relaxed);
-            CutPool::perform_aging(s);
+            CutPool::perform_aging(s, 1);
             assert_eq!((*s).num_cuts(), 1);
             assert_eq!(separate([0.0, 0.0]), None);
         }

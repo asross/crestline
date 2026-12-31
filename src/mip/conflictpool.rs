@@ -220,7 +220,7 @@ impl ConflictPool {
     ///
     /// # Safety
     /// as add_conflict
-    pub unsafe fn perform_aging(p: *mut ConflictPool, thread_safe: bool) {
+    pub unsafe fn perform_aging(p: *mut ConflictPool, steps: i16) {
         if (*p).age_lock {
             return;
         }
@@ -238,13 +238,14 @@ impl ConflictPool {
             if (&(*p).ages)[i] < 0 {
                 continue;
             }
-            if thread_safe && (&(*p).age_reset_while_locked)[i].load(Relaxed) == 1 {
+            let used = steps > 0 && (&(*p).age_reset_while_locked)[i].load(Relaxed) == 1;
+            if used {
                 Self::reset_age(p, i as i32);
             }
             let remove = {
                 let s = &mut *p;
                 s.age_distribution[s.ages[i] as usize] -= 1;
-                s.ages[i] += 1;
+                s.ages[i] += if used { 1 } else { steps.max(1) };
                 s.age_reset_while_locked[i].store(0, Relaxed);
                 if s.ages[i] as i32 > agelim {
                     s.ages[i] = -1;
@@ -348,7 +349,7 @@ pub(crate) mod ffi {
             0 => ConflictPool::reset_age(p, i),
             1 => (*p).set_age_limit(i),
             2 => (*p).set_age_lock(i != 0),
-            3 => ConflictPool::perform_aging(p, i != 0),
+            3 => ConflictPool::perform_aging(p, i.min(1000) as i16),
             4 => ConflictPool::remove_conflict(p, i),
             5 => (*p).add_propagation_domain(d),
             _ => (*p).remove_propagation_domain(d),

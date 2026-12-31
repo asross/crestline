@@ -109,8 +109,8 @@ impl CutPoolS {
     pub fn set_age_limit(&self, agelim: i32) {
         self.op(3, agelim, 0, std::ptr::null_mut());
     }
-    pub fn perform_aging(&self) {
-        self.op(4, 0, 0, std::ptr::null_mut());
+    pub fn perform_aging(&self, steps: i32) {
+        self.op(4, steps, 0, std::ptr::null_mut());
     }
     pub fn add_propagation_domain(&self, d: *mut CutPropS) {
         self.op(5, 0, 0, d as *mut c_void);
@@ -335,8 +335,9 @@ impl ConflictPoolS {
     pub fn set_age_lock(&self, lock: bool) {
         self.op(2, lock as i32, std::ptr::null_mut());
     }
-    pub fn perform_aging(&self, thread_safe: bool) {
-        self.op(3, thread_safe as i32, std::ptr::null_mut());
+    /// `steps` 0: one step, the uses marked while locked are not looked at
+    pub fn perform_aging(&self, steps: i32) {
+        self.op(3, steps, std::ptr::null_mut());
     }
     pub fn remove_conflict(&self, conflict: i32) {
         self.op(4, conflict, std::ptr::null_mut());

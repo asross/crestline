@@ -186,6 +186,8 @@ pub struct ProcessCtx {
     pub run: *const Run,
     /// what the workers share while they run, if they take further nodes
     pub round: Option<Round>,
+    /// the nodes separated in the round
+    pub separated: AtomicI32,
 }
 
 /// A round of the parallel search: a worker that is done with its node goes
@@ -389,6 +391,7 @@ impl MipData {
             }
         }
         self.d(op::CONFLICT_PERFORM_AGING, i, 0.0);
+        ctx.separated.fetch_add(1, Relaxed);
         let sc = self.sc();
         let mut iterlimit = (10.0 * max2(ctx.avgiter, sc.avgrootlpiters)) as i32;
         iterlimit = 10000.max(iterlimit).max(((3 * sc.firstrootlpiters) / 2) as i32);
@@ -414,6 +417,10 @@ impl MipData {
                 break;
             }
             if self.worker_nnodes(i) + nodes_explored >= ctx.plunge_limit as i64 {
+                break;
+            }
+            let tail = self.opts.mip_parallel_tail;
+            if ctx.round.as_ref().is_some_and(|r| (!first && tail & 1 != 0 && r.over()) || (first && tail & 2 != 0 && r.nodes.load(Relaxed) <= 0)) {
                 break;
             }
             if !parallel {
@@ -741,7 +748,7 @@ unsafe fn search(m: *mut MipData) {
                     waiting: AtomicI32::new(search_indices.len() as i32),
                     first: AtomicI32::new(search_indices.len() as i32),
                     stop: AtomicBool::new(false),
-                    nodes: AtomicI64::new((sc.num_nodes - sc.num_nodes_before_run) / 8),
+                    nodes: AtomicI64::new((sc.num_nodes - sc.num_nodes_before_run) / md.opts.mip_parallel_rounds.max(1) as i64),
                     shared: Mutex::new(Shared {
                         nodes: (0..n).map(|k| (q.pop_node(k % 10 == 9), k % 10 == 9)).collect(),
                         taken: 0,
@@ -761,8 +768,10 @@ unsafe fn search(m: *mut MipData) {
                 restarts: worker_restart_votes.as_mut_ptr(),
                 run: &run,
                 round,
+                separated: AtomicI32::new(0),
             };
             glue::run_process_nodes(md, &search_indices, &ctx as *const ProcessCtx as *const std::ffi::c_void);
+            let separated = ctx.separated.load(Relaxed);
             if let Some(r) = ctx.round {
                 // the nodes not taken go back
                 let sh = r.shared.into_inner().unwrap();
@@ -799,7 +808,7 @@ unsafe fn search(m: *mut MipData) {
 
             // sync the global information
             md.dstart(clk::DOMAIN_PROPAGATE);
-            md.op(op::SYNC_POOLS, None, search_indices.len() as i64, 0.0);
+            md.op(op::SYNC_POOLS, None, search_indices.len() as i64, separated as f64);
             md.sync_global_domain(search_indices.len() as i32);
             md.domain().propagate();
             md.dstop(clk::DOMAIN_PROPAGATE);

@@ -428,6 +428,8 @@ impl MipSolver {
                 mip_root_lp_effort_from_basis: o.mip_root_lp_effort_from_basis,
                 mip_graph_lns_deep_early: o.mip_graph_lns_deep_early,
                 mip_deterministic: o.mip_deterministic,
+                mip_parallel_tail: o.mip_parallel_tail,
+                mip_parallel_rounds: o.mip_parallel_rounds,
                 mip_symmetry_static_orbitopes: o.mip_symmetry_static_orbitopes,
                 mip_graph_lns_flip_first: o.mip_graph_lns_flip_first,
                 mip_graph_lns_flip_memory: o.mip_graph_lns_flip_memory,

@@ -1123,7 +1123,7 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
             d.workers.push(Own::new(w));
         }
         205 => return feasibility_jump(ms) as f64,
-        206 => d.get_cut_pool().perform_aging(),
+        206 => d.get_cut_pool().perform_aging(1),
         207 => return d.workers.len() as f64,
         208 => return ms.get_max_num_workers() as f64,
         209 => d.run = Some(Box::new(RunCtx { tg: TaskGroup::new() })),
@@ -1168,13 +1168,25 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
             if !d.has_multiple_workers() || lock {
                 return 0.0;
             }
+            let bits = if crate::mip::domain::HIGHS_1_15 { 0 } else { ms.opts.mip_parallel_ages };
+            let steps = (x as i32).max(1);
+            if bits & 2 != 0 {
+                d.get_conflict_pool().perform_aging(steps);
+            }
+            if bits & 4 != 0 {
+                d.get_cut_pool().perform_aging(steps);
+            }
             for k in 0..i as usize {
                 let w = d.worker(k);
                 w.get_conflict_pool().sync_conflict_pool(d.get_conflict_pool());
                 w.get_cut_pool().sync_cut_pool(ms, d.get_cut_pool());
             }
-            d.get_cut_pool().perform_aging();
-            d.get_conflict_pool().perform_aging(false);
+            if bits & 4 == 0 {
+                d.get_cut_pool().perform_aging(1);
+            }
+            if bits & 2 == 0 {
+                d.get_conflict_pool().perform_aging(bits & 1);
+            }
         }
         218 => {
             let cols = d.get_domain().changed_cols().to_vec();
@@ -1327,7 +1339,7 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
                     prof.stop(prof::NODE_SEARCH_SEPARATION);
                 }
             } else {
-                w.get_cut_pool().perform_aging();
+                w.get_cut_pool().perform_aging(1);
             }
             if w.get_global_domain().infeasible {
                 w.search().cutoff_node();
@@ -1348,7 +1360,7 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
                 lp.set_stored_basis(Some(Arc::new(b)));
             }
         }
-        236 => d.worker(i as usize).get_conflict_pool().perform_aging(false),
+        236 => d.worker(i as usize).get_conflict_pool().perform_aging(0),
         237 => return d.get_lp().avg_solve_iters(),
         238 => d.worker(i as usize).get_lp().set_iteration_limit(x as i32),
         239 => return d.worker(i as usize).st().heuristics_allowed as i32 as f64,
@@ -1443,7 +1455,7 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
                 return 1.0;
             }
             if w.get_conflict_pool().num_conflicts() > ms.opts.mip_pool_soft_limit {
-                w.get_conflict_pool().perform_aging(false);
+                w.get_conflict_pool().perform_aging(0);
             }
         }
         246 => d.worker(i as usize).search().flush_statistics(),

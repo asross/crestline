@@ -247,7 +247,7 @@ unsafe extern "C" fn sepa_op(p: *mut c_void, which: i32, arg: i64) -> i64 {
             0
         }
         _ => {
-            w.get_cut_pool().perform_aging();
+            w.get_cut_pool().perform_aging(1);
             0
         }
     }
