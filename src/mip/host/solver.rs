@@ -289,6 +289,10 @@ impl MipSolver {
 
     /// getMaxNumWorkers
     pub fn get_max_num_workers(&self) -> i32 {
+        crate::mip::cutpool::FLAGS.store(self.opts.mip_parallel_cuts, std::sync::atomic::Ordering::Relaxed);
+        if self.opts.mip_parallel_workers > 0 {
+            return self.opts.mip_parallel_workers;
+        }
         let threads = crate::parallel::num_threads();
         // "choose": the parallel tree search from 3 threads on (with 2,
         // the second thread is the concurrent helper's)
@@ -407,6 +411,7 @@ impl MipSolver {
                 run_rens: o.mip_heuristic_run_rens,
                 run_rins: o.mip_heuristic_run_rins,
                 mip_allow_restart: o.mip_allow_restart,
+                mip_parallel_rounds: o.mip_parallel_rounds,
                 presolve_off: o.presolve.as_slice() == b"off",
                 run_feasibility_jump: o.mip_heuristic_run_feasibility_jump,
                 run_local_mip: o.mip_heuristic_run_local_mip,

@@ -634,7 +634,8 @@ unsafe fn search(m: *mut MipData) {
         let mut root_node = true; // don't separate the root node again
         // (limits on nodes and leaves are only exact without further nodes)
         let o = &md.opts;
-        let further_nodes = !o.mip_deterministic
+        let further_nodes = o.mip_parallel_rounds > 0
+            && !o.mip_deterministic
             && !super::domain::HIGHS_1_15
             && [o.mip_max_nodes, o.mip_max_leaves, o.mip_max_stall_nodes] == [IINF; 3];
         let mut taken = 0; // the nodes set aside that it took
@@ -741,7 +742,7 @@ unsafe fn search(m: *mut MipData) {
                     waiting: AtomicI32::new(search_indices.len() as i32),
                     first: AtomicI32::new(search_indices.len() as i32),
                     stop: AtomicBool::new(false),
-                    nodes: AtomicI64::new((sc.num_nodes - sc.num_nodes_before_run) / 8),
+                    nodes: AtomicI64::new((sc.num_nodes - sc.num_nodes_before_run) / md.opts.mip_parallel_rounds.max(1) as i64),
                     shared: Mutex::new(Shared {
                         nodes: (0..n).map(|k| (q.pop_node(k % 10 == 9), k % 10 == 9)).collect(),
                         taken: 0,

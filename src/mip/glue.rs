@@ -340,6 +340,7 @@ pub struct MipOptions {
     pub run_rens: bool,
     pub run_rins: bool,
     pub mip_allow_restart: bool,
+    pub mip_parallel_rounds: i32,
     pub presolve_off: bool,
     pub run_feasibility_jump: bool,
     pub run_local_mip: bool,

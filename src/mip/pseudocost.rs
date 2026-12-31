@@ -44,6 +44,7 @@ pub struct Pseudocost {
     changedpos: Vec<i32>,
     deltas: Vec<Delta>,
     pub conflict_weight: f64,
+    base_weight: f64,
     pub conflict_avg_score: f64,
     pub cost_total: f64,
     pub inferences_total: f64,
@@ -109,6 +110,7 @@ impl Pseudocost {
             changedpos: vec![-1; n],
             deltas: Vec::with_capacity(n.min(256)),
             conflict_weight: 1.0,
+            base_weight: 1.0,
             minreliable,
             degeneracy_factor: 1.0,
             ..Default::default()
@@ -125,10 +127,15 @@ impl Pseudocost {
     }
 
     pub fn increase_conflict_weight(&mut self) {
-        self.conflict_weight *= 1.02;
+        self.grow_conflict_weight(1.02);
+    }
+
+    fn grow_conflict_weight(&mut self, by: f64) {
+        self.conflict_weight *= by;
         if self.conflict_weight > 1000.0 {
             let scale = 1.0 / self.conflict_weight;
             self.conflict_weight = 1.0;
+            self.base_weight *= scale;
             self.conflict_avg_score *= scale;
             for i in 0..self.conflictscoreup.len() {
                 self.conflictscoreup[i] *= scale;
@@ -380,7 +387,8 @@ impl Pseudocost {
                 d.inferencesdown_sum,
                 d.ninferencesdown,
             );
-            let scale = self.conflict_weight / other.conflict_weight;
+            let grow = super::cutpool::FLAGS.load(std::sync::atomic::Ordering::Relaxed) & 8 != 0;
+            let scale = self.conflict_weight / if grow { other.base_weight } else { other.conflict_weight };
             let up = scale * d.conflictscoreup_sum;
             let down = scale * d.conflictscoredown_sum;
             self.conflictscoreup[c] += up;
@@ -397,6 +405,10 @@ impl Pseudocost {
             other.delta_inferences_sum,
             other.delta_ninferencestotal,
         );
+        if super::cutpool::FLAGS.load(std::sync::atomic::Ordering::Relaxed) & 8 != 0 {
+            self.grow_conflict_weight(other.conflict_weight / other.base_weight);
+            other.base_weight = other.conflict_weight;
+        }
         other.remove_changed();
     }
 
@@ -415,6 +427,7 @@ impl Pseudocost {
         other.conflictscoreup.copy_from_slice(&self.conflictscoreup);
         other.conflictscoredown.copy_from_slice(&self.conflictscoredown);
         other.conflict_weight = self.conflict_weight;
+        other.base_weight = self.conflict_weight;
         other.conflict_avg_score = self.conflict_avg_score;
         other.cost_total = self.cost_total;
         other.inferences_total = self.inferences_total;

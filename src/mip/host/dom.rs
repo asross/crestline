@@ -631,6 +631,13 @@ impl DomS {
         (n, a)
     }
 
+    fn is_global(&self) -> bool {
+        let d = self.ms().d();
+        std::ptr::eq(self, d.get_domain())
+            || crate::mip::cutpool::FLAGS.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
+                && d.workers.iter().any(|w| std::ptr::eq(self, w.globaldom))
+    }
+
     /// getMinCutActivity
     pub fn get_min_cut_activity(&self, cutpool: *const CutPoolS, cut: i32) -> f64 {
         for cp in &self.cutprops {
@@ -1035,7 +1042,7 @@ impl CutPropS {
     pub fn cut_added(&mut self, cut: i32, propagate: bool) {
         // SAFETY: the live domain and pool
         let d = unsafe { &mut *self.domain };
-        let global = std::ptr::eq(d, d.ms().d().get_domain());
+        let global = d.is_global();
         if propagate || global {
             let b = d.bounds();
             // SAFETY: as above
@@ -1050,7 +1057,7 @@ impl CutPropS {
     pub fn cut_deleted(&mut self, cut: i32, deleted_only_for_propagation: bool) {
         // SAFETY: the live domain
         let d = unsafe { &*self.domain };
-        let keep = deleted_only_for_propagation && std::ptr::eq(d, d.ms().d().get_domain());
+        let keep = deleted_only_for_propagation && d.is_global();
         // SAFETY: the state
         unsafe { pp::highs_rs_cutprop_cut_deleted(&mut *self.rs, cut, keep) };
     }

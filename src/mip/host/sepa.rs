@@ -228,10 +228,13 @@ unsafe extern "C" fn sepa_op(p: *mut c_void, which: i32, arg: i64) -> i64 {
         }
         12 => {
             let sol = lp.col_value().to_vec();
-            w.get_cut_pool().separate(&sol, propdomain, &mut s.cutset, d.sc.feastol, &d.cutpools, false);
-            // also the global cut pool
-            if !std::ptr::eq(w.get_cut_pool(), d.get_cut_pool()) {
-                d.get_cut_pool().separate(&sol, propdomain, &mut s.cutset, d.sc.feastol, &d.cutpools, true);
+            let (own, all) = (w.get_cut_pool(), d.get_cut_pool());
+            let shared = (!std::ptr::eq(own, all)).then_some(&*all);
+            if crate::mip::cutpool::FLAGS.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0 || shared.is_none() {
+                own.separate(&sol, propdomain, &mut s.cutset, d.sc.feastol, &d.cutpools, shared);
+            } else {
+                own.separate_old(&sol, propdomain, &mut s.cutset, d.sc.feastol, &d.cutpools, false);
+                all.separate_old(&sol, propdomain, &mut s.cutset, d.sc.feastol, &d.cutpools, true);
             }
             s.cutset.num_cuts() as i64
         }
