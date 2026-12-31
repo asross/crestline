@@ -73,6 +73,7 @@ impl<'h> Presolve<'h> {
             col_upper: inp.col_upper.to_vec(),
             row_lower: inp.row_lower.to_vec(),
             row_upper: inp.row_upper.to_vec(),
+            row_carry: vec![0.0; nr],
             integrality: inp.integrality.to_vec(),
             offset: inp.offset,
             maximize: inp.maximize,
@@ -450,6 +451,7 @@ impl<'h> Presolve<'h> {
                 if n < i {
                     self.row_lower[n] = self.row_lower[i];
                     self.row_upper[n] = self.row_upper[i];
+                    self.row_carry[n] = self.row_carry[i];
                     self.row_dual_lower[n] = self.row_dual_lower[i];
                     self.row_dual_upper[n] = self.row_dual_upper[i];
                     self.impl_row_dual_lower[n] = self.impl_row_dual_lower[i];
@@ -498,6 +500,7 @@ impl<'h> Presolve<'h> {
         self.row_deleted = vec![0; nr];
         self.row_lower.truncate(nr);
         self.row_upper.truncate(nr);
+        self.row_carry.truncate(nr);
         self.row_dual_lower.truncate(nr);
         self.row_dual_upper.truncate(nr);
         self.impl_row_dual_lower.truncate(nr);

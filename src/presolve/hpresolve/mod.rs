@@ -487,6 +487,9 @@ pub struct Presolve<'h> {
     pub(crate) col_upper: Vec<f64>,
     pub(crate) row_lower: Vec<f64>,
     pub(crate) row_upper: Vec<f64>,
+    /// The largest term that went into a row's sides: its rounding error
+    /// stays in them, however small they become
+    pub(crate) row_carry: Vec<f64>,
     pub(crate) integrality: Vec<u8>,
     pub(crate) offset: f64,
     pub(crate) maximize: bool,
@@ -1330,9 +1333,15 @@ impl Presolve<'_> {
         self.mark_changed_row(row);
     }
 
+    /// Records a term added to a side of the row (integers are exact)
+    pub(crate) fn carry(&mut self, r: usize, side: f64, term: f64) {
+        self.row_carry[r] = self.row_carry[r].max(rounded_size(1.0, side)).max(rounded_size(1.0, term));
+    }
+
     pub(crate) fn add_to_row_lower(&mut self, row: i32, delta: CDouble) {
         let lower = self.row_lower[row as usize];
         if lower != -INF {
+            self.carry(row as usize, lower, delta.to_f64());
             self.change_row_lower(row, (lower + delta).to_f64());
         }
     }
@@ -1340,6 +1349,7 @@ impl Presolve<'_> {
     pub(crate) fn add_to_row_upper(&mut self, row: i32, delta: CDouble) {
         let upper = self.row_upper[row as usize];
         if upper != INF {
+            self.carry(row as usize, upper, delta.to_f64());
             self.change_row_upper(row, (upper + delta).to_f64());
         }
     }
@@ -1724,10 +1734,15 @@ impl Presolve<'_> {
         std_max(ROUNDING * size() / val.abs() - self.primal_feastol, 0.0)
     }
 
+    /// The size of a side of the row, for its rounding error
+    pub(crate) fn side_size(&self, r: usize, side: f64) -> f64 {
+        rounded_size(1.0, side).max(self.row_carry[r])
+    }
+
     /// The sum of the sizes of a row's terms and side
     fn row_size(&self, row: i32, side: f64) -> f64 {
         let mut w = PreOrder::new(self.rowroot[row as usize]);
-        let mut size = rounded_size(1.0, side);
+        let mut size = self.side_size(row as usize, side);
         while let Some(p) = w.next(&self.ar_left, &self.ar_right) {
             let (c, a) = (self.a_col[p] as usize, self.a_value[p]);
             size += std_max(rounded_size(a, self.col_lower[c]), rounded_size(a, self.col_upper[c]));

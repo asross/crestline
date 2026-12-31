@@ -400,6 +400,7 @@ impl Presolve<'_> {
         self.rowsize_integer.resize(nr, 0);
         self.rowsize_impl_int.resize(nr, 0);
         self.rowsize_singleton.resize(nr, 0);
+        self.row_carry.resize(nr, 0.0);
         self.row_dual_lower.resize(nr, -INF);
         self.row_dual_upper.resize(nr, 0.0);
         self.impl_row_dual_lower.resize(nr, -INF);

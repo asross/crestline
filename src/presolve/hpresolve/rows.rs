@@ -126,8 +126,13 @@ impl Presolve<'_> {
             }
         }
 
-        let bound_tol = at_least_epsilon(feastol / std_max(1.0, val.abs()));
+        let mut bound_tol = at_least_epsilon(feastol / std_max(1.0, val.abs()));
         let is_integral = self.integrality[c] != CONTINUOUS;
+        if is_integral && !HIGHS_1_15 {
+            // (a side's rounding error, divided by a tiny coefficient)
+            let size = self.side_size(r, if self.row_upper[r] == INF { self.row_lower[r] } else { self.row_upper[r] });
+            bound_tol = bound_tol.max(ROUNDING * size / val.abs());
+        }
         let mut lower_tightened = new_col_lower > self.col_lower[c] + bound_tol;
         let mut upper_tightened = new_col_upper < self.col_upper[c] - bound_tol;
 
@@ -265,7 +270,8 @@ impl Presolve<'_> {
             }
             staycoef = round_coef;
             let round_rhs = (rhs / substcoef).round() * substcoef;
-            if (rhs - round_rhs).abs() > self.primal_feastol {
+            let rounding = if HIGHS_1_15 { 0.0 } else { ROUNDING * self.side_size(r, rhs) };
+            if (rhs - round_rhs).abs() > self.primal_feastol + rounding {
                 return Err(Stop::PrimalInfeasible);
             }
             rhs = round_rhs;

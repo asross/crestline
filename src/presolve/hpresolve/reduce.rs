@@ -96,9 +96,11 @@ impl Presolve<'_> {
             self.row_has_dual_subst_candidate[row] = 1;
             let row_constant = val * constant;
             if self.row_lower[row] != -INF {
+                self.carry(row, self.row_lower[row], row_constant);
                 self.row_lower[row] -= row_constant;
             }
             if self.row_upper[row] != INF {
+                self.carry(row, self.row_upper[row], row_constant);
                 self.row_upper[row] -= row_constant;
             }
             p = self.a_next[pu];
@@ -128,6 +130,7 @@ impl Presolve<'_> {
         }
         self.row_upper[r] *= scale;
         self.row_lower[r] *= scale;
+        self.row_carry[r] *= scale.abs();
         self.impl_row_dual_lower[r] /= scale;
         self.impl_row_dual_upper[r] /= scale;
         self.row_dual_lower[r] /= 1f64.copysign(scale);
@@ -202,6 +205,8 @@ impl Presolve<'_> {
             }
             self.unlink(colpos);
             let scale = colval * substrowscale;
+            let carry = scale.abs() * self.row_carry[row as usize];
+            self.row_carry[colrow as usize] = self.row_carry[colrow as usize].max(carry);
             self.add_to_row_lower(colrow, CDouble::from(scale) * rhs);
             self.add_to_row_upper(colrow, CDouble::from(scale) * rhs);
             let n = self.rp_len;

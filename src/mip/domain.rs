@@ -913,8 +913,9 @@ fn compute_delta(val: f64, oldbound: f64, newbound: f64, inf: f64, numinfs: &mut
 /// clique table, the implications and the propagation here are 84acc16's
 pub(crate) const HIGHS_1_15: bool = cfg!(feature = "highs_dual_proofs");
 
-/// The relative error of a sum of rounded numbers, taken generously
-pub(crate) const ROUNDING: f64 = 4.0 * f64::EPSILON;
+/// The relative error of a sum of rounded numbers, taken generously: a
+/// model's own are often written with 15 digits
+pub(crate) const ROUNDING: f64 = 1e-14;
 
 /// The size of the term a * b, for ROUNDING: 0 if both are integers, which
 /// are exact
