@@ -337,16 +337,25 @@ impl CutPool {
         }
     }
 
+    /// Whether ages wait for the next aging while the workers run. HiGHS
+    /// lets those of every pool wait, but only the shared pool is aged
+    /// between the rounds: a cut of a worker's own that left its LP never
+    /// came back, and one that kept propagating died all the same
+    fn waits(&self, thread_safe: bool) -> bool {
+        thread_safe && (HIGHS_1_15 || self.index == 0 || FLAGS.load(Relaxed) & 16 == 0)
+    }
+
     /// resetAge
     ///
     /// # Safety
     /// `p` live; thread_safe calls may run at the same time on other
-    /// threads (only the atomic flag is written then)
+    /// threads for the shared pool (only the atomic flag is written then)
     pub unsafe fn reset_age(p: *mut CutPool, cut: i32, thread_safe: bool) {
         let c = cut as usize;
         if *(*p).ages.as_ptr().add(c) > 0 {
-            if thread_safe {
-                (&(*p).age_reset_while_locked)[c].store(1, Relaxed);
+            // (set in a worker's own pool, the cut goes to the shared one)
+            (&(*p).age_reset_while_locked)[c].store(thread_safe as u8, Relaxed);
+            if (*p).waits(thread_safe) {
                 return;
             }
             let s = &mut *p;
@@ -354,7 +363,6 @@ impl CutPool {
             s.age_distribution[s.ages[c] as usize] -= 1;
             s.age_distribution[0] += 1;
             s.ages[c] = 0;
-            s.age_reset_while_locked[c].store(0, Relaxed);
         }
     }
 
@@ -369,7 +377,7 @@ impl CutPool {
     /// as reset_age
     pub unsafe fn lp_cut_removed(p: *mut CutPool, cut: i32, thread_safe: bool) {
         let n = (&(*p).num_lps)[cut as usize].fetch_add(-1, Relaxed);
-        if thread_safe || n > 1 {
+        if (*p).waits(thread_safe) || n > 1 {
             return;
         }
         let s = &mut *p;
