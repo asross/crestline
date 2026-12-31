@@ -1,7 +1,8 @@
 # HiGHS bugs, and what Crestline changes
 
-Crestline is a port of HiGHS 1.15.1. This page sums up, as of 2026-12-25
-(Crestline 0.1.8), the HiGHS bugs we found, the bugs HiGHS has fixed since
+Crestline is a port of HiGHS 1.15.1, with the MIP presolve of a later
+version. This page sums up, as of 2026-12-31 (Crestline 0.1.8 and what has
+been merged since), the HiGHS bugs we found, the bugs HiGHS has fixed since
 1.15.1 and Crestline with it, and what Crestline does differently. "HiGHS
 today" is its `latest` branch at 84acc16 (2026-12-23, after 1.16.1). The
 bugs of section 1 have not been reported to HiGHS.
@@ -121,8 +122,14 @@ the private suite, eight seeds each on two threads, take 1.006
 The MIP presolve, and what it shares with the search (clique table,
 implications, propagation), is HiGHS's of 2026-12-23 (84acc16), the rules it
 has added since 1.15.1 included; [porting.md](./porting.md) lists what is
-left out. For the rest, the feature `highs_dual_proofs` restores 1.15.1's
-code, and what HiGHS has added since then to solve models faster is not here.
+left out. With it Crestline solves 102 of the 240 MIPLIB 2017 models in 300 s
+on one thread and HiGHS 84acc16, built with the same flags, 93: in 0.926
+[0.877, 0.972] of HiGHS's time, with 0.820 [0.716, 0.932] of its primal
+integral (x86-64, run 52866550397; that build left out some cuts at nodes,
+which made no difference in run 52957255938 and is gone).
+
+For the rest, the feature `highs_dual_proofs` restores 1.15.1's code, and
+what HiGHS has added since then to solve models faster is not here.
 
 ## 3. What Crestline changes
 
