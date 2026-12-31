@@ -92,6 +92,23 @@ struct Neighbourhood {
     num_total: i32,
 }
 
+thread_local! {
+    /// The work of this thread's LP solves in MIPs, sub-MIPs' too
+    static WORK: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Counts an LP solve: its LP's size (columns, rows and nonzeros, and a
+/// constant as the smallest LPs cost little less than small ones) times its
+/// iterations and ten for the solve itself
+pub fn count_lp_work(size: usize, iterations: i64) {
+    WORK.with(|c| c.set(c.get() + (2000 + size) as f64 * (10 + iterations) as f64));
+}
+
+/// This thread's work so far
+pub fn work() -> f64 {
+    WORK.with(|c| c.get())
+}
+
 impl Neighbourhood {
     fn new(m: &MipData, localdom: &Dom) -> Self {
         let b = localdom.bnd();
@@ -324,8 +341,10 @@ impl Heur {
             abs_gap = m.feastol() * cmax(curr_abs_gap, 1000.0);
         }
         let mut sol = vec![0.0; m.num_col as usize];
+        let before = work();
         let r = glue::sub_mip(m, w, lp, lo, up, maxleaves, maxnodes, stallnodes, start, time_cap, abs_gap, &mut sol);
         let hs = w.heur();
+        hs.submip_work += work() - before;
         hs.max_submip_level = hs.max_submip_level.max(r.max_submip_level + 1);
         if r.termination_status != MODEL_STATUS_NOTSET {
             hs.termination_status = r.termination_status;
@@ -359,6 +378,7 @@ impl Heur {
             let hs = w.heur();
             hs.success_observations += fixing_rate;
             hs.num_success_observations += 1;
+            hs.submip_improved = true;
         }
         true
     }

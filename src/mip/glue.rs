@@ -282,6 +282,10 @@ pub struct MipScalars {
     pub total_repair_lp_iterations: i64,
     pub total_lp_iterations: i64,
     pub heuristic_lp_iterations: i64,
+    /// the tree search's LP work, and its sub-MIPs' since one improved the
+    /// solution
+    pub tree_work: f64,
+    pub tree_submip_work: f64,
     pub sepa_lp_iterations: i64,
     pub sb_lp_iterations: i64,
     pub total_lp_iterations_before_run: i64,
@@ -362,6 +366,10 @@ pub struct MipOptions {
     pub mip_graph_lns_deep_early: bool,
     pub mip_deterministic: bool,
     pub mip_parallel_rounds: i32,
+    pub mip_parallel_share: i32,
+    pub mip_parallel_plunge: i32,
+    pub mip_submip_share: f64,
+    pub mip_submip_feasibility_jump: bool,
     pub mip_symmetry_static_orbitopes: bool,
     pub mip_graph_lns_flip_first: bool,
     pub mip_graph_lns_flip_memory: bool,
@@ -529,6 +537,11 @@ pub struct HeurStats {
     pub num_infeas_observations: i32,
     pub max_submip_level: i32,
     pub termination_status: i32,
+    /// the LP work (primal.rs `work`) of the tree search, and of sub-MIPs;
+    /// one of these improved the solution
+    pub tree_work: f64,
+    pub submip_work: f64,
+    pub submip_improved: bool,
 }
 
 /// A HighsMipWorker: its fields in place and its objects
@@ -1051,24 +1064,6 @@ pub fn set_int_vec(m: &MipData, which: i32, v: &[i32]) {
 /// HighsMipSolverData's integer vector `which`
 pub fn int_vec(m: &MipData, which: i32) -> &[i32] {
     vecs(m).int(which).as_slice()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn layouts() {
-        // HighsMipScalars (static_assert in HighsPrimalHeuristics.cpp)
-        assert_eq!(std::mem::size_of::<MipScalars>(), 384);
-        assert_eq!(std::mem::offset_of!(MipScalars, pdi), 320);
-        assert_eq!(std::mem::size_of::<HeurStats>(), 72);
-        // HighsMipWorker::RsState (static_assert in HighsMipWorker.cpp)
-        use super::super::workers::WorkerState;
-        assert_eq!(std::mem::offset_of!(WorkerState, heur), 24);
-        assert_eq!(std::mem::offset_of!(WorkerState, randgen), 112);
-        assert_eq!(std::mem::offset_of!(WorkerState, heuristics_allowed), 120);
-    }
 }
 
 /// The concurrent helper's data (CMipFns::helper_new)

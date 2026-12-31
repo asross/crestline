@@ -60,6 +60,8 @@ pub fn scalars_default() -> MipScalars {
         total_repair_lp_iterations: 0,
         total_lp_iterations: 0,
         heuristic_lp_iterations: 0,
+        tree_work: 0.0,
+        tree_submip_work: 0.0,
         sepa_lp_iterations: 0,
         sb_lp_iterations: 0,
         total_lp_iterations_before_run: 0,
@@ -823,6 +825,8 @@ pub fn flush_heur_statistics(ms: &mut MipSolver, w: &WorkerS) {
     d.sc.total_repair_lp_iterations += h.total_repair_lp_iterations;
     d.sc.heuristic_lp_iterations += h.lp_iterations;
     d.sc.total_lp_iterations += h.lp_iterations;
+    d.sc.tree_work += h.tree_work;
+    d.sc.tree_submip_work = if h.submip_improved { 0.0 } else { d.sc.tree_submip_work + h.submip_work };
     ms.max_submip_level = ms.max_submip_level.max(h.max_submip_level);
     if h.termination_status != MODEL_STATUS_NOTSET && ms.termination_status == MODEL_STATUS_NOTSET {
         ms.termination_status = h.termination_status;
@@ -1262,6 +1266,13 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
             return is_best as i32 as f64;
         }
         231 => return d.worker(i as usize).search().get_current_estimate(),
+        290 => *(wp as *mut Option<PscostS>) = Some(PscostS::copy(d.get_pseudo_cost())),
+        291 => {
+            let s = &*(wp as *const PscostS);
+            s.flush(d.worker(i as usize).get_pseudocost(), false);
+            s.flush(d.worker(i as usize).get_pseudocost(), true);
+        }
+        292 => (*(wp as *const PscostS)).flush(d.get_pseudo_cost(), true),
         297 => {
             let w = d.worker(i as usize);
             w.search().open_nodes_to_queue(&mut *w.nodequeue);
