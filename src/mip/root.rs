@@ -384,8 +384,7 @@ impl MipData {
             if o.run_shifting {
                 self.heur(w, heur::SHIFTING_FIRST);
             }
-            // graph LNS is for a loose target gap
-            let run_graph_lns = o.run_graph_lns && o.mip_rel_gap >= 1e-3;
+            let run_graph_lns = self.graph_lns_on();
             if run_graph_lns {
                 self.start_concurrent_lns();
                 if self.sc().num_restarts == 0 && self.helper_lns().is_none_or(|p| p.independent()) {
@@ -435,6 +434,9 @@ impl MipData {
                 }
                 self.concurrent_main_quick_done();
                 self.crossover_with_main(w);
+                if self.sc().upper_bound == INF && self.sc().num_restarts == 0 && !self.concurrent_helper {
+                    self.run_local_mip();
+                }
             }
             self.heur(w, heur::FLUSH);
             status = self.eval_root_lp_timed(w);

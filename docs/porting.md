@@ -162,6 +162,16 @@ unless it is anonymized.
   sequence of short re-solves refactorizes when its solves have cost as
   much as a new factor (see performance.md); the C++ gets there only at
   the update limit. The oracle sets it to false for crest.
+- **Local-MIP (`mip_heuristic_run_local_mip`, on by default; off in the
+  exact build):** a local search on the presolved model without LPs, for a
+  first solution and better ones (`src/mip/local_mip.rs`). It runs after
+  feasibility jump and before the root LP, on at most 4096 matrix entries
+  per nonzero (1e7 to 1e9 in all; 3e8 take about a second). With graph LNS
+  on, it runs after that search and only without a solution: on the private
+  suite graph LNS has one by then, and Local-MIP would add 1-2 s to solves
+  of 2-5 s. The C++ has no such heuristic. Tried and dropped: an LP for the
+  continuous columns at the integers it finds (nothing on MIPLIB, and from a
+  cold start it can take longer than the root LP).
 
 ## Rules for each step
 
