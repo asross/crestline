@@ -19,11 +19,13 @@ use crate::mip::lp_relaxation::scaled_optimal;
 use crate::mip::separation::{highs_rs_separation_round, highs_rs_separation_separate, CSepaFns};
 use std::ffi::c_void;
 
-/// Node cuts pay while they close this share of the gap between a node's
-/// bound and the cutoff, on average. Models that need them are at 0.4-0.6
-/// (binkar10_1, mik-250-20-75-4, timtab1), and take up to 10 times as many
-/// nodes without; at 0.05-0.1 (mas76, pk1) they save no node
-const CLOSED_TO_PAY: f64 = 0.2;
+/// Cuts at nodes deep in the tree are left out at most nodes once more than
+/// this share of the rounds close nothing of the gap between a node's bound
+/// and the cutoff: 0.5-0.9 on gen-ip054, glass4, markshare_4_0 and
+/// rocI-4-11, which are faster for it. How much a round closes does not tell:
+/// pg5_34 closes 1-2% in nearly every round, and without them its tree is
+/// three times as large
+const FRUITLESS: f64 = 0.5;
 /// Nodes down to this depth get cuts anyway
 const CUT_DEPTH: i32 = 6;
 
@@ -37,9 +39,9 @@ pub struct SepaS {
     num_calls: [i32; 3],
     num_cuts_found: [i32; 3],
     cutset: CutSet,
-    /// The share of the gap that a node's cuts closed: 1 if they pruned it,
-    /// the average over the last 20 nodes or so
-    pub closed: f64,
+    /// The share of the rounds at nodes that closed nothing of the gap, over
+    /// the last 20 or so
+    pub fruitless: f64,
     /// Nodes since the last one with cuts, while they do not pay
     skipped: i32,
 }
@@ -76,7 +78,7 @@ impl SepaS {
             num_calls: [0; 3],
             num_cuts_found: [0; 3],
             cutset: CutSet::default(),
-            closed: ms.node_cuts_closed,
+            fruitless: ms.node_cuts_fruitless,
             skipped: 0,
         })
     }
@@ -110,7 +112,7 @@ impl SepaS {
     pub fn separate(&mut self, propdomain: &mut DomS) {
         // SAFETY: the live worker and LP
         let (w, lp) = unsafe { (&*self.worker, &*self.lp) };
-        if self.closed < CLOSED_TO_PAY && w.search().current_depth() > CUT_DEPTH {
+        if self.fruitless > FRUITLESS && w.search().current_depth() > CUT_DEPTH {
             self.skipped = (self.skipped + 1) % lp.ms().opts.mip_node_cut_interval;
             if self.skipped != 0 {
                 lp.perform_aging(true);
@@ -125,8 +127,8 @@ impl SepaS {
         unsafe { highs_rs_separation_separate(&f, &ctx as *const SepaCtx as *mut c_void, lp.rs_ptr()) }
         if counts {
             let pruned = w.get_global_domain().infeasible || !scaled_optimal(lp.status());
-            let closed = if pruned { 1.0 } else { ((lp.objective() - before) / (limit - before).max(f.feastol)).min(1.0) };
-            self.closed += 0.05 * (closed - self.closed);
+            let nothing = !pruned && lp.objective() - before < 1e-3 * (limit - before).max(f.feastol);
+            self.fruitless += 0.05 * (nothing as i32 as f64 - self.fruitless);
         }
     }
 
