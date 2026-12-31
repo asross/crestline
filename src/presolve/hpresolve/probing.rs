@@ -34,8 +34,8 @@ impl Presolve<'_> {
     }
 
     /// The loop of runProbing, between prepareProbing and finaliseProbing:
-    /// false if there are no binaries to probe. Infeasibility (profiling
-    /// stopped) and the time limit are errors
+    /// false if there are no binaries to probe. Infeasibility and the time
+    /// limit are errors
     pub(crate) fn probing_loop(&mut self) -> Result<bool, Stop> {
         let env = self.host.mip_env();
         // SAFETY: the view of the global domain, valid during the loop (no
@@ -119,6 +119,14 @@ impl Presolve<'_> {
         let mut log_tt = tt0;
         let mut log_i_bin_probed = i_bin_probed;
 
+        // Crestline: nor with graph LNS. The rule cuts off solutions that are
+        // feasible but not the best, and LNS took 10% longer with it on
+        // small models
+        let dual_fix = self.analysis.allow_rule[RULE_DUAL_FIX_PROBING] && !submip && !self.opt.graph_lns;
+        if dual_fix {
+            d.dom().dual_fix_start();
+        }
+
         let mut result = Ok(true);
         for &(_, _, _, i) in &binaries {
             i_bin += 1;
@@ -188,7 +196,10 @@ impl Presolve<'_> {
 
             let mut num_bound_chgs = 0;
             let mut num_new_cliques = -self.cliquetable().num_cliques_total();
-            if !self.host.probe(i, &mut num_bound_chgs) {
+            d.dom().dual_fix.active = dual_fix;
+            let probed = self.host.probe(i, &mut num_bound_chgs);
+            d.dom().dual_fix.active = false;
+            if !probed {
                 continue;
             }
             self.probing_contingent += num_bound_chgs as i64;
@@ -222,7 +233,6 @@ impl Presolve<'_> {
             }
 
             if d.infeasible() {
-                self.host.profiling(false, 0);
                 result = Err(Stop::PrimalInfeasible);
                 break;
             }

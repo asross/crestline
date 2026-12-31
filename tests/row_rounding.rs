@@ -44,6 +44,16 @@ fn tiny_coefficients_keep_exact_feasible_points() {
     }
 }
 
+/// With z = 1, x = 6 satisfies the row to its last digit, but in floating
+/// point it asks for x = 5.99995: what is left of the side once z's big term
+/// has moved into it carries that term's rounding error
+#[test]
+fn sides_carry_the_rounding_of_what_went_into_them() {
+    let lp = "Minimize\n obj: 5 z - x\nSubject To\n row: 0.00000042812 x - 11673.027719368 z = -11673.0277167993\n\
+              Bounds\n -10 <= x <= 6\nGenerals\n x\nBinaries\n z\nEnd\n";
+    check("carry", lp, -1.0);
+}
+
 #[test]
 fn near_integer_rows_preserve_exact_feasible_points() {
     // Each row is tight at (x_max, 0). With a*x + b*y >= a*x_max

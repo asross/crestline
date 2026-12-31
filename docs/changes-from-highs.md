@@ -1,7 +1,8 @@
 # HiGHS bugs, and what Crestline changes
 
-Crestline is a port of HiGHS 1.15.1. This page sums up, as of 2026-12-25
-(Crestline 0.1.8), the HiGHS bugs we found, the bugs HiGHS has fixed since
+Crestline is a port of HiGHS 1.15.1, with the MIP presolve of a later
+version. This page sums up, as of 2026-12-31 (Crestline 0.1.8 and what has
+been merged since), the HiGHS bugs we found, the bugs HiGHS has fixed since
 1.15.1 and Crestline with it, and what Crestline does differently. "HiGHS
 today" is its `latest` branch at 84acc16 (2026-12-23, after 1.16.1). The
 bugs of section 1 have not been reported to HiGHS.
@@ -14,6 +15,7 @@ Still in HiGHS today, worst first. The causes are in
 | bug | what goes wrong | shown by | Crestline |
 |---|---|---|---|
 | A bound derived through a tiny coefficient is rounded with the column's tolerance, not the row's (`HighsDomain::adjustedUb`/`adjustedLb`, `HPresolve::updateColImpliedBounds`, `doubletonEq`) | Default options call a feasible model infeasible, or return a wrong optimum | One row: minimize y with `1e-8 x + 51.8 y + 54.9 z = 469.30000009`, all three integers in 0..9. (9, 8, 1) satisfies it exactly; HiGHS says infeasible, SCIP says 8 | fixed for bounds of integer columns that a row's rounding errors move |
+| A row's side keeps the rounding error of a big term that moved into it, and the bound of an integer column with a tiny coefficient multiplies that error (`HPresolve::singletonRow`, `doubletonEq`); rows with terms of 1e11 are compared within an absolute 1e-6 (`checkRowInfeasible`) | Default options call a feasible model infeasible | `4.2812e-7 x - 11673.027719368 z = -11673.0277167993` with x integer in -10..6 and z binary: x = 6, z = 1 is off by 2e-11; HiGHS says infeasible, with and without presolve. Of 2,000 random models with such numbers HiGHS calls 71 feasible ones infeasible (arm64), Crestline 34 | fixed in part |
 | A coefficient within 1e-9 of an integer counts as an integer, whatever it is multiplied by (`rowCoefficientsIntegral`, `doubletonEq`, `runSetup`) | Same | `tests/row_rounding.rs`: 4 of 5 two-column models wrong (8194 for 8192, three "infeasible") | fixed |
 | `simplex_dualize_strategy = 1` (off by default) keeps the edge weights of the dualized LP | No answer | `vol1` with presolve off ends with status "Not Set" | fixed |
 | Feasibility jump checks no time limit and no interrupt | A solve can overrun its limit before the root LP | reading the code | fixed |
@@ -73,6 +75,8 @@ needed them:
   a substitution ([#3268](https://github.com/ERGO-Code/HiGHS/pull/3268)); a merged column split the wrong way in
   postsolve ([#3285](https://github.com/ERGO-Code/HiGHS/pull/3285)); an equation made of a row with an infinite side
   ([#3392](https://github.com/ERGO-Code/HiGHS/pull/3392)); cuts from bounds read too early ([#3985](https://github.com/ERGO-Code/HiGHS/pull/3985));
+  columns fixed where an analytic center sits at a bound although IPX could not centre it
+  ([#3456](https://github.com/ERGO-Code/HiGHS/pull/3456); `3451.mps` in the tests);
 - precision: exact terms in the row activities ([#3184](https://github.com/ERGO-Code/HiGHS/pull/3184)), tolerances no
   smaller than the rounding of what they are compared with ([#3224](https://github.com/ERGO-Code/HiGHS/pull/3224)),
   double-double division ([#3687](https://github.com/ERGO-Code/HiGHS/pull/3687)), pivots below the tolerance
@@ -91,6 +95,9 @@ Fixed after 0.1.8:
   ([#3322](https://github.com/ERGO-Code/HiGHS/pull/3322)); the QP of
   [#2894](https://github.com/ERGO-Code/HiGHS/issues/2894) ended in "Solve
   error" for 23.633;
+- the QP solver's start: the small values of the feasibility LP's solution
+  were set to zero even if that left rows infeasible
+  ([#3836](https://github.com/ERGO-Code/HiGHS/pull/3836));
 - columns are fixed at their value in the analytic center only if IPX
   could centre it ([#3456](https://github.com/ERGO-Code/HiGHS/pull/3456);
   `3451.mps` in the tests): with HiGHS's newer presolve that gave a wrong
@@ -112,8 +119,31 @@ the private suite, eight seeds each on two threads, take 1.006
 [0.997, 1.015] / 1.006 [0.996, 1.016] of the time to a 1% gap
 (arm64 / x86-64; runs 51659595838, 51659599175, 51658003806).
 
-The feature `highs_dual_proofs` restores 1.15.1's code for the CI oracle.
-What HiGHS has added since 1.15.1 to solve models faster is not here.
+The MIP presolve, and what it shares with the search (clique table,
+implications, propagation), is HiGHS's of 2026-12-23 (84acc16), the rules it
+has added since 1.15.1 included; [porting.md](./porting.md) lists what is
+left out. With it Crestline solves 102 of the 240 MIPLIB 2017 models in 300 s
+on one thread and HiGHS 84acc16, built with the same flags, 93: in 0.926
+[0.877, 0.972] of HiGHS's time, with 0.820 [0.716, 0.932] of its primal
+integral (x86-64, run 52866550397; that build left out some cuts at nodes,
+which made no difference in run 52957255938 and is gone).
+
+One of its rules, dual fixing while probing, stays off where graph LNS runs
+(section 3): it cuts off solutions that are feasible but not the best. On
+the private suite, two threads, the time to a 1% gap against the presolve
+of 1.15.1 is
+
+| | with the rule | without it |
+|---|---|---|
+| all 36 models | 1.028 [1.004, 1.053] | 0.992 [0.965, 1.021] |
+| the 16 real ones | 0.991 [0.944, 1.036] | 0.946 [0.902, 0.992] |
+| the 20 synthetic ones | 1.058 [1.035, 1.083] | 1.031 [1.000, 1.069] |
+
+(runs 52957262475 and 52983967334; 52991343022 and 52996986848). One small
+synthetic model still takes twice as long, 3 s instead of 1.5.
+
+For the rest, the feature `highs_dual_proofs` restores 1.15.1's code, and
+what HiGHS has added since then to solve models faster is not here.
 
 ## 3. What Crestline changes
 
