@@ -3386,6 +3386,8 @@ mod tests {
                     optimal += 1;
                     let (a, b) = (full.info().objective_function_value, light.info().objective_function_value);
                     assert!((a - b).abs() <= 1e-7 * (1.0 + a.abs()), "seed {seed} step {step}: {a} {b}");
+                    let b = light.lps.sh.info.dual_objective_value;
+                    assert!((a - b).abs() <= 1e-7 * (1.0 + a.abs()), "seed {seed} step {step}: {a}, dual {b}");
                     // its solution is one of the LP
                     let x = &light.solution().col_value;
                     let mut row = vec![0.0; m as usize];
