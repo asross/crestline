@@ -129,10 +129,18 @@ integral (x86-64, run 52866550397; that build left out some cuts at nodes,
 which made no difference in run 52957255938 and is gone).
 
 One of its rules, dual fixing while probing, stays off where graph LNS runs
-(section 3): it cuts off solutions that are feasible but not the best, and
-LNS moves through these. With it 20 synthetic models of the private suite
-took 1.058 [1.035, 1.083] of the time to a 1% gap, the 16 real ones 0.991
-[0.944, 1.036] (runs 52957262475 and 52983967334).
+(section 3): it cuts off solutions that are feasible but not the best. On
+the private suite, two threads, the time to a 1% gap against the presolve
+of 1.15.1 is
+
+| | with the rule | without it |
+|---|---|---|
+| all 36 models | 1.028 [1.004, 1.053] | 0.992 [0.965, 1.021] |
+| the 16 real ones | 0.991 [0.944, 1.036] | 0.946 [0.902, 0.992] |
+| the 20 synthetic ones | 1.058 [1.035, 1.083] | 1.031 [1.000, 1.069] |
+
+(runs 52957262475 and 52983967334; 52991343022 and 52996986848). One small
+synthetic model still takes twice as long, 3 s instead of 1.5.
 
 For the rest, the feature `highs_dual_proofs` restores 1.15.1's code, and
 what HiGHS has added since then to solve models faster is not here.
