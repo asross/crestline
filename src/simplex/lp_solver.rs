@@ -305,6 +305,9 @@ struct Iterate {
     valid: bool,
     basis: SimplexBasis,
     dual_edge_weight: Vec<f64>,
+    /// the values that a light re-solve goes on with, if they are known:
+    /// work_lower, work_upper, work_value, work_dual and base_value
+    values: Option<[Vec<f64>; 5]>,
 }
 
 /// The option values that the simplex reads: mirrored by LpsOptions in
@@ -345,6 +348,7 @@ pub struct LpsOptions {
     pub output_flag: bool,
     pub no_unnecessary_rebuild_refactor: bool,
     pub refactor_clock_over_rebuilds: bool,
+    pub light_resolves: bool,
     pub allow_unbounded_or_infeasible: bool,
     pub less_infeasible_dse_check: bool,
     pub less_infeasible_dse_choose_row: bool,
@@ -1704,6 +1708,10 @@ impl LpSolver {
         } else {
             self.iterate.dual_edge_weight.clear();
         }
+        let known = self.sh.dual_values_valid && self.records.light.primal == Some(self.basis.hash);
+        self.iterate.values = known.then(|| {
+            [&self.work_lower, &self.work_upper, &self.work_value, &self.work_dual, &self.base_value].map(Vec::clone)
+        });
     }
 
     /// HEkk::getIterate: whether there was one
@@ -1723,6 +1731,19 @@ impl LpSolver {
             self.sh.status.has_dual_steepest_edge_weights = false;
         }
         self.sh.status.has_invert = true;
+        if let Some([lower, upper, value, dual, base]) = &self.iterate.values {
+            self.work_lower.clone_from(lower);
+            self.work_upper.clone_from(upper);
+            for ((r, l), u) in self.work_range.iter_mut().zip(lower).zip(upper) {
+                *r = u - l;
+            }
+            self.work_value.clone_from(value);
+            self.work_dual.clone_from(dual);
+            self.base_value.clone_from(base);
+            self.sh.dual_values_valid = true;
+            self.dual_values_basis_hash = self.basis.hash;
+            self.records.light.primal = Some(self.basis.hash);
+        }
         true
     }
 
@@ -2235,6 +2256,7 @@ impl LpSolver {
             dual_steepest_edge_weight_error_tolerance: o.dual_steepest_edge_weight_error_tolerance,
             no_unnecessary_rebuild_refactor: o.no_unnecessary_rebuild_refactor,
             refactor_clock_over_rebuilds: o.refactor_clock_over_rebuilds,
+            light_resolves: o.light_resolves,
             rebuild_refactor_solution_error_tolerance: o.rebuild_refactor_solution_error_tolerance,
             option_simplex_strategy: o.simplex_strategy,
             simplex_min_concurrency: o.simplex_min_concurrency,

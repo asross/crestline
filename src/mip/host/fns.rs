@@ -1100,7 +1100,7 @@ unsafe fn analytic_center(d: &mut SolverData) {
     }
     // without costs every feasible point is optimal: only a centred one says
     // that a column at a bound cannot leave it
-    let centred = ipm.info().centring_status == CENTRING_STATUS_SUCCESS;
+    let centred = crate::mip::domain::HIGHS_1_15 || ipm.info().centring_status == CENTRING_STATUS_SUCCESS;
     let status = if centred { ipm.model_status() } else { MODEL_STATUS_UNKNOWN };
     d.analytic_center_status.store(status, Ordering::SeqCst);
     let v = s.col_value.clone();

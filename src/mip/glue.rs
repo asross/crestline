@@ -357,6 +357,7 @@ pub struct MipOptions {
     pub mip_improving_solution_save: bool,
     pub mip_concurrent_crossover: bool,
     pub graph_lns_cost_perturbation: bool,
+    pub graph_lns_light_lp: bool,
     pub mip_root_lp_ipx: bool,
     pub mip_root_lp_effort_from_basis: bool,
     pub mip_graph_lns_deep_early: bool,
@@ -833,6 +834,10 @@ impl Lp {
     }
     pub fn set_cost_perturbation(&self, v: f64) {
         self.lph().set_option("dual_simplex_cost_perturbation_multiplier", OptValue::Double(v));
+    }
+    /// (see CHekk::light_resolves)
+    pub fn set_light_resolves(&self) {
+        self.lph().set_option("simplex_light_resolves", OptValue::Bool(true));
     }
     pub fn put_iterate(&self) -> bool {
         self.lph().put_iterate() == crate::lp_data::Status::Ok
