@@ -1180,34 +1180,24 @@ impl LpSolver {
             (use_lp.col_lower.get(), use_lp.col_upper.get(), use_lp.row_lower.get(), use_lp.row_upper.get())
         };
         let b = &self.basis;
-        let status = |i_var: usize, lower: f64, upper: f64, up: u8, dn: u8| -> u8 {
-            if b.nonbasic_flag[i_var] == 0 {
-                BS_BASIC
-            } else if b.nonbasic_move[i_var] == MOVE_UP {
-                up
-            } else if b.nonbasic_move[i_var] == MOVE_DN {
-                dn
-            } else if b.nonbasic_move[i_var] == MOVE_ZE {
-                if lower == upper {
-                    let dual = sense as f64 * self.work_dual[i_var];
-                    if dual >= 0.0 {
-                        BS_LOWER
-                    } else {
-                        BS_UPPER
-                    }
-                } else {
-                    BS_ZERO
-                }
-            } else {
-                BS_NONBASIC
+        // Selects rather than branches: which status is next is unpredictable
+        let sense = sense as f64;
+        let set = |first: usize, status: &mut [u8], lower: &[f64], upper: &[f64], up: u8, dn: u8| {
+            let n = status.len();
+            let (flag, mv) = (&b.nonbasic_flag[first..first + n], &b.nonbasic_move[first..first + n]);
+            let dual = &self.work_dual[first..first + n];
+            let (lower, upper) = (&lower[..n], &upper[..n]);
+            for i in 0..n {
+                let fixed = if sense * dual[i] >= 0.0 { BS_LOWER } else { BS_UPPER };
+                let still = if lower[i] == upper[i] { fixed } else { BS_ZERO };
+                let still = if mv[i] == MOVE_ZE { still } else { BS_NONBASIC };
+                let moves = if mv[i] == MOVE_DN { dn } else { still };
+                let moves = if mv[i] == MOVE_UP { up } else { moves };
+                status[i] = if flag[i] == 0 { BS_BASIC } else { moves };
             }
         };
-        for i_col in 0..num_col {
-            col_status[i_col] = status(i_col, col_lower[i_col], col_upper[i_col], BS_LOWER, BS_UPPER);
-        }
-        for i_row in 0..num_row {
-            row_status[i_row] = status(num_col + i_row, row_lower[i_row], row_upper[i_row], BS_UPPER, BS_LOWER);
-        }
+        set(0, &mut col_status[..num_col], col_lower, col_upper, BS_LOWER, BS_UPPER);
+        set(num_col, &mut row_status[..num_row], row_lower, row_upper, BS_UPPER, BS_LOWER);
         ((self.build_synthetic_tick + self.total_synthetic_tick) as i32, self.info.update_count)
     }
 

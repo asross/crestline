@@ -1758,6 +1758,12 @@ pub fn infeasible_bounds_ok(
     let mut n = BoundCounts { num_ok: 0, num_true: 0 };
     let has_integrality = !integrality.is_empty();
     let perform_inward_integer_rounding = !solve_relaxation;
+    // (a branch-free look at all of them first: nearly always, none is)
+    let above = |l: &[f64], u: &[f64]| l.iter().zip(u).map(|(l, u)| (l > u) as u64).sum::<u64>() > 0;
+    if !has_integrality && !above(col_lower, col_upper) && !above(row_lower, row_upper) {
+        *changed = false;
+        return true;
+    }
     for i in 0..col_lower.len() {
         let mut performed = false;
         let mut lower = col_lower[i];

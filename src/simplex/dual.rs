@@ -771,16 +771,27 @@ impl<'a> Dual<'a> {
         }
         let (n, m) = (e.num_col, e.num_row);
         let mut changed = Vec::new();
-        for i in 0..n {
-            if e.col_lower[i] != e.work_lower[i] || e.col_upper[i] != e.work_upper[i] {
-                changed.push((i, e.col_lower[i], e.col_upper[i]));
+        // (by blocks, most of which have none)
+        const BLOCK: usize = 16;
+        let mut compare = |first: usize, sign: f64, lower: &[f64], upper: &[f64]| {
+            let work_lower = &e.work_lower[first..first + lower.len()];
+            let work_upper = &e.work_upper[first..first + lower.len()];
+            let blocks = lower.chunks(BLOCK).zip(upper.chunks(BLOCK));
+            let work = work_lower.chunks(BLOCK).zip(work_upper.chunks(BLOCK));
+            for (k, ((l, u), (wl, wu))) in blocks.zip(work).enumerate() {
+                let differ = |((&l, &w), (&u, &v)): ((&f64, &f64), (&f64, &f64))| (sign * l != w) | (sign * u != v);
+                if l.iter().zip(wl).zip(u.iter().zip(wu)).map(|x| differ(x) as u64).sum::<u64>() == 0 {
+                    continue;
+                }
+                for i in 0..l.len() {
+                    if sign * l[i] != wl[i] || sign * u[i] != wu[i] {
+                        changed.push((first + k * BLOCK + i, sign * l[i], sign * u[i]));
+                    }
+                }
             }
-        }
-        for i in 0..m {
-            if -e.row_upper[i] != e.work_lower[n + i] || -e.row_lower[i] != e.work_upper[n + i] {
-                changed.push((n + i, -e.row_upper[i], -e.row_lower[i]));
-            }
-        }
+        };
+        compare(0, 1.0, &e.col_lower[..n], &e.col_upper[..n]);
+        compare(n, -1.0, &e.row_upper[..m], &e.row_lower[..m]);
         let mut objective = 0.0;
         for (i, lower, upper) in changed {
             e.work_lower[i] = lower;
@@ -876,7 +887,8 @@ impl<'a> Dual<'a> {
         (*e.num_dual_infeasibilities, *e.max_dual_infeasibility, *e.sum_dual_infeasibilities) = (0, 0.0, 0.0);
         hekk::record_dual_values(e, x);
         hekk::record_primal_values(e, x);
-        Some(d.return_from_solve(STATUS_OK))
+        d.flush_analysis_data();
+        Some(hekk::return_from_solve_with(&mut d.e, x, STATUS_OK, true))
     }
 
     fn initialise_solve(&mut self) {

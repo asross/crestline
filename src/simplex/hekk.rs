@@ -1660,7 +1660,13 @@ pub fn return_from_solve_with(e: &mut EkkView, x: &CHekk, return_status: i32, li
     } else {
         SOLUTION_STATUS_INFEASIBLE
     });
-    compute_primal_objective_value(e);
+    if light && model_status == MS_OPTIMAL {
+        // (the same but for rounding errors)
+        *e.primal_objective_value = *e.dual_objective_value;
+        e.status.has_primal_objective_value = true;
+    } else {
+        compute_primal_objective_value(e);
+    }
     if x.log_dev_level == 0 {
         x.user_invert_report(true);
     }

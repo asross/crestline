@@ -422,6 +422,11 @@ impl DualRow {
     /// Create the list of nonbasic free columns
     pub fn create_freelist(&mut self, nonbasic_flag: &[i8], work_lower: &[f64], work_upper: &[f64]) {
         self.free_list.clear();
+        // (a branch-free look at all of them first: nearly always, none is)
+        let free = |(&l, &u): (&f64, &f64)| (-l >= K_HIGHS_INF && u >= K_HIGHS_INF) as u64;
+        if work_lower.iter().zip(work_upper).map(free).sum::<u64>() == 0 {
+            return;
+        }
         for (i, ((&flag, &lower), &upper)) in nonbasic_flag.iter().zip(work_lower).zip(work_upper).enumerate() {
             if flag != 0 && -lower >= K_HIGHS_INF && upper >= K_HIGHS_INF {
                 self.free_list.insert(i as i32);
