@@ -303,11 +303,9 @@ impl MipSolver {
         if threads == 1 || !on || self.submip {
             return 1;
         }
-        if self.opts.mip_deterministic || crate::mip::domain::HIGHS_1_15 {
-            // more tasks than threads, as their work differs
-            return (1.7 * threads as f64).ceil() as i32;
-        }
-        threads as i32
+        // more than threads, as their work differs; on mik-250-20-75-4 one
+        // per thread also doubles the tree
+        (1.7 * threads as f64).ceil() as i32
     }
 
     /// setParallelLock

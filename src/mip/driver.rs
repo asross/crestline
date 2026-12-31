@@ -16,9 +16,8 @@ use crate::lp_data::LogType;
 use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering::Relaxed};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 const INF: f64 = f64::INFINITY;
 const IINF: i32 = i32::MAX;
@@ -180,8 +179,9 @@ pub struct ProcessCtx {
     pub node_lim: i32,
     pub plunge_limit: i32,
     pub avgiter: f64,
-    /// the restart votes, by worker index
-    pub restarts: *mut Vote,
+    /// the restart votes, by worker index, and how many checks in a row
+    /// each worker expected a huge tree
+    pub restarts: *mut (Vote, i32),
     /// the restart check's state (see Run)
     pub run: *const Run,
     /// what the workers share while they run, if they take further nodes
@@ -189,15 +189,17 @@ pub struct ProcessCtx {
 }
 
 /// A round of the parallel search: a worker that is done with its node goes
-/// on with others until every worker is done with its first one (and the
-/// round has paid for the synchronization after it)
+/// on with others until every worker is done with its first one
 pub struct Round {
-    /// the workers at their first node
+    /// the workers still waiting for a thread
+    waiting: AtomicI32,
+    /// those not yet done with their first node
     first: AtomicI32,
     /// a worker met a limit or an infeasible global domain
     stop: AtomicBool,
-    start: Instant,
-    min_time: Duration,
+    /// the nodes left to process: what a worker learns reaches the others
+    /// only after the round, so rounds are short while the tree is small
+    nodes: AtomicI64,
     shared: Mutex<Shared>,
 }
 
@@ -212,7 +214,10 @@ struct Shared {
 
 impl Round {
     fn over(&self) -> bool {
-        self.stop.load(Relaxed) || (self.first.load(Relaxed) == 0 && self.start.elapsed() >= self.min_time)
+        self.stop.load(Relaxed)
+            || self.waiting.load(Relaxed) > 0
+            || self.first.load(Relaxed) == 0
+            || self.nodes.load(Relaxed) <= 0
     }
 }
 
@@ -295,9 +300,24 @@ impl MipData {
     /// processNode (the task of processNodes for worker i), and further
     /// nodes while the round lasts
     pub fn process_node(&self, ctx: &ProcessCtx, i: i64) {
-        let mut plunged = self.process_one_node(ctx, i, true);
+        if let Some(r) = &ctx.round {
+            r.waiting.fetch_sub(1, Relaxed);
+        }
+        let mut vote = (Vote::NoCheck, 0);
+        let mut check = |plunged: bool| {
+            if plunged && ctx.node_lim == IINF {
+                // SAFETY: the main loop's, unchanged while the workers run
+                vote.0 = self.check_restart(unsafe { &*ctx.run }, i, vote.1 + 1);
+                vote.1 = if vote.0 == Vote::NoHugeTree { 0 } else { vote.1 + (vote.0 != Vote::NoCheck) as i32 };
+            }
+        };
+        let plunged = self.process_one_node(ctx, i, true);
+        check(plunged);
         if let Some(r) = &ctx.round {
             r.first.fetch_sub(1, Relaxed);
+            let mut nodes = self.worker_nnodes(i);
+            r.nodes.fetch_sub(nodes, Relaxed);
+            let mut checked = nodes;
             while !r.over() {
                 if self.d(op::WORKER_DOMAIN_INFEASIBLE, i, 0.0) != 0.0 || self.d(op::SEARCH_CHECK_LIMITS, i, 0.0) != 0.0 {
                     r.stop.store(true, Relaxed);
@@ -306,16 +326,18 @@ impl MipData {
                 if !self.next_node(r, i) {
                     break;
                 }
-                plunged |= self.process_one_node(ctx, i, false);
+                let plunged = self.process_one_node(ctx, i, false);
+                let n = self.worker_nnodes(i);
+                r.nodes.fetch_sub(n - nodes, Relaxed);
+                nodes = n;
+                if n >= checked + 100 {
+                    check(plunged);
+                    checked = n;
+                }
             }
         }
-        if plunged && ctx.node_lim == IINF {
-            // SAFETY: each task writes its own worker's vote
-            unsafe {
-                let run = &*ctx.run;
-                *ctx.restarts.add(i as usize) = self.check_restart(run, i, 1);
-            }
-        }
+        // SAFETY: each task writes its own worker's vote
+        unsafe { *ctx.restarts.add(i as usize) = vote };
     }
 
     /// Installs worker i's next node in a round: the one of the best
@@ -608,15 +630,13 @@ unsafe fn search(m: *mut MipData) {
         // the main loop
         let mut search_indices: Vec<i32> = vec![0];
         search_indices.reserve(max_num_workers.max(0) as usize);
-        let mut worker_restart_votes: Vec<Vote> = vec![Vote::NoCheck; max_num_workers.max(0) as usize];
+        let mut worker_restart_votes = vec![(Vote::NoCheck, 0); max_num_workers.max(0) as usize];
         let mut root_node = true; // don't separate the root node again
         // (limits on nodes and leaves are only exact without further nodes)
         let o = &md.opts;
         let further_nodes = !o.mip_deterministic
             && !super::domain::HIGHS_1_15
             && [o.mip_max_nodes, o.mip_max_leaves, o.mip_max_stall_nodes] == [IINF; 3];
-        let mut synced = Instant::now(); // the end of the last round
-        let mut sync_time = Duration::MAX; // the least time between two rounds
         let mut taken = 0; // the nodes set aside that it took
         let mut node_lim: i32 = if max_num_workers > 1 { 1 } else { IINF }; // for ramp up
         while md.nodequeue().num_active_nodes() != 0 {
@@ -649,7 +669,7 @@ unsafe fn search(m: *mut MipData) {
 
             // getSearchIndicesWithNoNodes
             search_indices.clear();
-            worker_restart_votes.iter_mut().for_each(|v| *v = Vote::NoCheck);
+            worker_restart_votes.iter_mut().for_each(|v| *v = (Vote::NoCheck, 0));
             let num_search_workers = (num_workers as i64).min(md.nodequeue().num_active_nodes()) as i32;
             let num_heuristic_workers = if md.sc().upper_bound < INF {
                 1.max((num_search_workers + 3) / 4)
@@ -713,16 +733,15 @@ unsafe fn search(m: *mut MipData) {
             }
 
             // set nodes aside for the workers that are done early
-            sync_time = sync_time.min(synced.elapsed());
             let round = (further_nodes && node_lim == IINF && search_indices.len() > 1).then(|| {
                 let q = md.nodequeue();
                 let n = (2 * (taken + search_indices.len())).min(q.num_active_nodes() as usize);
                 let sc = md.sc();
                 Round {
+                    waiting: AtomicI32::new(search_indices.len() as i32),
                     first: AtomicI32::new(search_indices.len() as i32),
                     stop: AtomicBool::new(false),
-                    start: Instant::now(),
-                    min_time: 20 * sync_time,
+                    nodes: AtomicI64::new((sc.num_nodes - sc.num_nodes_before_run) / 8),
                     shared: Mutex::new(Shared {
                         nodes: (0..n).map(|k| (q.pop_node(k % 10 == 9), k % 10 == 9)).collect(),
                         taken: 0,
@@ -744,8 +763,6 @@ unsafe fn search(m: *mut MipData) {
                 round,
             };
             glue::run_process_nodes(md, &search_indices, &ctx as *const ProcessCtx as *const std::ffi::c_void);
-            synced = Instant::now();
-            let long_round = ctx.round.is_some();
             if let Some(r) = ctx.round {
                 // the nodes not taken go back
                 let sh = r.shared.into_inner().unwrap();
@@ -812,7 +829,7 @@ unsafe fn search(m: *mut MipData) {
             let multiple = md.d(op::NUM_WORKERS, 0, 0.0) > 1.0;
             md.reset_global_domain(spawn_more_workers, multiple, num_workers);
 
-            if node_lim == IINF && check_worker_restart_votes(md, &mut run, &worker_restart_votes, long_round) {
+            if node_lim == IINF && check_worker_restart_votes(md, &mut run, &worker_restart_votes) {
                 continue 'restart;
             }
 
@@ -833,19 +850,14 @@ unsafe fn search(m: *mut MipData) {
 }
 
 /// checkWorkerRestartVotes: true if the search restarts
-fn check_worker_restart_votes(md: &MipData, run: &mut Run, votes: &[Vote], long_round: bool) -> bool {
+fn check_worker_restart_votes(md: &MipData, run: &mut Run, votes: &[(Vote, i32)]) -> bool {
     let mut num_voters = 0;
-    let mut num_huge_tree_votes = 0;
+    let mut num_huge_tree_checks = 0;
     let mut num_restart_votes = 0;
-    for &v in votes {
-        if v != Vote::NoCheck {
-            num_voters += 1;
-            if v == Vote::WouldRestart {
-                num_restart_votes += 1;
-            } else if v == Vote::HugeTree {
-                num_huge_tree_votes += 1;
-            }
-        }
+    for &(v, n) in votes {
+        num_voters += (v != Vote::NoCheck) as i32;
+        num_restart_votes += (v == Vote::WouldRestart) as i32;
+        num_huge_tree_checks += n;
     }
     let perform_restart = |md: &MipData| {
         crate::log_user!(md.log, LogType::Info, "\nRestarting search from the root node\n");
@@ -858,11 +870,7 @@ fn check_worker_restart_votes(md: &MipData, run: &mut Run, votes: &[Vote], long_
         return true;
     }
     // using joint information after workers are synced, query a restart
-    let mut joint = (num_restart_votes + num_huge_tree_votes + 2) / 2;
-    if long_round {
-        // it stands for as many checks as its nodes would have had, one per 100
-        joint = joint.max(1 + ((md.sc().num_nodes - run.next_check) / 100) as i32);
-    }
+    let joint = (num_huge_tree_checks + 2) / 2;
     let vote = md.check_restart(run, 0, joint);
     if vote == Vote::WouldRestart {
         perform_restart(md);
