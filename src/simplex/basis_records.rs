@@ -61,8 +61,6 @@ pub struct Light {
     /// since the primal values, were computed from scratch
     pub dual_age: i32,
     pub primal_age: i32,
-    /// scratch: the nonbasic values before the bound changes
-    pub old_value: Vec<f64>,
 }
 
 /// What a solve in Rust (hekk.rs) leaves for HEkk's C++-owned vectors,

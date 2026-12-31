@@ -101,7 +101,7 @@ const STRATEGY_CHOOSE: i32 = 0;
 const STRATEGY_DUAL_PLAIN: i32 = 1;
 const STRATEGY_DUAL_TASKS: i32 = 2;
 const STRATEGY_DUAL_MULTI: i32 = 3;
-const STRATEGY_PRIMAL: i32 = 4;
+pub const STRATEGY_PRIMAL: i32 = 4;
 
 // Solve phases
 const PHASE_UNKNOWN: i32 = -1;
@@ -586,6 +586,14 @@ pub fn record_dual_values(e: &EkkView, x: &CHekk) {
     x.dual_values_cost_hash.set(cost_hash(e, x));
 }
 
+/// Whether the dual values recorded are those of this basis and these costs
+pub fn dual_values_hold(e: &EkkView, x: &CHekk) -> bool {
+    x.dual_values_valid.get()
+        && x.dual_values_scaled.get() == x.lp_is_scaled
+        && x.dual_values_basis_hash.get() == *e.basis_hash
+        && x.dual_values_cost_hash.get() == cost_hash(e, x)
+}
+
 /// HEkk::computeDual with scratch vectors
 pub fn compute_dual(e: &mut EkkView, x: &CHekk) {
     x.dual_values_valid.set(false);
@@ -605,38 +613,11 @@ pub fn compute_primal(e: &mut EkkView) {
 /// updated over before they are computed again
 pub const LIGHT_MAX_AGE: i32 = 100;
 
-/// The values stand for the optimal basis: for the next light re-solve
+/// The primal values are those of the basis: for the next light re-solve
 pub fn record_primal_values(e: &EkkView, x: &CHekk, iterations: i32) {
     let l = &mut x.records().light;
     l.primal = x.light_resolves.then_some(*e.basis_hash);
     l.primal_age += iterations + 1;
-}
-
-/// The basic values after changes of nonbasic ones from `old`; false (and
-/// nothing done) if there are too many
-fn update_primal(e: &mut EkkView, old: &[f64]) -> bool {
-    let changed: Vec<usize> =
-        (0..e.num_tot()).filter(|&i| e.nonbasic_flag[i] != 0 && e.work_value[i] != old[i]).collect();
-    if changed.len() > e.num_row / 10 {
-        return false;
-    }
-    let mut col = OwnedHVec::new(e.num_row as i32);
-    col.with(|c| {
-        for &i in &changed {
-            e.a.collect_aj(c, i, e.work_value[i] - old[i]);
-        }
-        if c.count != 0 {
-            let density = *e.col_aq_density;
-            e.ftran(c, density);
-        }
-        for i in 0..e.num_row {
-            let col = e.basic_index[i] as usize;
-            e.base_value[i] -= c.array[i];
-            e.base_lower[i] = e.work_lower[col];
-            e.base_upper[i] = e.work_upper[col];
-        }
-    });
-    true
 }
 
 /// HEkk::computeSimplexInfeasible
@@ -1605,6 +1586,12 @@ fn invalidate_infeasibility_records(e: &mut EkkView) {
 
 /// HEkk::returnFromSolve
 pub fn return_from_solve(e: &mut EkkView, x: &CHekk, return_status: i32) -> i32 {
+    return_from_solve_with(e, x, return_status, false)
+}
+
+/// return_from_solve; `light`: the values of the basis are the LP's, and
+/// not computed again
+pub fn return_from_solve_with(e: &mut EkkView, x: &CHekk, return_status: i32, light: bool) -> i32 {
     // Always called before returning from HEkkPrimal/Dual::solve()
     x.called_return_from_solve.set(true);
     x.valid_backtracking_basis.set(false);
@@ -1640,13 +1627,15 @@ pub fn return_from_solve(e: &mut EkkView, x: &CHekk, return_status: i32) -> i32 
         }
         MS_UNBOUNDED => compute_simplex_infeasible(e),
         MS_OBJECTIVE_BOUND | MS_OBJECTIVE_TARGET | MS_TIME_LIMIT | MS_ITERATION_LIMIT | MS_INTERRUPT | MS_UNKNOWN => {
-            // Reset the simplex bounds and recompute primals
-            e.initialise_bound(ALGORITHM_DUAL, PHASE_2, false);
-            e.initialise_nonbasic_value_and_move();
-            compute_primal(e);
-            // Reset the simplex costs and recompute duals
-            initialise_cost(e, x, ALGORITHM_DUAL, false);
-            compute_dual(e, x);
+            if !light {
+                // Reset the simplex bounds and recompute primals
+                e.initialise_bound(ALGORITHM_DUAL, PHASE_2, false);
+                e.initialise_nonbasic_value_and_move();
+                compute_primal(e);
+                // Reset the simplex costs and recompute duals
+                initialise_cost(e, x, ALGORITHM_DUAL, false);
+                compute_dual(e, x);
+            }
             compute_simplex_infeasible(e);
         }
         _ => {
@@ -1693,7 +1682,7 @@ pub fn save_primal_ray(x: &CHekk, index: i32, sign: i32) {
 }
 
 /// HEkk::clearRayRecords
-fn clear_ray_records(x: &CHekk) {
+pub fn clear_ray_records(x: &CHekk) {
     x.ray_value_clear.set(3);
     x.dual_ray_index.set(-1);
     x.dual_ray_sign.set(0);
@@ -1884,29 +1873,13 @@ fn initialise_for_solve(e: &mut EkkView, x: &CHekk) {
     }
     initialise_partitioned_rowwise_matrix(e, x);
     initialise_cost(e, x, ALGORITHM_PRIMAL, false);
-    // (the dual values are only valid if nothing but bounds has changed)
-    let light = &mut x.records().light;
-    let hold = light.primal.take() == Some(*e.basis_hash)
-        && x.dual_values_valid.get()
-        && x.dual_values_scaled.get() == x.lp_is_scaled
-        && light.primal_age < LIGHT_MAX_AGE;
-    if hold {
-        light.old_value.clear();
-        light.old_value.extend_from_slice(e.work_value);
-    }
     e.initialise_bound(ALGORITHM_PRIMAL, PHASE_UNKNOWN, false);
     e.initialise_nonbasic_value_and_move();
-    if !(hold && update_primal(e, &light.old_value)) {
-        light.primal_age = 0;
-        compute_primal(e);
-    }
+    x.records().light.primal_age = 0;
+    compute_primal(e);
     // after bound changes alone, the dual values of the last solve still
     // hold
-    if !(x.dual_values_valid.get()
-        && x.dual_values_scaled.get() == x.lp_is_scaled
-        && x.dual_values_basis_hash.get() == *e.basis_hash
-        && x.dual_values_cost_hash.get() == cost_hash(e, x))
-    {
+    if !dual_values_hold(e, x) || x.records().light.dual_age >= LIGHT_MAX_AGE {
         compute_dual(e, x);
     }
     x.fresh_primal.set(true);
@@ -2063,6 +2036,12 @@ pub fn solve(x: &CHekk, force_phase2: bool) -> i32 {
     x.dual_simplex_phase1_cleanup_level.set(0);
     x.previous_iteration_cycling_detected.set(-K_HIGHS_IINF);
     x.clear_fresh_values();
+    if x.light_resolves {
+        // SAFETY: as in dual_solve
+        if let Some(status) = unsafe { Dual::light_solve(x) } {
+            return status;
+        }
+    }
     initialise_for_solve(&mut e, x);
     if x.model_status.get() == MS_OPTIMAL {
         record_primal_values(&e, x, 0);

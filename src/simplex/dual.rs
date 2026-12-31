@@ -20,7 +20,8 @@ use super::basis_records::{BasisRecords, REASON_CYCLING, REASON_FAILED_INFEASIBI
 use super::dual_row::{AMatrix as RowMatrix, ChooseFail, DualRow};
 use super::dual_rhs::{DualRhs, Primal};
 use super::ekk::{
-    reinvert_on_numerical_trouble, sparse_loop_style, update_operation_result_density, EkkView, Infeasibility,
+    nonbasic_value_and_move, reinvert_on_numerical_trouble, sparse_loop_style, update_operation_result_density, EkkView,
+    Infeasibility,
 };
 use super::hekk::{
     self, get_value_scale, Bailout, CHekk, LOG_DETAILED, LOG_ERROR, LOG_INFO, LOG_VERBOSE, LOG_WARNING, MS_ITERATION_LIMIT,
@@ -740,6 +741,147 @@ impl<'a> Dual<'a> {
             self.records().light.dual_age += iterations;
         }
         self.return_from_solve(STATUS_OK)
+    }
+
+    /// A light re-solve (CHekk::light_resolves): goes on from the values
+    /// of the LP's last optimal basis, if only bounds have changed since.
+    /// None: anything it does not handle; a full solve is to go on from
+    /// the basis there is
+    ///
+    /// # Safety
+    /// As for new
+    pub unsafe fn light_solve(x: &'a CHekk) -> Option<i32> {
+        let l = &mut x.records().light;
+        if l.primal.take() != Some(*x.view().basis_hash)
+            || !hekk::dual_values_hold(&x.view(), x)
+            || !(x.has_invert.get() && x.has_dual_steepest_edge_weights.get())
+            || l.dual_age.max(l.primal_age) >= hekk::LIGHT_MAX_AGE
+            || x.option_simplex_strategy == hekk::STRATEGY_PRIMAL
+        {
+            return None;
+        }
+        // The bounds that changed, the nonbasic values that follow, and
+        // what these change in the dual objective and the basic values
+        let mut d = Dual::new(x);
+        d.work_col.clear();
+        if *d.e.costs_shifted || *d.e.costs_perturbed {
+            // (by a solve before an iterate was restored)
+            d.initialise_cost(false);
+        }
+        let e = &mut d.e;
+        if !x.has_ar_matrix.get() {
+            hekk::initialise_partitioned_rowwise_matrix(e, x);
+        }
+        let (n, m) = (e.num_col, e.num_row);
+        let mut changed = Vec::new();
+        for i in 0..n {
+            if e.col_lower[i] != e.work_lower[i] || e.col_upper[i] != e.work_upper[i] {
+                changed.push((i, e.col_lower[i], e.col_upper[i]));
+            }
+        }
+        for i in 0..m {
+            if -e.row_upper[i] != e.work_lower[n + i] || -e.row_lower[i] != e.work_upper[n + i] {
+                changed.push((n + i, -e.row_upper[i], -e.row_lower[i]));
+            }
+        }
+        let mut objective = 0.0;
+        for (i, lower, upper) in changed {
+            e.work_lower[i] = lower;
+            e.work_upper[i] = upper;
+            e.work_range[i] = upper - lower;
+            if e.nonbasic_flag[i] == 0 {
+                continue;
+            }
+            let dual = e.work_dual[i];
+            let (mut value, mut mv) = nonbasic_value_and_move(lower, upper, e.nonbasic_move[i]);
+            if lower == -INF && upper == INF {
+                return None;
+            }
+            if -mv as f64 * dual >= e.dual_feasibility_tolerance {
+                // a flip makes a boxed one dual feasible
+                if lower == -INF || upper == INF {
+                    return None;
+                }
+                (value, mv) = nonbasic_value_and_move(lower, upper, -mv);
+            }
+            let change = value - e.work_value[i];
+            e.work_value[i] = value;
+            e.nonbasic_move[i] = mv;
+            if change != 0.0 {
+                objective += change * dual;
+                d.work_col.with(|c| e.a.collect_aj(c, i, change));
+            }
+        }
+        d.work_col.with(|c| {
+            if c.count != 0 {
+                let density = *e.col_aq_density;
+                e.ftran(c, density);
+            }
+            for i in 0..m {
+                let col = e.basic_index[i] as usize;
+                e.base_value[i] -= c.array[i];
+                e.base_lower[i] = e.work_lower[col];
+                e.base_upper[i] = e.work_upper[col];
+            }
+        });
+        *e.updated_dual_objective_value += objective * e.cost_scale;
+        // As a solve in phase 2 after its first rebuild
+        d.initialise_solve();
+        d.solve_phase = PHASE_2;
+        let e = &mut d.e;
+        hekk::clear_ray_records(x);
+        x.allow_cost_shifting.set(true);
+        x.allow_cost_perturbation.set(true);
+        let records = x.records();
+        records.clear_taboo_flag();
+        records.visited.clear();
+        records.visited.insert(*e.basis_hash);
+        let tot = n + m;
+        d.row.create_freelist(&e.nonbasic_flag[..tot], &e.work_lower[..tot], &e.work_upper[..tot]);
+        let primal = Self::primal(e, x);
+        d.rhs.create_array_of_primal_infeasibilities(&primal, m as i32);
+        d.rhs.create_infeas_list(*e.col_aq_density, e.dual_edge_weight, e.scattered_dual_edge_weight, m as i32);
+        let iteration_count0 = x.iteration_count.get();
+        while d.rebuild_reason == RR_NO && !d.bailout() && !d.bailout_on_dual_objective() {
+            d.iterate();
+        }
+        let iterations = x.iteration_count.get() - iteration_count0;
+        x.dual_phase2_iteration_count.set(x.dual_phase2_iteration_count.get() + iterations);
+        if x.solve_bailout.get() || d.rebuild_reason == RR_POSSIBLY_DUAL_UNBOUNDED && d.prove_infeasible() {
+            // Without shifted costs the values still hold for the basis
+            let hold = !*d.e.costs_shifted;
+            let status = if x.solve_bailout.get() { STATUS_WARNING } else { STATUS_OK };
+            d.flush_analysis_data();
+            let status = hekk::return_from_solve_with(&mut d.e, x, status, hold);
+            if hold {
+                hekk::record_dual_values(&d.e, x);
+                hekk::record_primal_values(&d.e, x, iterations);
+                x.records().light.dual_age += iterations;
+            }
+            return Some(status);
+        }
+        if d.rebuild_reason == RR_POSSIBLY_OPTIMAL && *d.e.costs_shifted {
+            // The dual values without the shifts
+            d.cleanup();
+            if d.dual_infeas_count > 0 {
+                return None;
+            }
+            *d.e.updated_dual_objective_value = *d.e.dual_objective_value;
+        }
+        if !d.light_end() || d.rebuild_refactor(d.rebuild_reason) {
+            return None;
+        }
+        d.solve_phase = PHASE_OPTIMAL;
+        x.model_status.set(MS_OPTIMAL);
+        let e = &mut d.e;
+        *e.dual_objective_value = *e.updated_dual_objective_value;
+        x.has_dual_objective_value.set(true);
+        (*e.num_primal_infeasibilities, *e.max_primal_infeasibility, *e.sum_primal_infeasibilities) = (0, 0.0, 0.0);
+        (*e.num_dual_infeasibilities, *e.max_dual_infeasibility, *e.sum_dual_infeasibilities) = (0, 0.0, 0.0);
+        hekk::record_dual_values(e, x);
+        hekk::record_primal_values(e, x, iterations);
+        x.records().light.dual_age += iterations;
+        Some(d.return_from_solve(STATUS_OK))
     }
 
     fn initialise_solve(&mut self) {
@@ -2594,6 +2736,20 @@ impl<'a> Dual<'a> {
         dual_objective.to_f64()
     }
 
+    /// Whether the row of a ratio test without candidates proves the LP
+    /// infeasible: then the solve ends with that
+    fn prove_infeasible(&mut self) -> bool {
+        let (e, x, move_out) = (&mut self.e, self.x, self.move_out);
+        let proof = self.v.row_ep.with(|row_ep| hekk::proof_of_primal_infeasibility(e, x, row_ep, move_out));
+        if proof {
+            self.solve_phase = PHASE_EXIT;
+            // Save dual ray information
+            hekk::save_dual_ray(self.x, self.row_out, self.move_out);
+            self.x.model_status.set(MS_INFEASIBLE);
+        }
+        proof
+    }
+
     fn assess_possibly_dual_unbounded(&mut self) {
         if self.solve_phase != PHASE_2 {
             return;
@@ -2604,16 +2760,7 @@ impl<'a> Dual<'a> {
         // Appears to be dual unbounded in phase 2 after fresh rebuild.
         // Normally this implies primal infeasibility, but only allow this
         // to be claimed if the proof of primal infeasibility is true
-        let (e, x, move_out) = (&mut self.e, self.x, self.move_out);
-        let proof_of_infeasibility =
-            self.v.row_ep.with(|row_ep| hekk::proof_of_primal_infeasibility(e, x, row_ep, move_out));
-        if proof_of_infeasibility {
-            // There is a proof of primal infeasibility
-            self.solve_phase = PHASE_EXIT;
-            // Save dual ray information
-            hekk::save_dual_ray(self.x, self.row_out, self.move_out);
-            self.x.model_status.set(MS_INFEASIBLE);
-        } else {
+        if !self.prove_infeasible() {
             // No proof of primal infeasibility, so assume dual unbounded
             // claim is spurious. Make row_out taboo, and prevent rebuild
             self.failed_proofs += 1;

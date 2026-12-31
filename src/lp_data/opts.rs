@@ -413,6 +413,7 @@ impl Opts {
             kkt_tolerance: self.kkt_tolerance,
             log_dev_level: self.log_dev_level,
             full_lp_kkt_check: self.full_lp_kkt_check,
+            light: self.simplex_light_resolves,
         }
     }
 
