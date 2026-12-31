@@ -334,16 +334,25 @@ impl CutPool {
         }
     }
 
+    /// Whether ages wait for the next aging while the workers run. HiGHS
+    /// lets those of every pool wait, but only the shared pool is aged
+    /// between the rounds: a cut of a worker's own that left its LP never
+    /// came back, and one that kept propagating died all the same
+    fn waits(&self, thread_safe: bool) -> bool {
+        thread_safe && (HIGHS_1_15 || self.index == 0)
+    }
+
     /// resetAge
     ///
     /// # Safety
     /// `p` live; thread_safe calls may run at the same time on other
-    /// threads (only the atomic flag is written then)
+    /// threads for the shared pool (only the atomic flag is written then)
     pub unsafe fn reset_age(p: *mut CutPool, cut: i32, thread_safe: bool) {
         let c = cut as usize;
         if *(*p).ages.as_ptr().add(c) > 0 {
-            if thread_safe {
-                (&(*p).age_reset_while_locked)[c].store(1, Relaxed);
+            // (set in a worker's own pool, the cut goes to the shared one)
+            (&(*p).age_reset_while_locked)[c].store(thread_safe as u8, Relaxed);
+            if (*p).waits(thread_safe) {
                 return;
             }
             let s = &mut *p;
@@ -351,7 +360,6 @@ impl CutPool {
             s.age_distribution[s.ages[c] as usize] -= 1;
             s.age_distribution[0] += 1;
             s.ages[c] = 0;
-            s.age_reset_while_locked[c].store(0, Relaxed);
         }
     }
 
@@ -366,7 +374,7 @@ impl CutPool {
     /// as reset_age
     pub unsafe fn lp_cut_removed(p: *mut CutPool, cut: i32, thread_safe: bool) {
         let n = (&(*p).num_lps)[cut as usize].fetch_add(-1, Relaxed);
-        if thread_safe || n > 1 {
+        if (*p).waits(thread_safe) || n > 1 {
             return;
         }
         let s = &mut *p;
@@ -1134,6 +1142,31 @@ mod tests {
             CutPool::perform_aging(s);
             assert_eq!((*s).num_cuts(), 1);
             assert_eq!(separate([0.0, 0.0]), None);
+        }
+    }
+
+    #[test]
+    fn a_workers_own_cuts_come_back() {
+        let mut own = CutPool::new(2, 10, 100, 1, added, deleted);
+        let model = ModelSize { num_nonzero: 10, num_row: 5 };
+        let p = &raw mut own;
+        // SAFETY: a live pool without propagation domains, no borrows held
+        unsafe {
+            let (mut i, mut v) = ([0, 1], [1.0, 1.0]);
+            assert_eq!(CutPool::add_cut(p, std::ptr::null(), &model, &mut i, &mut v, 1.0, false, true, false), 0);
+            let pools = [std::ptr::null(), p as *const CutPool];
+            let separate =
+                |x: [f64; 2]| CutPool::separate(p, &x, &[0.0; 2], &[1.0; 2], &[], 1e-6, &pools, std::ptr::null());
+            assert_eq!(separate([1.0, 1.0]), Some(vec![(0, 1)]));
+            // out of the LP while the workers run
+            CutPool::lp_cut_removed(p, 0, true);
+            assert_eq!(separate([1.0, 1.0]), Some(vec![(0, 1)]));
+            CutPool::lp_cut_removed(p, 0, true);
+            // it propagates: no age, and it goes to the shared pool
+            assert_eq!((&(*p).ages)[0], 1);
+            CutPool::reset_age(p, 0, true);
+            assert_eq!((&(*p).ages)[0], 0);
+            assert_eq!((*p).cuts_to_sync(), [0]);
         }
     }
 
