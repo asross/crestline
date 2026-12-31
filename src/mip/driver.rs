@@ -20,6 +20,7 @@ use crate::util::fma::ClangFma;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::time::Instant;
 
 const INF: f64 = f64::INFINITY;
 const IINF: i32 = i32::MAX;
@@ -213,6 +214,32 @@ pub struct Round {
     shared: Mutex<Shared>,
 }
 
+/// Experiment: wall time (ns) of the main search by part, and counts
+pub static STATS: [AtomicI64; 16] = [const { AtomicI64::new(0) }; 16];
+pub mod st {
+    pub const ROUNDS_WALL: usize = 0;
+    pub const TASKS: usize = 1;
+    pub const HEUR: usize = 2;
+    pub const SEPA: usize = 3;
+    pub const EVAL: usize = 4;
+    pub const DIVE: usize = 5;
+    pub const BACKTRACK: usize = 6;
+    pub const FIRST: usize = 7;
+    pub const SHARE: usize = 8;
+    pub const N_ROUNDS: usize = 9;
+    pub const N_TASKS: usize = 10;
+    pub const N_FURTHER: usize = 11;
+    pub const ONE_WORKER_WALL: usize = 12;
+    pub const NODES_FIRST: usize = 13;
+}
+
+/// Experiment: adds the time since `t` to a statistic; the time now
+fn tick(k: usize, t: Instant) -> Instant {
+    let now = Instant::now();
+    STATS[k].fetch_add((now - t).as_nanos() as i64, Relaxed);
+    now
+}
+
 /// The nodes set aside for the round (nothing takes from the solver's queue
 /// while the workers run: they read it), and what the workers share
 struct Shared {
@@ -331,8 +358,15 @@ impl MipData {
                 vote.1 = if vote.0 == Vote::NoHugeTree { 0 } else { vote.1 + (vote.0 != Vote::NoCheck) as i32 };
             }
         };
+        let t0 = Instant::now();
+        let stats = !self.submip;
         let plunged = self.process_one_node(ctx, i, true);
         check(plunged);
+        if stats {
+            tick(st::FIRST, t0);
+            STATS[st::N_TASKS].fetch_add(1, Relaxed);
+            STATS[st::NODES_FIRST].fetch_add(self.worker_nnodes(i), Relaxed);
+        }
         if let Some(r) = &ctx.round {
             r.first.fetch_sub(1, Relaxed);
             let mut nodes = self.worker_nnodes(i);
@@ -347,6 +381,7 @@ impl MipData {
                 if !self.next_node(r, i, &mut seen) {
                     break;
                 }
+                STATS[st::N_FURTHER].fetch_add(1, Relaxed);
                 let plunged = self.process_one_node(ctx, i, false);
                 let n = self.worker_nnodes(i);
                 r.nodes.fetch_sub(n - nodes, Relaxed);
@@ -356,6 +391,9 @@ impl MipData {
                     checked = n;
                 }
             }
+        }
+        if stats {
+            tick(st::TASKS, t0);
         }
         // SAFETY: each task writes its own worker's vote
         unsafe { *ctx.restarts.add(i as usize) = vote };
@@ -392,7 +430,8 @@ impl MipData {
         let (node, theirs) = {
             let mut sh = r.shared.lock().unwrap();
             self.share_solution(&mut sh, i);
-            let theirs: Vec<DomChg> = sh.changes[seen.0..].iter().filter(|c| c.0 != i).map(|c| c.1).collect();
+            let none = self.opts.mip_parallel_share == 0;
+            let theirs: Vec<DomChg> = sh.changes[seen.0..].iter().filter(|c| c.0 != i && !none).map(|c| c.1).collect();
             sh.changes.extend(gd.stack()[seen.1..].iter().map(|&c| (i, c)));
             seen.0 = sh.changes.len();
             let better = sh.nodes.front().is_some_and(|(n, best_bound)| *best_bound || n.hybrid_estimate() <= own);
@@ -423,8 +462,16 @@ impl MipData {
     fn process_one_node(&self, ctx: &ProcessCtx, i: i64, first: bool) -> bool {
         let parallel = self.parallel();
         let mut nodes_explored: i64 = -self.worker_nnodes(i);
+        let stats = !self.submip;
+        let mut t0 = Instant::now();
+        let mut lap = |k: usize| {
+            if stats {
+                t0 = tick(k, t0);
+            }
+        };
         if !ctx.skip_separation {
             self.d(op::EVALUATE_NODE, i, 0.0);
+            lap(st::EVAL);
             if self.d(op::PRUNE_NODE, i, 0.0) != 0.0 {
                 return false;
             }
@@ -436,7 +483,9 @@ impl MipData {
             } else if self.d(op::SEARCH_CHECK_LOCAL_LIMITS, i, 0.0) != 0.0 {
                 return false;
             }
-            if self.d(op::SEPARATE_AND_STORE_BASIS, i, 0.0) != 0.0 {
+            let stop = self.d(op::SEPARATE_AND_STORE_BASIS, i, 0.0) != 0.0;
+            lap(st::SEPA);
+            if stop {
                 return false;
             }
         }
@@ -447,12 +496,13 @@ impl MipData {
         self.d(op::WORKER_SET_ITERATION_LIMIT, i, iterlimit as f64);
         let mut consider_heuristics = first;
         loop {
-            if consider_heuristics
+            let stop = consider_heuristics
                 && (ctx.skip_separation || ctx.node_lim == IINF)
                 && self.d(op::ALLOW_HEURISTICS, i, 0.0) != 0.0
                 && self.more_heuristics_allowed()
-                && self.run_heuristics(i)
-            {
+                && self.run_heuristics(i);
+            lap(st::HEUR);
+            if stop {
                 break;
             }
             consider_heuristics = false;
@@ -460,8 +510,12 @@ impl MipData {
                 break;
             }
             let stop = self.d(op::DIVE, i, ctx.node_lim as f64) != 0.0;
+            lap(st::DIVE);
             if let Some(r) = &ctx.round {
-                self.share(r, i);
+                if self.opts.mip_parallel_share != 0 {
+                    self.share(r, i);
+                    lap(st::SHARE);
+                }
             }
             if stop {
                 break;
@@ -475,7 +529,9 @@ impl MipData {
             if !parallel {
                 nodes_explored += self.worker_nnodes(i);
             }
-            if self.d(op::BACKTRACK_PLUNGE, i, 0.0) != 0.0 {
+            let stop = self.d(op::BACKTRACK_PLUNGE, i, 0.0) != 0.0;
+            lap(st::BACKTRACK);
+            if stop {
                 break;
             }
             if !parallel {
@@ -801,7 +857,7 @@ unsafe fn search(m: *mut MipData) {
                     waiting: AtomicI32::new(search_indices.len() as i32),
                     first: AtomicI32::new(search_indices.len() as i32),
                     stop: AtomicBool::new(false),
-                    nodes: AtomicI64::new(if further { (sc.num_nodes - sc.num_nodes_before_run) / 8 } else { 0 }),
+                    nodes: AtomicI64::new(if further { (sc.num_nodes - sc.num_nodes_before_run) / md.opts.mip_parallel_rounds as i64 } else { 0 }),
                     shared: Mutex::new(Shared {
                         nodes: (0..n).map(|k| (q.pop_node(k % 10 == 9), k % 10 == 9)).collect(),
                         taken: 0,
@@ -824,7 +880,12 @@ unsafe fn search(m: *mut MipData) {
                 run: &run,
                 round,
             };
+            let t0 = Instant::now();
             glue::run_process_nodes(md, &search_indices, &ctx as *const ProcessCtx as *const std::ffi::c_void);
+            if !md.submip {
+                tick(if search_indices.len() > 1 { st::ROUNDS_WALL } else { st::ONE_WORKER_WALL }, t0);
+                STATS[st::N_ROUNDS].fetch_add((search_indices.len() > 1) as i64, Relaxed);
+            }
             if let Some(r) = ctx.round {
                 // the nodes not taken go back
                 let mut sh = r.shared.into_inner().unwrap();

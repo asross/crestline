@@ -266,6 +266,18 @@ impl Profiling {
         }
         const SUB_MIP: usize = TO_SUB_SOLVER - 1;
         let num_thread = self.num_thread().min(self.record.len());
+        if self.mip {
+            for (k, x) in crate::mip::driver::STATS.iter().enumerate() {
+                let x = x.load(std::sync::atomic::Ordering::Relaxed);
+                let x = if (9..=11).contains(&k) || k == 13 { x } else { x / 1_000_000 };
+                log_user!(log, Info, "s%d iterations : %d\n", k as i32, x.min(i32::MAX as i64) as i32);
+            }
+            for (t, r) in self.record.iter().enumerate() {
+                for (i, &k) in MIP_CLOCKS.iter().enumerate().filter(|&(_, &k)| r.run_time[k] >= 0.0005) {
+                    log_user!(log, Info, "t%dc%d iterations : %d\n", t as i32, i as i32, (1e3 * r.run_time[k]).round() as i32);
+                }
+            }
+        }
         let (mut mip_time, mut max_submip_time) = (0.0f64, 0.0f64);
         for t in 0..num_thread {
             mip_time = mip_time.max(self.record[t].run_time[SUB_SOLVER_MIP]);
