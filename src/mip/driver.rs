@@ -8,7 +8,9 @@
 //! are spawned by the C++ (HighsMipSolver::runTask) and run
 //! [`process_node`] here.
 
+use super::domain::DomChg;
 use super::glue::{self, MipData};
+use super::host::tables::PscostS;
 use super::mip_data::{op as mop, src, status};
 use super::nodequeue::OpenNode;
 use super::root::op as rop;
@@ -126,6 +128,13 @@ pub mod op {
     /// the end of cleanupSolve in C++: the solver's result fields from the
     /// values given in the CleanupResult, the report, the timer
     pub const CLEANUP_END: i32 = 256;
+    /// worker i, whose open nodes are in its queue, takes over changes of
+    /// global bounds (a Vec<DomChg>); returns 1 if none is left feasible
+    pub const TAKE_BOUNDS: i32 = 293;
+    /// worker i's pseudocosts with those of a round (a PscostS), both ways
+    pub const SHARE_PSEUDOCOSTS: i32 = 294;
+    /// the solver's pseudocosts to those of a round (x = 0), or back
+    pub const ROUND_PSEUDOCOSTS: i32 = 295;
     /// worker i's open nodes to its queue; returns the best estimate there
     pub const OPEN_NODES_TO_QUEUE: i32 = 297;
     /// installs the given node on worker i, or without one the best of its
@@ -188,8 +197,9 @@ pub struct ProcessCtx {
     pub round: Option<Round>,
 }
 
-/// A round of the parallel search: a worker that is done with its node goes
-/// on with others until every worker is done with its first one
+/// A round of the parallel search: the workers share what they learn, and one
+/// that is done with its node goes on with others until every worker is done
+/// with its first one
 pub struct Round {
     /// the workers still waiting for a thread
     waiting: AtomicI32,
@@ -197,19 +207,29 @@ pub struct Round {
     first: AtomicI32,
     /// a worker met a limit or an infeasible global domain
     stop: AtomicBool,
-    /// the nodes left to process: what a worker learns reaches the others
+    /// the nodes left to process: conflicts and cuts reach the other workers
     /// only after the round, so rounds are short while the tree is small
     nodes: AtomicI64,
     shared: Mutex<Shared>,
 }
 
 /// The nodes set aside for the round (nothing takes from the solver's queue
-/// while the workers run: they read it), and the best solution's bounds
+/// while the workers run: they read it), and what the workers share
 struct Shared {
     /// by estimate; true: one of the best bound, taken in any case
     nodes: VecDeque<(OpenNode, bool)>,
     taken: usize,
+    /// the best solution's bounds
     bounds: [f64; 3],
+    pseudocosts: PscostS,
+    /// changes of global bounds, and whose they are
+    changes: Vec<(i64, DomChg)>,
+}
+
+impl Shared {
+    fn pseudocosts_p(&mut self) -> *mut std::ffi::c_void {
+        &mut self.pseudocosts as *mut PscostS as *mut std::ffi::c_void
+    }
 }
 
 impl Round {
@@ -316,6 +336,7 @@ impl MipData {
         if let Some(r) = &ctx.round {
             r.first.fetch_sub(1, Relaxed);
             let mut nodes = self.worker_nnodes(i);
+            let mut seen = (0, 0);
             r.nodes.fetch_sub(nodes, Relaxed);
             let mut checked = nodes;
             while !r.over() {
@@ -323,7 +344,7 @@ impl MipData {
                     r.stop.store(true, Relaxed);
                     break;
                 }
-                if !self.next_node(r, i) {
+                if !self.next_node(r, i, &mut seen) {
                     break;
                 }
                 let plunged = self.process_one_node(ctx, i, false);
@@ -340,23 +361,54 @@ impl MipData {
         unsafe { *ctx.restarts.add(i as usize) = vote };
     }
 
-    /// Installs worker i's next node in a round: the one of the best
-    /// estimate among those set aside and its own; false if there is none
-    fn next_node(&self, r: &Round, i: i64) -> bool {
+    /// Worker i's better solution to the others, or theirs to it
+    fn share_solution(&self, sh: &mut Shared, i: i64) {
         let w = super::workers::worker(self, i as i32);
+        let s = w.state();
+        if s.upper_bound < sh.bounds[0] {
+            sh.bounds = [s.upper_bound, s.upper_limit, s.optimality_limit];
+        } else {
+            [s.upper_bound, s.upper_limit, s.optimality_limit] = sh.bounds;
+        }
+    }
+
+    /// Worker i, at a leaf of its plunge, shares its pseudocosts and the
+    /// best solution's bounds: when each learns them for itself, the trees
+    /// grow with the workers
+    fn share(&self, r: &Round, i: i64) {
+        let mut sh = r.shared.lock().unwrap();
+        // SAFETY: the operation on the live solver, under the lock
+        unsafe { (glue::fns().op)(self.mipsolver, op::SHARE_PSEUDOCOSTS, sh.pseudocosts_p(), i, 0.0) };
+        self.share_solution(&mut sh, i);
+    }
+
+    /// Installs worker i's next node in a round: the one of the best
+    /// estimate among those set aside and its own; false if there is none.
+    /// Before that the workers share their changes of global bounds; `seen`:
+    /// how many of the round's, and of its own domain's, worker i has seen
+    fn next_node(&self, r: &Round, i: i64, seen: &mut (usize, usize)) -> bool {
+        let gd = super::workers::worker(self, i as i32).globaldom();
         let own = self.d(op::OPEN_NODES_TO_QUEUE, i, 0.0);
-        let node = {
+        let (node, theirs) = {
             let mut sh = r.shared.lock().unwrap();
-            let s = w.state();
-            if s.upper_bound < sh.bounds[0] {
-                sh.bounds = [s.upper_bound, s.upper_limit, s.optimality_limit];
-            } else {
-                [s.upper_bound, s.upper_limit, s.optimality_limit] = sh.bounds;
-            }
+            self.share_solution(&mut sh, i);
+            let theirs: Vec<DomChg> = sh.changes[seen.0..].iter().filter(|c| c.0 != i).map(|c| c.1).collect();
+            sh.changes.extend(gd.stack()[seen.1..].iter().map(|&c| (i, c)));
+            seen.0 = sh.changes.len();
             let better = sh.nodes.front().is_some_and(|(n, best_bound)| *best_bound || n.hybrid_estimate() <= own);
             sh.taken += better as usize;
-            if better { sh.nodes.pop_front() } else { None }
+            (if better { sh.nodes.pop_front() } else { None }, theirs)
         };
+        // SAFETY: the operation on the live solver; the list outlives it
+        let infeasible = !theirs.is_empty()
+            && unsafe { (glue::fns().op)(self.mipsolver, op::TAKE_BOUNDS, &theirs as *const _ as *mut std::ffi::c_void, i, 0.0) }
+                != 0.0;
+        seen.1 = gd.stack_len();
+        if infeasible {
+            // no node has a better solution: the end of the search
+            r.stop.store(true, Relaxed);
+            return false;
+        }
         if node.is_none() && own == INF {
             return false;
         }
@@ -407,7 +459,11 @@ impl MipData {
             if self.d(op::WORKER_DOMAIN_INFEASIBLE, i, 0.0) != 0.0 {
                 break;
             }
-            if self.d(op::DIVE, i, ctx.node_lim as f64) != 0.0 {
+            let stop = self.d(op::DIVE, i, ctx.node_lim as f64) != 0.0;
+            if let Some(r) = &ctx.round {
+                self.share(r, i);
+            }
+            if stop {
                 break;
             }
             if self.d(op::SEARCH_CHECK_LIMITS, i, 0.0) != 0.0 {
@@ -632,12 +688,12 @@ unsafe fn search(m: *mut MipData) {
         search_indices.reserve(max_num_workers.max(0) as usize);
         let mut worker_restart_votes = vec![(Vote::NoCheck, 0); max_num_workers.max(0) as usize];
         let mut root_node = true; // don't separate the root node again
-        // (limits on nodes and leaves are only exact without further nodes)
         let o = &md.opts;
-        let further_nodes = !o.mip_deterministic
-            && !super::domain::HIGHS_1_15
-            && [o.mip_max_nodes, o.mip_max_leaves, o.mip_max_stall_nodes] == [IINF; 3];
+        let share = !o.mip_deterministic && !super::domain::HIGHS_1_15;
+        // (limits on nodes and leaves are only exact without further nodes)
+        let further_nodes = [o.mip_max_nodes, o.mip_max_leaves, o.mip_max_stall_nodes] == [IINF; 3];
         let mut taken = 0; // the nodes set aside that it took
+        let mut pseudocosts = PscostS::null(); // the rounds'
         let mut node_lim: i32 = if max_num_workers > 1 { 1 } else { IINF }; // for ramp up
         while md.nodequeue().num_active_nodes() != 0 {
             md.sync_concurrent_lns();
@@ -733,19 +789,25 @@ unsafe fn search(m: *mut MipData) {
             }
 
             // set nodes aside for the workers that are done early
-            let round = (further_nodes && node_lim == IINF && search_indices.len() > 1).then(|| {
+            let round = (share && search_indices.len() > 1).then(|| {
+                let further = further_nodes && node_lim == IINF;
                 let q = md.nodequeue();
-                let n = (2 * (taken + search_indices.len())).min(q.num_active_nodes() as usize);
+                let n = if further { 2 * (taken + search_indices.len()) } else { 0 }.min(q.num_active_nodes() as usize);
                 let sc = md.sc();
+                let mut pseudocosts = std::mem::replace(&mut pseudocosts, PscostS::null());
+                let p = &mut pseudocosts as *mut PscostS as *mut std::ffi::c_void;
+                (glue::fns().op)(md.mipsolver, op::ROUND_PSEUDOCOSTS, p, 0, 0.0);
                 Round {
                     waiting: AtomicI32::new(search_indices.len() as i32),
                     first: AtomicI32::new(search_indices.len() as i32),
                     stop: AtomicBool::new(false),
-                    nodes: AtomicI64::new((sc.num_nodes - sc.num_nodes_before_run) / 8),
+                    nodes: AtomicI64::new(if further { (sc.num_nodes - sc.num_nodes_before_run) / 8 } else { 0 }),
                     shared: Mutex::new(Shared {
                         nodes: (0..n).map(|k| (q.pop_node(k % 10 == 9), k % 10 == 9)).collect(),
                         taken: 0,
                         bounds: [sc.upper_bound, sc.upper_limit, sc.optimality_limit],
+                        pseudocosts,
+                        changes: Vec::new(),
                     }),
                 }
             });
@@ -765,8 +827,10 @@ unsafe fn search(m: *mut MipData) {
             glue::run_process_nodes(md, &search_indices, &ctx as *const ProcessCtx as *const std::ffi::c_void);
             if let Some(r) = ctx.round {
                 // the nodes not taken go back
-                let sh = r.shared.into_inner().unwrap();
+                let mut sh = r.shared.into_inner().unwrap();
                 taken = sh.taken;
+                (glue::fns().op)(md.mipsolver, op::ROUND_PSEUDOCOSTS, sh.pseudocosts_p(), 0, 1.0);
+                pseudocosts = sh.pseudocosts;
                 for (n, _) in sh.nodes {
                     let w = md.nodequeue().emplace_node(&n.domchgstack, &n.branchings, n.lower_bound, n.estimate, n.depth);
                     md.sc().pruned_treeweight += w;

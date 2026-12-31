@@ -1262,6 +1262,40 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
             return is_best as i32 as f64;
         }
         231 => return d.worker(i as usize).search().get_current_estimate(),
+        293 => {
+            // SAFETY: the driver's list, alive during the call
+            let chgs = &*(wp as *const Vec<crate::mip::domain::DomChg>);
+            let w = d.worker(i as usize);
+            let (gd, ld) = (w.get_global_domain(), &mut *w.search().localdom);
+            for chg in chgs {
+                let col = chg.column as usize;
+                if (chg.boundtype == crate::mip::domain::LOWER && chg.boundval > gd.col_lower()[col])
+                    || (chg.boundtype == crate::mip::domain::UPPER && chg.boundval < gd.col_upper()[col])
+                {
+                    gd.change_bound(*chg, crate::mip::domain::Reason::UNSPECIFIED);
+                    ld.change_bound(*chg, crate::mip::domain::Reason::UNSPECIFIED);
+                }
+            }
+            return gd.infeasible as i32 as f64;
+        }
+        294 => {
+            // SAFETY: the driver's pseudocosts, under its lock
+            let shared = &*(wp as *const PscostS);
+            let own = d.worker(i as usize).get_pseudocost();
+            shared.flush(own, false);
+            shared.flush(own, true);
+        }
+        295 => {
+            // SAFETY: the driver's pseudocosts, between rounds
+            let shared = &mut *(wp as *mut PscostS);
+            if x != 0.0 {
+                shared.flush(d.get_pseudo_cost(), true);
+            } else if shared.rs.is_null() {
+                shared.set(PscostS::copy(d.get_pseudo_cost()));
+            } else {
+                d.get_pseudo_cost().flush(shared, true);
+            }
+        }
         297 => {
             let w = d.worker(i as usize);
             w.search().open_nodes_to_queue(&mut *w.nodequeue);
