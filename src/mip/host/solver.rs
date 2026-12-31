@@ -303,6 +303,8 @@ impl MipSolver {
         if threads == 1 || !on || self.submip {
             return 1;
         }
+        // more than threads, as their work differs; on mik-250-20-75-4 one
+        // per thread also doubles the tree
         (1.7 * threads as f64).ceil() as i32
     }
 
