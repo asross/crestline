@@ -21,6 +21,7 @@ Still in HiGHS today, worst first. The causes are in
 | Feasibility jump checks no time limit and no interrupt | A solve can overrun its limit before the root LP | reading the code | fixed |
 | The root node is taken from a queue that a solution from a user callback may just have emptied | Out-of-bounds read | reading the code; Crestline's own LNS threads met it | fixed |
 | A new clique edge never prunes a node: `HighsCliqueTable::addClique` looks up both ends of a range with the same key | Lost pruning, no wrong answer | reading the code | fixed |
+| The interior point run for a basis after an LP of a MIP met its iteration limit (`HighsLpRelaxation::run`) gets no time limit | A solve can overrun its limit | `neos-2746589-doon`, four threads: 72 s for a limit of 45 s, in presolve's search for dependent equations | fixed |
 | A cut that ages out leaves its hash entry behind (`HighsCutPool::performAging`) | A new cut can be rejected as a duplicate; the map grows | reading the code | fixed |
 
 Found by us, but HiGHS has fixed or hidden it since 1.15.1:
