@@ -210,6 +210,8 @@ pub struct Round {
     /// the nodes left to process: what a worker learns reaches the others
     /// only after the round, so rounds are short while the tree is small
     nodes: AtomicI64,
+    /// (experiment) the nodes it takes at least, whatever first says
+    at_least: AtomicI64,
     shared: Mutex<Shared>,
 }
 
@@ -226,7 +228,7 @@ impl Round {
     fn over(&self) -> bool {
         self.stop.load(Relaxed)
             || self.waiting.load(Relaxed) > 0
-            || self.first.load(Relaxed) == 0
+            || (self.first.load(Relaxed) == 0 && self.at_least.load(Relaxed) <= 0)
             || self.nodes.load(Relaxed) <= 0
     }
 }
@@ -336,6 +338,7 @@ impl MipData {
             r.first.fetch_sub(1, Relaxed);
             let mut nodes = self.worker_nnodes(i);
             r.nodes.fetch_sub(nodes, Relaxed);
+            r.at_least.fetch_sub(nodes, Relaxed);
             let mut checked = nodes;
             while !r.over() {
                 if self.d(op::WORKER_DOMAIN_INFEASIBLE, i, 0.0) != 0.0 || self.d(op::SEARCH_CHECK_LIMITS, i, 0.0) != 0.0 {
@@ -349,6 +352,7 @@ impl MipData {
                 count();
                 let n = self.worker_nnodes(i);
                 r.nodes.fetch_sub(n - nodes, Relaxed);
+                r.at_least.fetch_sub(n - nodes, Relaxed);
                 nodes = n;
                 if n >= checked + 100 {
                     check(plunged);
@@ -800,6 +804,7 @@ unsafe fn search(m: *mut MipData) {
                     waiting: AtomicI32::new(search_indices.len() as i32),
                     first: AtomicI32::new(search_indices.len() as i32),
                     stop: AtomicBool::new(false),
+                    at_least: AtomicI64::new(if md.opts.mip_parallel_tail & 4 != 0 { (sc.num_nodes - sc.num_nodes_before_run) / 32 } else { 0 }),
                     nodes: AtomicI64::new((sc.num_nodes - sc.num_nodes_before_run) / md.opts.mip_parallel_rounds.max(1) as i64),
                     shared: Mutex::new(Shared {
                         nodes: (0..n).map(|k| (q.pop_node(k % 10 == 9), k % 10 == 9)).collect(),
