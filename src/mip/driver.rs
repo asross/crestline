@@ -395,8 +395,10 @@ impl MipData {
         self.d(op::WORKER_SET_ITERATION_LIMIT, i, iterlimit as f64);
         let mut consider_heuristics = first;
         loop {
+            // (HiGHS runs none before the parallel search is at full speed,
+            // after up to 1,000 nodes: small trees grew for want of a good
+            // solution. With one worker it always is.)
             if consider_heuristics
-                && (ctx.skip_separation || ctx.node_lim == IINF)
                 && self.d(op::ALLOW_HEURISTICS, i, 0.0) != 0.0
                 && self.more_heuristics_allowed()
                 && self.run_heuristics(i)
