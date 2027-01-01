@@ -118,7 +118,8 @@ pub struct CutGeneration {
     initial_scale: f64,
 
     integerinds: Vec<usize>,
-    /// (val, solval, upper) of integerinds, packed for cmir_efficacy
+    /// (val, solval, flipped_solval) of integerinds, packed for
+    /// cmir_efficacy
     intdata: Vec<[f64; 3]>,
     deltas: Vec<f64>,
 
@@ -552,8 +553,8 @@ impl CutGeneration {
         true
     }
 
-    /// The efficacy of the MIR cut for delta; None if f0 or the scale is out
-    /// of range
+    /// isCutBetter's efficacy of the MIR cut for delta; None if there is no
+    /// cut: f0 or the scale out of range, or only zero coefficients
     #[inline]
     fn cmir_efficacy(&self, delta: f64, contcontribution: f64, contsqrnorm: f64) -> Option<f64> {
         const MAX_CMIR_SCALE: f64 = 1e6;
@@ -572,19 +573,19 @@ impl CutGeneration {
         let mut sqrnorm = contscale * contscale * contsqrnorm;
         let mut viol = contscale.mul_add_c(contcontribution, -downrhs);
         let feastol = self.feastol;
-        for &[v, s, u] in &self.intdata {
+        for &[v, s, f] in &self.intdata {
             let scalaj = v * scale;
             let downaj = fast_floor(scalaj + K_HIGHS_TINY);
             let fj = scalaj - downaj;
             let aj = downaj + 0.0f64.max_cpp(fj - f0) * oneoveroneminusf0;
             // updateViolationAndNorm
             viol = aj.mul_add_c(s, viol);
-            if (aj > 0.0 && s <= feastol) || (aj < 0.0 && s >= u - feastol) {
+            if (aj > 0.0 && s <= feastol) || (aj < 0.0 && f <= feastol) {
                 continue;
             }
             sqrnorm = aj.mul_add_c(aj, sqrnorm);
         }
-        Some(viol / sqrnorm.sqrt())
+        (sqrnorm != 0.0).then(|| viol / sqrnorm.sqrt())
     }
 
     fn cmir_cut_generation_heuristic(&mut self, min_efficacy: f64, only_initial_cmir_scale: bool) -> bool {
@@ -618,7 +619,7 @@ impl CutGeneration {
             } else {
                 // updateViolationAndNorm
                 contcontribution = v.val.mul_add_c(v.solval, contcontribution);
-                if (v.val > 0.0 && v.solval <= feastol) || (v.val < 0.0 && v.solval >= v.upper - feastol) {
+                if (v.val > 0.0 && v.solval <= feastol) || (v.val < 0.0 && v.flipped_solval <= feastol) {
                     continue;
                 }
                 contsqrnorm = v.val.mul_add_c(v.val, contsqrnorm);
@@ -653,7 +654,7 @@ impl CutGeneration {
         let mut bestdelta = -1.0;
         let mut bestefficacy = min_efficacy;
 
-        let packed = |v: &Var| [v.val, v.solval, v.upper];
+        let packed = |v: &Var| [v.val, v.solval, v.flipped_solval];
         self.intdata.clear();
         self.intdata.extend(self.integerinds.iter().map(|&j| packed(&self.cut.vars[j])));
         for &delta in &self.deltas {
@@ -701,10 +702,10 @@ impl CutGeneration {
 
         let scale = 1.0 / CDouble::from(bestdelta);
         let scalrhs = self.cut.rhs * scale;
-        let downrhs = scalrhs.to_f64().floor();
+        let downrhs = scalrhs.floor();
         let f0 = scalrhs - downrhs;
         let oneoveroneminusf0 = 1.0 / (1.0 - f0);
-        self.cut.rhs = CDouble::from(downrhs * bestdelta);
+        self.cut.rhs = downrhs * bestdelta;
         self.integral_support = true;
         for v in &mut self.cut.vars {
             if v.val == 0.0 {
@@ -718,14 +719,16 @@ impl CutGeneration {
                     self.integral_support = false;
                 }
             } else {
-                let scalaj = scale * v.val;
-                let downaj = (scalaj + K_HIGHS_TINY).to_f64().floor();
-                let fj = scalaj - downaj;
-                let mut aj = CDouble::from(downaj);
-                if fj > f0 {
-                    aj += (fj - f0) * oneoveroneminusf0;
+                // computeIntegralCoef
+                let scalaj = v.val * scale;
+                let downaj = (scalaj + K_HIGHS_TINY).floor();
+                let mut above = scalaj - downaj - f0;
+                // (HighsCDouble's max takes the second of two equal values,
+                // here the one that cancels only in its parts' sum)
+                if above < 0.0 {
+                    above = CDouble::from(0.0);
                 }
-                v.val = (aj * bestdelta).to_f64();
+                v.val = ((downaj + above * oneoveroneminusf0) * bestdelta).to_f64();
             }
         }
         true
