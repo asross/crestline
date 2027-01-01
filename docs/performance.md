@@ -1814,7 +1814,10 @@ over the 27 others. The largest differences:
 | supportcase42 | 0 | 0.6 s | 8.6 s |
 
 After 120 s on one thread irish-electricity is 1.2% from the optimum, not
-45%.
+45%. The 60 models of the MIPLIB benchmark set that change, 300 s, against
+the rule by size alone: four threads (arm64) 20 to 24 solved, time 0.918
+[0.841, 0.997]; one thread (x86-64) 22 to 22, 0.964 [0.898, 1.031] (runs
+53128137554 and 53128134777).
 
 ## Memory: the propagation scratch (2026-11-06)
 
