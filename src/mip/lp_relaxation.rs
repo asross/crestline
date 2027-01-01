@@ -1185,6 +1185,15 @@ impl LpRelax {
                 }
                 upper += product(weight, lp.row_lower[ru]);
             }
+            if super::dbgsol::active(lp.v.num_col as usize) {
+                let x = super::dbgsol::X.read().unwrap();
+                let (inds, vals) = m.row(row);
+                let mut act = CDouble::from(0.0);
+                for (&j, &v) in inds.iter().zip(vals) { act += CDouble::from(v) * x[j as usize]; }
+                let viol = if weight > 0.0 { (act - lp.row_upper[ru]).to_f64() } else { (CDouble::from(lp.row_lower[ru]) - act).to_f64() };
+                let mx = vals.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+                if viol > 1e-9 { DBGROWS.with(|d| d.borrow_mut().push(format!("row {ru} origin {} pool {} index {} weight {weight:e} violation at x {viol:e} (weighted {:e}) sides [{}, {}] entries {} max coefficient {mx}", row.origin, row.cutpoolindex, row.index, viol * weight.abs(), lp.row_lower[ru], lp.row_upper[ru], inds.len()))); }
+            }
             let (inds, vals) = m.row(row);
             for (&j, &v) in inds.iter().zip(vals) {
                 self.row_ap.add(j, product(weight, v));
@@ -1226,6 +1235,15 @@ impl LpRelax {
             self.sh.has_proof = false;
             self.sync();
             return;
+        }
+        if super::dbgsol::active(lp.v.num_col as usize) {
+            let x = super::dbgsol::X.read().unwrap();
+            let act: f64 = self.proof_inds.iter().zip(&self.proof_vals).map(|(&j, &v)| v * x[j as usize]).sum();
+            let rows = DBGROWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+            if act > upper.to_f64() + 1e-6 || self.proof_inds.len() <= 3 {
+                let line = format!("BEFORE tighten: activity at x {act:?} rhs {:?} entries {:?}\n   rows violated at x: {rows:#?}", upper.to_f64(), self.proof_inds.iter().zip(&self.proof_vals).take(12).collect::<Vec<_>>());
+                DBGPROOF.with(|d| *d.borrow_mut() = line);
+            } else { DBGPROOF.with(|d| d.borrow_mut().clear()); }
         }
         let mut rhs = upper.to_f64();
         drop(lb);
@@ -1731,3 +1749,5 @@ mod proof_tests {
         assert_eq!(proof_bound(1.0, -INF, 0.0), None);
     }
 }
+
+thread_local! { pub static DBGROWS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; pub static DBGPROOF: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }

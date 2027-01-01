@@ -1573,6 +1573,9 @@ impl<'a> Dom<'a> {
     }
 
     pub(crate) fn set_infeasible(&mut self, kind: i32, index: i32) {
+        if super::dbgsol::active(unsafe { self.col_lower.get() }.len()) && super::dbgsol::inside(unsafe { self.col_lower.get() }, unsafe { self.col_upper.get() }) {
+            super::dbgsol::alarm(format!("set_infeasible with x inside: kind {kind} index {index} cutoff {}", self.upper_limit));
+        }
         *self.infeasible = true;
         *self.infeasible_pos = self.domchgstack.len() as i32;
         *self.infeasible_reason = Reason { kind, index };
@@ -1976,6 +1979,7 @@ impl<'a> Dom<'a> {
     /// the column and value of such a fixing, if any
     pub fn change_bound_no_implications(&mut self, mut chg: DomChg, reason: Reason) -> Option<(i32, i32)> {
         let col = chg.column as usize;
+        super::dbgsol::change(unsafe { self.col_lower.get() }, unsafe { self.col_upper.get() }, col, chg.boundval, chg.boundtype == UPPER, reason.kind, reason.index, self.upper_limit);
         let prev_pos;
         let stacksize = self.domchgstack.len() as i32;
         let integral = !self.is_continuous(col);
@@ -2573,6 +2577,7 @@ impl Ctx {
     /// setDomainChangeStack (branching = None) / setDomainChangeStack with
     /// branching positions
     pub fn set_domain_change_stack(&mut self, stack: &[DomChg], branching: Option<&[i32]>, symmetry: bool) {
+        let _free = super::dbgsol::Free::new();
         {
             let mut d = self.dom();
             *d.infeasible = false;

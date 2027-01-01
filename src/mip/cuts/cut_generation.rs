@@ -1540,3 +1540,6 @@ mod tests {
         assert!(better > 1000);
     }
 }
+
+
+thread_local! { pub static DBGCUT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }

@@ -1085,6 +1085,7 @@ impl MipData {
         print_display_line: bool,
         is_user_solution: bool,
     ) -> bool {
+        if super::dbgsol::found(if super::dbgsol::SUB.with(|s| s.get()) == 0 { solobj } else { f64::INFINITY }, solution_source) { return false; }
         let execute_mip_solution_callback =
             !is_user_solution && !self.submip && self.callback_active(super::setup::cb::MIP_SOLUTION);
         let possibly_store_as_new_incumbent = solobj < self.sc().upper_bound;

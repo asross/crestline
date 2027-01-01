@@ -238,6 +238,7 @@ impl CutPoolS {
         extract_cliques: bool,
         is_conflict: bool,
     ) -> i32 {
+        crate::mip::dbgsol::row(ms.num_col() as usize, index, value, rhs, if is_conflict { "conflict cut" } else { "cut" });
         let global = ms.d().get_cut_pool();
         let is_global = std::ptr::eq(self, global);
         let model = ModelSize { num_nonzero: ms.num_nonzero(), num_row: ms.num_row() };
