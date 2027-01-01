@@ -2061,6 +2061,32 @@ nodes instead of an eighth (1.000, 0.986, 0.999). Shared pools that age by
 the nodes of a round, not by rounds: up to twice the nodes per second on
 tiny models, larger trees on others.
 
+## Heuristics' sub-MIPs beside the search (2027-01-01)
+
+In the parallel search a worker may run RENS or RINS at its first node of a
+round. Their sub-MIP can take seconds, in which the round cannot end: the
+other workers go on with further nodes for a while, then they wait. At the
+root everything waits, for the reduced cost heuristic's sub-MIP and then for
+RENS's: 10% of the time on average at four threads.
+
+Now such a sub-MIP gets a thread of its own, with copies of the LP and the
+pseudocosts, and the worker goes on with the tree. At most a quarter of the
+threads (but one) do this at a time, and the search uses the others. The
+result is taken before the next round. At the root the sub-MIP of the
+reduced cost heuristic runs beside RENS. At the end of the solve and at a
+restart the sub-MIPs still running are stopped, also in their presolve and
+their LPs (`src/mip/host/background.rs`).
+
+300 s on four threads (arm64), against the search without it:
+
+| | solved | time |
+|---|---|---|
+| the 240 models of the MIPLIB 2017 benchmark (run 53104244349) | 115 to 119 | 0.982 [0.963, 1.001] |
+| 186 models of the collection that no change was tuned on (run 53111855184) | 127 to 130 | 0.987 [0.967, 1.008] |
+
+(On the benchmark models the other side also ran heuristics while the search
+was still ramping up, which made no difference of its own: 0.998.)
+
 ## The search for the best MIR cut in lanes (2027-01-01)
 
 For every row, `cmir_cut_generation_heuristic` computes the efficacy of the
