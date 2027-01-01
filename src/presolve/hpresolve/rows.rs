@@ -131,7 +131,7 @@ impl Presolve<'_> {
         if is_integral && !HIGHS_1_15 {
             // (a side's rounding error, divided by a tiny coefficient)
             let size = self.side_size(r, if self.row_upper[r] == INF { self.row_lower[r] } else { self.row_upper[r] });
-            bound_tol = bound_tol.max(ROUNDING * size / val.abs());
+            bound_tol = bound_tol.max(rounding_error(size) / val.abs());
         }
         let mut lower_tightened = new_col_lower > self.col_lower[c] + bound_tol;
         let mut upper_tightened = new_col_upper < self.col_upper[c] - bound_tol;

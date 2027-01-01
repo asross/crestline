@@ -917,6 +917,19 @@ pub(crate) const HIGHS_1_15: bool = cfg!(feature = "highs_dual_proofs");
 /// model's own are often written with 15 digits
 pub(crate) const ROUNDING: f64 = 1e-14;
 
+/// How far off a row with terms of this size (rounded_size) can be. A row
+/// also carries the errors of larger numbers that are gone from it, from
+/// presolve's substitutions or from making a cut, so at least 1e-9. On
+/// neos-4805882-barwon a side was 3.6e-13 off, and a coefficient of 2.9e-8
+/// turned that into x >= 1.2e-5, rounded up to 1.
+pub(crate) fn rounding_error(size: f64) -> f64 {
+    if size > 0.0 {
+        (ROUNDING * size).max(1e-9)
+    } else {
+        0.0
+    }
+}
+
 /// The size of the term a * b, for ROUNDING: 0 if both are integers, which
 /// are exact
 pub(crate) fn rounded_size(a: f64, b: f64) -> f64 {
@@ -1194,6 +1207,16 @@ impl<'a> Bounds<'a> {
         (n, cap)
     }
 
+    /// The rounding error of the row's side and minimal (lower: maximal)
+    /// activity
+    pub(crate) fn row_error(&self, index: &[i32], value: &[f64], rhs: f64, lower: bool) -> f64 {
+        let terms = index.iter().zip(value).map(|(&j, &a)| {
+            let bounds = if (a > 0.0) == lower { &self.col_upper } else { &self.col_lower };
+            rounded_size(a, bounds[j as usize])
+        });
+        rounding_error(terms.fold(rounded_size(1.0, rhs), |size, term| size + term))
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn propagate_row_impl<const CAP: bool>(
@@ -1215,8 +1238,8 @@ impl<'a> Bounds<'a> {
         }
         let feastol = self.feastol;
         let mut numchgs = 0;
-        // the sum of the terms' sizes (< 0: not computed yet)
-        let mut size = -1.0;
+        // the row's rounding error (< 0: not computed yet)
+        let mut error = -1.0;
         let act = activity.to_f64();
         let inf = if lower { INF } else { -INF };
         for (&c, &val) in index.iter().zip(value) {
@@ -1283,14 +1306,10 @@ impl<'a> Bounds<'a> {
             // be more than feastol: x <= 0.99998 for an x of 1, rounded down
             // to 0, made feasible models infeasible (as it does in HiGHS)
             if accept && !HIGHS_1_15 && !self.is_continuous(col) {
-                if size < 0.0 {
-                    size = rounded_size(1.0, rhs);
-                    for (&j, &a) in index.iter().zip(value) {
-                        let bounds = if (a > 0.0) == lower { &self.col_upper } else { &self.col_lower };
-                        size += rounded_size(a, bounds[j as usize]);
-                    }
+                if error < 0.0 {
+                    error = self.row_error(index, value, rhs, lower);
                 }
-                let rounding = ROUNDING * size / val.abs();
+                let rounding = error / val.abs();
                 if rounding > feastol {
                     (bound, accept) = adjusted(rounding);
                 }
@@ -3305,6 +3324,33 @@ mod tests {
         assert_eq!(b.propagate_row(&index, &value, 4.0, act, ninf, false, &mut chg), 2);
         assert_eq!(chg[0], DomChg { boundval: 4.0, column: 0, boundtype: UPPER });
         assert_eq!(chg[1], DomChg { boundval: 2.0, column: 1, boundtype: UPPER });
+    }
+
+    /// Part of a cut of neos-4805882-barwon that came through presolve:
+    /// with x0 = x1 = 1 its side, 3.6e-13 off, asks for x2 >= 1.2e-5
+    #[test]
+    fn a_tiny_coefficient_does_not_blow_up_a_rounding_error() {
+        let (index, value) = ([0, 1, 2], [-3.999999999999616, -1.999999999999808, -2.850765534745392e-8]);
+        let rhs = -5.99999999999978;
+        let b = Bounds {
+            feastol: 1e-6,
+            epsilon: 1e-9,
+            col_lower: &[1.0, 1.0, 0.0],
+            col_upper: &[1.0, 1.0, 1.0],
+            integrality: &[1, 1, 1],
+            col_lower_pos: &[-1, -1, -1],
+            col_upper_pos: &[-1, -1, -1],
+            prevboundval: &[],
+            infeasible: false,
+            infeasible_pos: 0,
+        };
+        let (ninf, act) = b.compute_activity(&index, &value, false);
+        let mut chg = [DomChg::default(); 3];
+        let n = b.propagate_row(&index, &value, rhs, act, ninf, false, &mut chg);
+        assert_eq!(n, if HIGHS_1_15 { 1 } else { 0 });
+        // a side off by more than any rounding still counts
+        assert_eq!(b.propagate_row(&index, &value, rhs - 1e-8, act, ninf, false, &mut chg), 1);
+        assert_eq!(chg[0], DomChg { boundval: 1.0, column: 2, boundtype: LOWER });
     }
 
     #[test]
