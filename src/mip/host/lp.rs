@@ -110,7 +110,10 @@ impl LpS {
         s.set_option("simplex_keep_random_vectors", OptValue::Bool(true));
         s.set_option("full_lp_kkt_check", OptValue::Bool(false));
         // Crestline: the LPs of a MIP of at least 10000 rows (as given,
-        // before presolve) are solved unscaled (mip_lp_scaling). Equilibration scales rows and columns
+        // before presolve) are solved unscaled (mip_lp_scaling) if the
+        // largest entries of its rows and of its columns are alike. Where
+        // they differ, scaling evens them out and pays (unit commitment
+        // models of MIPLIB). Else equilibration scales rows and columns
         // with many tiny coefficients (some models of the private suite) up to where
         // the tiny entries make bases near singular (pivot rows of 1e16,
         // CHUZC passes by the thousand, 900 "possibly dual unbounded"
@@ -118,7 +121,7 @@ impl LpS {
         // models are faster unscaled too. Below 10000 rows
         // (neos-957323, neos-960392) scaling pays more often
         // (docs/performance.md)
-        if !o.mip_lp_scaling && ms.num_row() >= 10000 {
+        if !o.mip_lp_scaling && ms.num_row() >= 10000 && ms.model().a.balanced() {
             s.set_option("simplex_scale_strategy", OptValue::Int(0));
         }
         if o.mip_lp_refactor_clock {
