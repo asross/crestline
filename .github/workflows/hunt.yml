@@ -1,9 +1,9 @@
 # Temporary: looks for steps of the solver that exclude a known optimal
 # solution (hunt/tasks.txt), on a branch with the tracer
-name: hunt
+name: hunt-fix
 on:
   push:
-    branches: [trace-hunt]
+    branches: [trace-hunt-fix]
 jobs:
   hunt:
     strategy:

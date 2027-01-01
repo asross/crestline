@@ -986,7 +986,12 @@ impl CutGeneration {
                     }
                 }
                 let before = self.rhs;
-                self.rhs = (self.rhs + feastol).floor();
+                // (the side can be off by about 1e-9 times the largest
+                // coefficient, and the scale multiplies that. With feastol
+                // alone a cut of traininstance6 became x + y >= 52, where
+                // the optimum has 51)
+                let error = if HIGHS_1_15 { 0.0 } else { 1e-9 * intscale.max_cpp(max_abs_value) };
+                self.rhs = (self.rhs + feastol.max_cpp(error)).floor();
                 {
                     let x = crate::mip::dbgsol::X.read().unwrap();
                     if crate::mip::dbgsol::SUB.with(|s| s.get()) == 0 && !x.is_empty() && self.inds[..self.rowlen].iter().all(|&j| (j as usize) < x.len()) {
@@ -1527,6 +1532,49 @@ impl CutGeneration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two integer columns between 0 and 100
+    struct TwoIntegers;
+
+    impl CutEnv for TwoIntegers {
+        fn is_integral(&self, _: usize) -> bool {
+            true
+        }
+        fn glb(&self, _: usize) -> f64 {
+            0.0
+        }
+        fn gub(&self, _: usize) -> f64 {
+            100.0
+        }
+        fn sol(&self, _: usize) -> f64 {
+            0.0
+        }
+        fn num_lp_cols(&self) -> usize {
+            2
+        }
+        fn add_cut(&mut self, _: &mut [i32], _: &mut [f64], _: f64, _: bool, _: bool) -> i32 {
+            0
+        }
+        fn num_nodes_down(&self, _: i32) -> i64 {
+            0
+        }
+        fn num_nodes_up(&self, _: i32) -> i64 {
+            0
+        }
+    }
+
+    /// x + y >= 51 in units of 2^-19, its side 1e-10 off: made integral it
+    /// must not ask for 52
+    #[test]
+    fn an_integral_side_allows_for_the_error_times_the_scale() {
+        let unit = (-19f64).exp2();
+        let mut g = CutGeneration::new(0, 1e-6, 1e-9);
+        (g.inds, g.vals, g.rowlen) = (vec![0, 1], vec![-unit, -unit], 2);
+        g.rhs = (-51.0 * unit - 1e-10).into();
+        assert!(g.postprocess_cut(&TwoIntegers));
+        assert_eq!(g.vals, [-1.0, -1.0]);
+        assert_eq!(g.rhs.to_f64(), if HIGHS_1_15 { -52.0 } else { -51.0 });
+    }
 
     /// The efficacy of the MIR cut, summed over all variables one by one
     fn efficacy(g: &CutGeneration, delta: f64, cont: f64, contsqr: f64) -> Option<f64> {
