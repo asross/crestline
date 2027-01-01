@@ -698,15 +698,15 @@ impl CutPool {
     /// `cutset` (pairs of cut and pool index) or to each other. Returns the
     /// selected cuts with their pools' indices, None if no cut is violated.
     ///
-    /// `shared`: the pool that all workers share, for a worker with one of
-    /// its own. Their cuts compete with each other. (HiGHS selects from the
-    /// worker's pool first. New cuts then kept better ones of the root out
-    /// of the LP, and trees grew up to sevenfold with a second worker.)
+    /// `shared`: the pool that all workers share and its cuts in this LP,
+    /// for a worker with a pool of its own. The cuts of both compete with
+    /// each other. (HiGHS selects from the worker's pool first: new cuts
+    /// can keep better ones of the root out of the LP.)
     ///
     /// # Safety
     /// `p` live; `pools` the live pools (`pools[self.index] == p`), `shared`
-    /// one of them or null; other threads may separate with the same
-    /// `shared` at the same time; no borrows held
+    /// one of them; other threads may separate with the same `shared` at
+    /// the same time; no borrows held
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn separate(
         p: *mut CutPool,
@@ -716,7 +716,7 @@ impl CutPool {
         cutset: &[(i32, i32)],
         feastol: f64,
         pools: &[*const CutPool],
-        shared: *const CutPool,
+        shared: Option<(*const CutPool, &[i32])>,
     ) -> Option<Vec<(i32, i32)>> {
         let nrows = (*p).matrix.num_rows();
         let me = (*p).index;
@@ -775,10 +775,13 @@ impl CutPool {
             efficacious.push((s.score(i, viol, sol, col_lower, col_upper, feastol), i, me));
         }
         debug_assert!((*p).prop_rows.len() as i32 == (*p).num_prop_rows);
-        if !shared.is_null() {
+        if let Some((shared, in_lp)) = shared {
             let s = &*shared;
+            // an age of -1 only says that the cut is in the LP of some worker
+            let mut skip: Vec<bool> = s.rhs.iter().map(|&rhs| rhs == INF).collect();
+            in_lp.iter().for_each(|&i| skip[i as usize] = true);
             for i in 0..s.matrix.num_rows() {
-                if s.ages[i as usize] < 0 {
+                if skip[i as usize] {
                     continue;
                 }
                 let viol = s.violation(i, sol);
@@ -1128,20 +1131,26 @@ mod tests {
             };
             assert_eq!((add(s, 1.0, 1.0), add(p, 1.001, 1.9)), (0, 0));
             let pools = [s as *const CutPool, p];
-            let separate = |x: [f64; 2]| CutPool::separate(p, &x, &[0.0; 2], &[1.0; 2], &[], 1e-6, &pools, s);
+            let separate =
+                |x: [f64; 2], in_lp: &[i32]| CutPool::separate(p, &x, &[0.0; 2], &[1.0; 2], &[], 1e-6, &pools, Some((s, in_lp)));
             // six rounds in which nothing is violated would end its life
             for _ in 0..5 {
                 CutPool::perform_aging(s);
             }
-            assert_eq!(separate([1.0, 1.0]), Some(vec![(0, 0)]));
+            assert_eq!(separate([1.0, 1.0], &[]), Some(vec![(0, 0)]));
             // chosen, it is in an LP; the worker's own is still there
             assert_eq!((&(*s).num_lps)[0].load(Relaxed), 1);
             assert_eq!((&(*p).num_lps)[0].load(Relaxed), 0);
+            // another worker's LP can have it too, but not the same one twice
+            CutPool::perform_aging(s);
+            assert_eq!((&(*s).ages)[0], -1);
+            assert_eq!(separate([1.0, 1.0], &[]), Some(vec![(0, 0)]));
+            assert_eq!(separate([1.0, 1.0], &[0]), Some(vec![(0, 1)]));
             // violated, but not chosen: it is young again after the aging
             (&(*s).num_lps)[0].store(0, Relaxed);
             CutPool::perform_aging(s);
             assert_eq!((*s).num_cuts(), 1);
-            assert_eq!(separate([0.0, 0.0]), None);
+            assert_eq!(separate([0.0, 0.0], &[]), None);
         }
     }
 
@@ -1156,7 +1165,7 @@ mod tests {
             assert_eq!(CutPool::add_cut(p, std::ptr::null(), &model, &mut i, &mut v, 1.0, false, true, false), 0);
             let pools = [std::ptr::null(), p as *const CutPool];
             let separate =
-                |x: [f64; 2]| CutPool::separate(p, &x, &[0.0; 2], &[1.0; 2], &[], 1e-6, &pools, std::ptr::null());
+                |x: [f64; 2]| CutPool::separate(p, &x, &[0.0; 2], &[1.0; 2], &[], 1e-6, &pools, None);
             assert_eq!(separate([1.0, 1.0]), Some(vec![(0, 1)]));
             // out of the LP while the workers run
             CutPool::lp_cut_removed(p, 0, true);

@@ -229,7 +229,8 @@ unsafe extern "C" fn sepa_op(p: *mut c_void, which: i32, arg: i64) -> i64 {
         12 => {
             let sol = lp.col_value().to_vec();
             let (own, all) = (w.get_cut_pool(), d.get_cut_pool());
-            let shared = (!std::ptr::eq(own, all)).then_some(&*all);
+            let in_lp = (!std::ptr::eq(own, all)).then(|| lp.shared_cuts());
+            let shared = in_lp.as_ref().map(|c| (&*all, &c[..]));
             own.separate(&sol, propdomain, &mut s.cutset, d.sc.feastol, &d.cutpools, shared);
             s.cutset.num_cuts() as i64
         }

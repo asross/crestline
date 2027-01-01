@@ -74,6 +74,11 @@ impl LpS {
     pub fn rs_ptr(&self) -> *mut LpRelax {
         self.rs
     }
+    /// The shared pool's cuts in this LP
+    pub fn shared_cuts(&self) -> Vec<i32> {
+        // SAFETY: the live relaxation
+        unsafe { (*self.rs).cuts_of_pool(0) }
+    }
     /// The LP solver
     pub fn lph<'a>(&self) -> &'a mut LpHandle {
         self.rs().lph()

@@ -192,7 +192,8 @@ impl CutPoolS {
     }
 
     /// separate(sol, domain, cutset, feastol, cutpools); `shared`: the pool
-    /// that all workers share, if this is a worker's own
+    /// that all workers share and its cuts in this LP, if this is a
+    /// worker's own
     pub fn separate(
         &self,
         sol: &[f64],
@@ -200,17 +201,17 @@ impl CutPoolS {
         cutset: &mut CutSet,
         feastol: f64,
         cutpools: &[super::Own<CutPoolS>],
-        shared: Option<&CutPoolS>,
+        shared: Option<(&CutPoolS, &[i32])>,
     ) {
         let pools: Vec<*const CutPool> = cutpools.iter().map(|p| p.rs as *const CutPool).collect();
         let old: Vec<(i32, i32)> = cutset.cutindices.iter().copied().zip(cutset.cutpools.iter().copied()).collect();
-        let shared_rs = shared.map_or(std::ptr::null(), |s| s.rs as *const CutPool);
+        let shared_rs = shared.map(|(s, in_lp)| (s.rs as *const CutPool, in_lp));
         // SAFETY: the live pools
         let new = unsafe {
             CutPool::separate(self.rs, sol, domain.col_lower(), domain.col_upper(), &old, feastol, &pools, shared_rs)
         };
         let Some(new) = new else { return };
-        for pool in std::iter::once(self).chain(shared) {
+        for pool in std::iter::once(self).chain(shared.map(|(s, _)| s)) {
             let cuts: Vec<i32> = new.iter().filter(|c| std::ptr::eq(pools[c.1 as usize], pool.rs)).map(|c| c.0).collect();
             pool.append_cuts(cutset, &cuts, 0);
         }
