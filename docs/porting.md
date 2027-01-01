@@ -313,8 +313,10 @@ They follow HiGHS 84acc16: a row is transformed into an array of structs
 (`Var`: coefficient, upper bound, solution value with and without
 complementation), its right-hand side stays in double-double from the
 aggregation to the cut pool, and the products in the sums that make a cut are
-exact. The default build fuses the sums of the search for the best MIR cut,
-as clang did for 1.15.1, and its path separator has work limits.
+exact. The search for the best MIR cut runs in lanes (docs/performance.md),
+with the same result. The default build fuses the sums of the search for the
+best MIR cut, as clang did for 1.15.1, and its path separator has work
+limits.
 
 The exact build makes the cuts of the C++ app of 84acc16 bit for bit if it
 gets the same inputs (the search around it still follows 1.15.1, so whole

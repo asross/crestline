@@ -2021,6 +2021,37 @@ In the tree search the same steps give little on small models, whose LPs
 have few rows to pass over: 1-8% more nodes on pk1, mas76, gen-ip002 and
 gen-ip054.
 
+## The MIR search in lanes (2026-12-31)
+
+For every row, `cmir_cut_generation_heuristic` computes the efficacy of the
+MIR cut for each scale, and then with each integer variable complemented, one
+variable after the other, where each sum waits for the one before. Few of the
+cuts are better than the best so far: in most models less than one call in
+ten finds one.
+
+So `better_cmir_efficacy` first takes the sums four variables at a time
+(arrays of four doubles, which the compiler turns into NEON or AVX2 code). They
+add in another order, so they only reject, with a margin for the rounding
+errors. What they do not reject is computed as before. Variables that add
+nothing (an LP value of zero and a positive coefficient) are left out. Every
+cut stays the same bit for bit, checked on recorded rows of 61 models, in the
+exact and the default build, on arm64, x86-64-v3 and generic x86-64.
+
+| one thread, M1 | share of the time before | after | instructions of the solve |
+|---|---|---|---|
+| mas76 | 15.5% | 6.3% | 0.959 |
+| pk1 | 12.2% | 4.9% | 0.963 |
+| roll3000 | 12.4% | 3.9% | 0.972 |
+| gen-ip002 | 6.3% | 3.1% | 0.987 |
+| gen-ip054 | 3.3% | 1.7% | 0.994 |
+| markshare_4_0 | 5.0% | 1.9% | 0.995 |
+| timtab1 | 4.9% | 3.4% | 0.996 |
+
+Not kept: a bound that needs no loop (a coefficient of the cut is at most the
+row's, times the scale) ahead of the lanes. It rejects up to 96% of the scales
+on models with continuous variables, but saves 7% of the separators'
+instructions on two models and nothing on the others.
+
 ## Other platforms
 
 - **gcc / libstdc++.** With the `libstdcxx` and `no_fma` features, Crestline
