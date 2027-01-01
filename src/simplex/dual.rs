@@ -241,6 +241,9 @@ pub struct Dual<'a> {
     bailout: Bailout,
     /// failed proofs of primal infeasibility (see bailout)
     failed_proofs: i32,
+    /// The iteration count at a start close to the optimum, and whether it
+    /// uses Devex in place of steepest edge (see leave_near_optimal_start)
+    near_optimal_start: Option<(i32, bool)>,
     num_row: usize,
     num_col: usize,
     num_tot: usize,
@@ -321,6 +324,7 @@ impl<'a> Dual<'a> {
             refactor_info_dirty: true,
             bailout: Bailout::new(),
             failed_proofs: 0,
+            near_optimal_start: None,
             num_row,
             num_col,
             num_tot,
@@ -608,6 +612,8 @@ impl<'a> Dual<'a> {
             self.dev(msg::NEAR_OPTIMAL_NO_PERTURBATION, &[], &[]);
         }
         self.initialise_cost(perturb_costs);
+        self.near_optimal_start =
+            (near_optimal && !cfg!(feature = "highs_dual_proofs")).then(|| (x.iteration_count.get(), false));
         // Check whether the time/iteration limit has been reached. First
         // point at which a non-error return can occur
         if self.bailout() {
@@ -629,16 +635,9 @@ impl<'a> Dual<'a> {
                     // Use Devex rather than compute steepest edge weights
                     self.dev(msg::NEAR_OPTIMAL_USE_DEVEX, &[], &[]);
                     self.edge_weight_mode = EW_DEVEX;
-                } else if self.num_row as i32 > x.simplex_dse_exact_init_max_rows {
-                    // Start from unit weights: CHUZR recomputes the weight
-                    // of each chosen row
-                    x.has_dual_steepest_edge_weights.set(true);
+                    self.near_optimal_start = self.near_optimal_start.map(|(start, _)| (start, true));
                 } else {
-                    self.dev(msg::COMPUTE_DSE_WEIGHTS, &[], &[]);
-                    let mut row_ep = OwnedHVec::new(self.num_row as i32);
-                    let e = &mut self.e;
-                    row_ep.with(|v| e.compute_dual_steepest_edge_weights(v));
-                    x.has_dual_steepest_edge_weights.set(true);
+                    self.start_steepest_edge();
                 }
             }
             if self.edge_weight_mode == EW_DEVEX {
@@ -1253,6 +1252,40 @@ impl<'a> Dual<'a> {
         }
     }
 
+    /// The dual steepest edge weights of a basis other than B = I, from unit
+    /// weights
+    fn start_steepest_edge(&mut self) {
+        let x = self.x;
+        if self.num_row as i32 <= x.simplex_dse_exact_init_max_rows {
+            self.dev(msg::COMPUTE_DSE_WEIGHTS, &[], &[]);
+            let mut row_ep = OwnedHVec::new(self.num_row as i32);
+            let e = &mut self.e;
+            row_ep.with(|v| e.compute_dual_steepest_edge_weights(v));
+        }
+        // (else CHUZR recomputes the weight of each chosen row)
+        x.has_dual_steepest_edge_weights.set(true);
+    }
+
+    /// Crestline: a start close to the optimum gets no perturbed costs, and
+    /// Devex rather than computed steepest edge weights. It should end
+    /// within a few dozen iterations. On a highly degenerate LP it can go on
+    /// without moving the objective instead: after the first cuts of
+    /// triptim1, 2 infeasibilities of 1e-3 became 9700 in 60,000 iterations.
+    /// After 100 it gets what other starts have
+    fn leave_near_optimal_start(&mut self) {
+        let Some((start, devex)) = self.near_optimal_start else { return };
+        if self.x.iteration_count.get() - start < 100 {
+            return;
+        }
+        self.near_optimal_start = None;
+        self.initialise_cost(true);
+        if devex && self.edge_weight_mode == EW_DEVEX {
+            self.edge_weight_mode = EW_DSE;
+            hekk::assign_unit_dual_edge_weights(&mut self.e);
+            self.start_steepest_edge();
+        }
+    }
+
     fn solve_phase2(&mut self) {
         let x = self.x;
         x.has_primal_objective_value.set(false);
@@ -1273,6 +1306,7 @@ impl<'a> Dual<'a> {
             hekk::put_backtracking_basis(&mut self.e, x);
         }
         loop {
+            self.leave_near_optimal_start();
             // Rebuild all values, reinverting B if updates have been
             // performed
             self.rebuild();
