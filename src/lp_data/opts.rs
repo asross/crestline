@@ -706,6 +706,8 @@ options! {
     mip_parallel_ages: int = 0;
     mip_parallel_tail: int = 0;
     mip_parallel_rounds: int = 8;
+    mip_parallel_heur: int = 0;
+    mip_parallel_workers: int = 0;
 }
 
 // ---- The C++ HighsOptions' typed copy
@@ -796,7 +798,7 @@ mod tests {
     #[test]
     fn names_set_and_get() {
         let mut o = Opts::default();
-        assert_eq!(NAMES.len(), 184);
+        assert_eq!(NAMES.len(), 186);
         assert!(o.set("presolve", OptValue::Str(b"off")));
         assert_eq!(o.presolve, b"off");
         assert!(o.set("time_limit", OptValue::Int(3)));

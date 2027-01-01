@@ -932,7 +932,7 @@ unsafe fn root_op(ms: &mut MipSolver, which: i32, w: P, i: i64, x: f64) -> f64 {
         133 => {
             let mut cutset = CutSet::default();
             let sol = d.get_lp().col_value().to_vec();
-            d.get_cut_pool().separate(&sol, d.get_domain(), &mut cutset, d.sc.feastol, &d.cutpools, None);
+            d.get_cut_pool().separate(&sol, d.get_domain(), &mut cutset, d.sc.feastol, &d.cutpools, None, None);
             if cutset.is_empty() {
                 return 0.0;
             }
@@ -1289,6 +1289,11 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
                 &*(wp as *const crate::mip::nodequeue::OpenNode)
             };
             w.search().install_node(&n.domchgstack, &n.branchings, n.lower_bound, n.estimate, n.depth);
+        }
+        299 => {
+            let w = d.worker(i as usize);
+            let (s, h, sepa) = (w.search().stats(), w.st().heur.lp_iterations, w.st().sepa_lp_iterations);
+            return [s.lpiterations + h + sepa, s.heurlpiterations + h, s.sblpiterations][x as usize] as f64;
         }
         232 => {
             if !lock {

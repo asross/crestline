@@ -547,7 +547,14 @@ impl MipData {
 
     /// moreHeuristicsAllowed
     pub fn more_heuristics_allowed(&self) -> bool {
+        self.more_heuristics_allowed_after([0; 3])
+    }
+
+    /// moreHeuristicsAllowed with LP iterations not yet in the counts: all,
+    /// those of heuristics and of strong branching
+    pub fn more_heuristics_allowed_after(&self, [all, heur, sb]: [i64; 3]) -> bool {
         let sc = self.sc();
+        let (total_lp_iterations, sb_lp_iterations) = (sc.total_lp_iterations + all, sc.sb_lp_iterations + sb);
         // Crestline (mip_heuristic_min_gap_ratio): with the gap nearly
         // closed, the tree: a few nodes move the bound that far, where the
         // sub-MIP heuristics (root reduced cost, RENS, RINS, each with its
@@ -564,28 +571,28 @@ impl MipData {
         }
         // the quick graph-LNS search, early in the root node, has a budget
         // of its own
-        let heur_lp_iterations = sc.heuristic_lp_iterations - sc.lns_quick_lp_iterations;
+        let heur_lp_iterations = sc.heuristic_lp_iterations + heur - sc.lns_quick_lp_iterations;
         let pruned = sc.pruned_treeweight;
         if self.submip {
-            return (heur_lp_iterations as f64) < sc.total_lp_iterations as f64 * sc.heuristic_effort;
+            return (heur_lp_iterations as f64) < total_lp_iterations as f64 * sc.heuristic_effort;
         } else if pruned < 1e-3
             && sc.num_leaves - sc.num_leaves_before_run < 10
             && sc.num_nodes - sc.num_nodes_before_run < 1000
         {
             // in the main MIP solver allow an initial offset of 10000
             // heuristic LP iterations
-            if (heur_lp_iterations as f64) < (sc.total_lp_iterations as f64).mul_add_c(sc.heuristic_effort, 10000.0) {
+            if (heur_lp_iterations as f64) < (total_lp_iterations as f64).mul_add_c(sc.heuristic_effort, 10000.0) {
                 return true;
             }
         } else if heur_lp_iterations
-            < 100000 + ((sc.total_lp_iterations - heur_lp_iterations - sc.sb_lp_iterations) >> 1)
+            < 100000 + ((total_lp_iterations - heur_lp_iterations - sb_lp_iterations) >> 1)
         {
             let heur_iters_curr_run = heur_lp_iterations - sc.heuristic_lp_iterations_before_run;
-            let sb_iters_curr_run = sc.sb_lp_iterations - sc.sb_lp_iterations_before_run;
+            let sb_iters_curr_run = sb_lp_iterations - sc.sb_lp_iterations_before_run;
             let node_iters_curr_run =
-                sc.total_lp_iterations - sc.total_lp_iterations_before_run - heur_iters_curr_run - sb_iters_curr_run;
+                total_lp_iterations - sc.total_lp_iterations_before_run - heur_iters_curr_run - sb_iters_curr_run;
             let total_heuristic_effort_estim = heur_lp_iterations as f64
-                / ((sc.total_lp_iterations - node_iters_curr_run) as f64
+                / ((total_lp_iterations - node_iters_curr_run) as f64
                     + node_iters_curr_run as f64 / cmax(0.01, pruned.to_f64()));
             if total_heuristic_effort_estim
                 < cmax(0.3 / 0.8, cmin(pruned.to_f64(), 0.8) / 0.8) * sc.heuristic_effort

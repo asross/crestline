@@ -131,6 +131,9 @@ pub mod op {
     /// installs the given node on worker i, or without one the best of its
     /// queue
     pub const NEXT_NODE: i32 = 298;
+    /// worker i's LP iterations since the last round: all (x = 0), those of
+    /// heuristics (1), of strong branching (2)
+    pub const WORKER_ITERATIONS: i32 = 299;
     /// worker i's upper_limit
     pub const WORKER_UPPER_LIMIT: i32 = 257;
     /// mipsolver.terminationStatus()
@@ -188,6 +191,11 @@ pub struct ProcessCtx {
     pub round: Option<Round>,
     /// the nodes separated in the round
     pub separated: AtomicI32,
+    /// the heuristics running, at most how many, and the LP iterations of
+    /// the round so far (all, heuristics, strong branching)
+    pub heur_running: AtomicI32,
+    pub heur_limit: i32,
+    pub iters: [AtomicI64; 3],
 }
 
 /// A round of the parallel search: a worker that is done with its node goes
@@ -313,7 +321,16 @@ impl MipData {
                 vote.1 = if vote.0 == Vote::NoHugeTree { 0 } else { vote.1 + (vote.0 != Vote::NoCheck) as i32 };
             }
         };
+        let mut counted = [0i64; 3];
+        let mut count = || {
+            for k in 0..3 {
+                let n = self.d(op::WORKER_ITERATIONS, i, k as f64) as i64;
+                ctx.iters[k].fetch_add(n - counted[k], Relaxed);
+                counted[k] = n;
+            }
+        };
         let plunged = self.process_one_node(ctx, i, true);
+        count();
         check(plunged);
         if let Some(r) = &ctx.round {
             r.first.fetch_sub(1, Relaxed);
@@ -329,6 +346,7 @@ impl MipData {
                     break;
                 }
                 let plunged = self.process_one_node(ctx, i, false);
+                count();
                 let n = self.worker_nnodes(i);
                 r.nodes.fetch_sub(n - nodes, Relaxed);
                 nodes = n;
@@ -396,15 +414,18 @@ impl MipData {
         let mut iterlimit = (10.0 * max2(ctx.avgiter, sc.avgrootlpiters)) as i32;
         iterlimit = 10000.max(iterlimit).max(((3 * sc.firstrootlpiters) / 2) as i32);
         self.d(op::WORKER_SET_ITERATION_LIMIT, i, iterlimit as f64);
-        let mut consider_heuristics = first;
+        let anywhere = parallel && ctx.heur_limit > 0;
+        let mut consider_heuristics = first || anywhere;
         loop {
-            if consider_heuristics
-                && (ctx.skip_separation || ctx.node_lim == IINF)
-                && self.d(op::ALLOW_HEURISTICS, i, 0.0) != 0.0
-                && self.more_heuristics_allowed()
-                && self.run_heuristics(i)
-            {
-                break;
+            if consider_heuristics && (ctx.skip_separation || ctx.node_lim == IINF) {
+                let stop = if anywhere {
+                    self.heuristics_anywhere(ctx, i, first)
+                } else {
+                    self.d(op::ALLOW_HEURISTICS, i, 0.0) != 0.0 && self.more_heuristics_allowed() && self.run_heuristics(i)
+                };
+                if stop {
+                    break;
+                }
             }
             consider_heuristics = false;
             if self.d(op::WORKER_DOMAIN_INFEASIBLE, i, 0.0) != 0.0 {
@@ -435,6 +456,27 @@ impl MipData {
             }
         }
         true
+    }
+
+    /// The heuristics at a node of worker i if the effort of the round so
+    /// far allows them and few others run any: true if the processing of
+    /// the node stops
+    fn heuristics_anywhere(&self, ctx: &ProcessCtx, i: i64, first: bool) -> bool {
+        if ctx.heur_running.fetch_add(1, Relaxed) >= ctx.heur_limit
+            || !self.more_heuristics_allowed_after([0, 1, 2].map(|k| ctx.iters[k].load(Relaxed)))
+        {
+            ctx.heur_running.fetch_sub(1, Relaxed);
+            return false;
+        }
+        // the round lasts until they are done; none starts at its end
+        let hold = |r: &Round| r.first.try_update(Relaxed, Relaxed, |n| (n > 0).then_some(n + 1)).is_ok();
+        let holds = !first && ctx.round.as_ref().is_some_and(hold);
+        let stop = (first || holds) && self.run_heuristics(i);
+        if holds {
+            ctx.round.as_ref().unwrap().first.fetch_sub(1, Relaxed);
+        }
+        ctx.heur_running.fetch_sub(1, Relaxed);
+        stop
     }
 
     /// runHeuristics: true if the processing of the node stops
@@ -769,6 +811,9 @@ unsafe fn search(m: *mut MipData) {
                 run: &run,
                 round,
                 separated: AtomicI32::new(0),
+                heur_running: AtomicI32::new(0),
+                heur_limit: if md.opts.mip_parallel_heur != 0 && !super::domain::HIGHS_1_15 { num_heuristic_workers } else { 0 },
+                iters: Default::default(),
             };
             glue::run_process_nodes(md, &search_indices, &ctx as *const ProcessCtx as *const std::ffi::c_void);
             let separated = ctx.separated.load(Relaxed);

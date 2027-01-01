@@ -300,6 +300,9 @@ impl MipSolver {
         if threads == 1 || !on || self.submip {
             return 1;
         }
+        if self.opts.mip_parallel_workers > 0 {
+            return self.opts.mip_parallel_workers;
+        }
         (1.7 * threads as f64).ceil() as i32
     }
 
@@ -430,6 +433,7 @@ impl MipSolver {
                 mip_deterministic: o.mip_deterministic,
                 mip_parallel_tail: o.mip_parallel_tail,
                 mip_parallel_rounds: o.mip_parallel_rounds,
+                mip_parallel_heur: o.mip_parallel_heur,
                 mip_symmetry_static_orbitopes: o.mip_symmetry_static_orbitopes,
                 mip_graph_lns_flip_first: o.mip_graph_lns_flip_first,
                 mip_graph_lns_flip_memory: o.mip_graph_lns_flip_memory,

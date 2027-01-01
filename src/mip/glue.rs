@@ -364,6 +364,7 @@ pub struct MipOptions {
     pub mip_deterministic: bool,
     pub mip_parallel_tail: i32,
     pub mip_parallel_rounds: i32,
+    pub mip_parallel_heur: i32,
     pub mip_symmetry_static_orbitopes: bool,
     pub mip_graph_lns_flip_first: bool,
     pub mip_graph_lns_flip_memory: bool,
