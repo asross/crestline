@@ -1313,6 +1313,10 @@ impl CutGeneration {
         self.rowlen = self.inds.len();
         self.rhs = CDouble::from(*rhs_);
         self.complementation.clear();
+        if !crate::mip::dbgsol::X.read().unwrap().is_empty() {
+            let s = format!("rhs {rhs_:?}, (col, val, upper, lp value) {:?}", (0..self.rowlen).map(|i| (self.inds[i], self.vals[i], self.upper[i], self.solval[i])).collect::<Vec<_>>());
+            DBGBASE.with(|c| *c.borrow_mut() = s);
+        }
         let (ok, has_unbounded_ints, has_general_ints, has_continuous) = self.preprocess_base_inequality(round);
         if !ok {
             return false;
@@ -1348,6 +1352,16 @@ impl CutGeneration {
         }
         self.rowlen = self.inds.len();
         self.rhs = CDouble::from(*rhs_);
+        {
+            let x = crate::mip::dbgsol::X.read().unwrap();
+            if !x.is_empty() && self.inds.iter().all(|&j| (j as usize) < x.len()) {
+                let mut act = CDouble::from(0.0);
+                for (&j, &v) in self.inds.iter().zip(&self.vals) { act += product(v, x[j as usize]); }
+                let s = format!("before postprocessing: activity at x - rhs = {:e}, rhs {:?}, initial scale {:e}, (col, val, x) {:?}\n   base row (transformed): {}",
+                    (act - self.rhs).to_f64(), rhs_, self.initial_scale, self.inds.iter().zip(&self.vals).map(|(&j, &v)| (j, v, x[j as usize])).collect::<Vec<_>>(), DBGBASE.with(|b| b.borrow().clone()));
+                DBGCUT.with(|c| *c.borrow_mut() = s);
+            }
+        }
         self.postprocess_cut(round)
     }
 
@@ -1542,4 +1556,5 @@ mod tests {
 }
 
 
+thread_local! { pub static DBGBASE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
 thread_local! { pub static DBGCUT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
