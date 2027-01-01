@@ -2061,6 +2061,43 @@ nodes instead of an eighth (1.000, 0.986, 0.999). Shared pools that age by
 the nodes of a round, not by rounds: up to twice the nodes per second on
 tiny models, larger trees on others.
 
+## RENS between the root cuts (2027-01-01)
+
+On 104 MIPLIB models that neither Crestline 0.1.9 nor popso 0.19 solves in
+300 s on four threads, Crestline's solutions were 3.9% from the best known
+on average, popso's 2.1%. Many of these models never left the root. On
+sing326 a round of cuts takes six seconds, the LP goes on changing by 0.01%
+per round, and the heuristics that would find a good solution come after the
+last round: the solution stayed 62% from the optimum for minutes, as in
+HiGHS.
+
+Now RENS runs as soon as three rounds, or as many LP iterations as the first
+LP took, close less than a tenth of the gap: a better solution is what the
+solve needs then. It does so once per root, and not where graph LNS has found
+solutions, since that goes on after the cuts anyway. (The 36 models of the
+private suite keep their path.)
+
+Gap to the best known objective after 120 s, one thread, M1 (RENS after four
+rounds):
+
+| | before | now |
+|---|---|---|
+| sing326 | 62% | 0.2% |
+| sing44 | 18% | 3.9% |
+| uccase9 | 62% | 6.5% |
+| neos-5049753-cuanza | 13% | 7.3% |
+| neos-848589 | 24%, found after 115 s | 54%, found after 18 s |
+| co-100 | 33% | 47% |
+
+(Five other large models were still in their first LP. satellites2-40 was in
+its third round of cuts, each of which took more iterations than the first
+LP; the second condition is for such models.)
+
+Tried, no gain: RENS and RINS competing in the tree by LP iterations per
+solution found, also with the solutions of Local-MIP counting as none at the
+root. After 100 s the gap of 12 models was 4.9% and 4.3% on average, against
+3.8%.
+
 ## Other platforms
 
 - **gcc / libstdc++.** With the `libstdcxx` and `no_fma` features, Crestline
