@@ -13,6 +13,12 @@ pub struct HighsRandom {
     state: u64,
 }
 
+impl Default for HighsRandom {
+    fn default() -> Self {
+        HighsRandom::new(0)
+    }
+}
+
 impl HighsRandom {
     pub fn new(seed: u32) -> Self {
         let mut r = HighsRandom { state: 0 };

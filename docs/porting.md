@@ -309,7 +309,12 @@ cholesky.rs models the vector's capacity to follow it.
 
 src/mip/cuts ports HighsTransformedLp, HighsLpAggregator,
 HighsCutGeneration, the path, tableau and mod-k separators and
-HighsGFkSolve. With HIGHS_RUST, HighsTransformedLp's constructor (a
+HighsGFkSolve. They follow HiGHS 84acc16: a row is transformed into an array
+of structs (`Var`: coefficient, upper bound, solution value with and without
+complementation), its right-hand side stays in double-double from the
+aggregation to the cut pool, and the products in the sums that make a cut are
+exact. The default build fuses the sums of the search for the best MIR cut,
+as clang did for 1.15.1. With HIGHS_RUST, HighsTransformedLp's constructor (a
 separation round, HighsSeparation::separationRound) builds a Rust
 `SepaRound` (round.rs, see its module comment for what is viewed, what is
 copied and what is read live), and the separators' separateLpSolution call
@@ -322,9 +327,7 @@ array of structs, the slack bounds are cached until the next addCut (which
 can change the global domain), the LP rows are copied once per round, and
 the work space lives in the separators. Orders that depend on the sorting
 algorithm are kept with ports of pdqsort and libc++'s heap, partial_sort
-and partition (sort.rs, checked against golden_cuts.cpp). clang fuses
-`100 + 0.15 * n` and `1000 + 0.1 * n`; the path mixing violation loop is
-split by 8 in the LTO build.
+and partition (sort.rs, checked against golden_cuts.cpp).
 HighsSeparation's loop (separationRound and separate: the order of
 propagation, LP resolves, clique and implied bound separation, the
 separators, the cut pools, adding cuts, aging and the termination tests)

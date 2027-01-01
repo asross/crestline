@@ -222,14 +222,12 @@ impl TableauSeparator {
                     continue;
                 }
             }
-            let mut rhs = 0.0;
-            cutgen.generate_cut(lp, &mut self.base_row_inds, &mut self.base_row_vals, &mut rhs, false);
+            cutgen.generate_cut(lp, &self.base_row_inds, &self.base_row_vals, false);
             if lp.dom_infeasible() {
                 break;
             }
             lp.aggr_get(&mut self.base_row_inds, &mut self.base_row_vals, true);
-            rhs = 0.0;
-            cutgen.generate_cut(lp, &mut self.base_row_inds, &mut self.base_row_vals, &mut rhs, false);
+            cutgen.generate_cut(lp, &self.base_row_inds, &self.base_row_vals, false);
             if lp.dom_infeasible() {
                 break;
             }

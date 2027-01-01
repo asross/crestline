@@ -185,11 +185,8 @@ pub unsafe extern "C" fn highs_rs_generate_conflict(
         gub: Live::new(c.gub, n as usize),
          integrality: sl(c.integrality, n) };
     let (llb, lub) = (sl(c.llb, n), sl(c.lub, n));
-    let mut proofinds = sl(inds, len).to_vec();
-    let mut proofvals = sl(vals, len).to_vec();
-    let mut proofrhs = rhs;
     let mut cutgen = CutGeneration::new(c.seed, c.feastol, c.epsilon);
-    cutgen.generate_conflict(&mut env, |col| (llb[col], lub[col]), &mut proofinds, &mut proofvals, &mut proofrhs)
+    cutgen.generate_conflict(&mut env, |col| (llb[col], lub[col]), sl(inds, len), sl(vals, len), rhs)
 }
 
 /// HighsRandom(seed)'s state, for a C++ HighsRandom's initial state

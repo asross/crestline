@@ -15,7 +15,7 @@ pub mod path;
 pub mod round;
 pub mod sort;
 pub mod tableau;
-mod transform;
+pub mod transform;
 
 #[cfg(test)]
 mod tests;

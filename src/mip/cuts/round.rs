@@ -22,7 +22,6 @@
 
 use crate::ffi::CHVec;
 use crate::hvector::OwnedHVec;
-use crate::mip::domain::HIGHS_1_15;
 use crate::util::fma::ClangFma;
 use crate::util::sparse_vector_sum::HighsSparseVectorSum;
 use std::ffi::c_void;
@@ -469,19 +468,15 @@ impl SepaRound {
         let integral_cols = self.integral_cols;
         for &col in integral_cols.get() {
             let c = col as usize;
-            let mut bestub = self.col_upper.at(c);
-            let mut bestlb = self.col_lower.at(c);
             if !self.parallel_lock_active_flag() {
                 unsafe { (host.cleanup_varbounds)(host.ctx, col) };
             }
             if self.dom_infeasible() {
                 return;
             }
-            // the cleanup may have tightened them (HiGHS PR #3985)
-            if !HIGHS_1_15 {
-                bestub = self.col_upper.at(c);
-                bestlb = self.col_lower.at(c);
-            }
+            // (after the cleanup, which may tighten them)
+            let mut bestub = self.col_upper.at(c);
+            let mut bestlb = self.col_lower.at(c);
             let x = col_value[c];
             let d = &mut self.cols[c];
             d.simple_ub_dist = bestub - x;

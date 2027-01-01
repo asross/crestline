@@ -4,6 +4,7 @@
 use crate::util::fma::ClangFma;
 use super::cut_generation::CutGeneration;
 use super::round::{MinCpp, SepaRound};
+use super::transform::{Row, VarRow};
 use crate::mip::domain::HIGHS_1_15;
 use crate::util::cdouble::CDouble;
 use crate::util::random::HighsRandom;
@@ -49,10 +50,9 @@ pub struct PathSeparator {
     index_pos: Vec<i32>,
     inds: Vec<i32>,
     solval: Vec<f64>,
-    upper: Vec<f64>,
     is_integral: Vec<bool>,
-    tmp_upper: Vec<f64>,
-    tmp_solval: Vec<f64>,
+    /// the rows of a path in the transformed space
+    transformed_path: [VarRow; MAX_PATH_LEN],
     /// set once a call reaches its work limit: the separator then stays
     /// off
     over_budget: bool,
@@ -85,10 +85,8 @@ impl PathSeparator {
             index_pos: Vec::new(),
             inds: Vec::new(),
             solval: Vec::new(),
-            upper: Vec::new(),
             is_integral: Vec::new(),
-            tmp_upper: Vec::new(),
-            tmp_solval: Vec::new(),
+            transformed_path: Default::default(),
             over_budget: false,
             next_row: 0,
         }
@@ -251,10 +249,8 @@ impl PathSeparator {
         index_pos.resize(num_col + num_row, 0);
         let inds = &mut self.inds;
         let solval = &mut self.solval;
-        let upper = &mut self.upper;
         let is_integral = &mut self.is_integral;
-        let tmp_upper = &mut self.tmp_upper;
-        let tmp_solval = &mut self.tmp_solval;
+        let transformed_path = &mut self.transformed_path;
         let max_weight = 1.0 / feastol;
         let min_weight = feastol;
         let check_weight = |w: f64| {
@@ -384,11 +380,10 @@ impl PathSeparator {
                     }
                     path_fractional = path_fractional || fractional;
 
-                    let mut rhs = 0.0;
                     if fractional {
                         work += 2 * base_row_inds.len();
                     }
-                    success = fractional && cutgen.generate_cut(lp, base_row_inds, base_row_vals, &mut rhs, false);
+                    success = fractional && cutgen.generate_cut(lp, base_row_inds, base_row_vals, false);
 
                     lp.aggr_get(base_row_inds, base_row_vals, true);
                     if num_paths != 0 || best_out_arc_col != -1 || best_in_arc_col != -1 {
@@ -401,8 +396,7 @@ impl PathSeparator {
                         num_paths += 1;
                     }
 
-                    rhs = 0.0;
-                    success |= fractional && cutgen.generate_cut(lp, base_row_inds, base_row_vals, &mut rhs, false);
+                    success |= fractional && cutgen.generate_cut(lp, base_row_inds, base_row_vals, false);
 
                     if success || (best_out_arc_col == -1 && best_in_arc_col == -1) {
                         break;
@@ -467,7 +461,6 @@ impl PathSeparator {
                     }
                     inds.clear();
                     solval.clear();
-                    upper.clear();
                     is_integral.clear();
                     let mut rhs = [0.0f64; MAX_PATH_LEN];
                     let mut delta = 1.0f64;
@@ -475,13 +468,14 @@ impl PathSeparator {
                         lp.forget_bound_types(&aggregated_path[..path_len]);
                     }
                     for k in 0..path_len {
-                        let mut integral_positive = false;
-                        let (pinds, pvals) = &mut aggregated_path[k];
-                        if !lp.transform(pvals, tmp_upper, tmp_solval, pinds, &mut rhs[k], &mut integral_positive, false, !HIGHS_1_15)
-                        {
+                        let mut integers_positive = false;
+                        let (pinds, pvals) = &aggregated_path[k];
+                        let trow = &mut transformed_path[k];
+                        if !lp.transform(pinds, pvals, 0.0, trow, &mut integers_positive, false, !HIGHS_1_15) {
                             path_len = k;
                             break;
                         }
+                        rhs[k] = trow.rhs.to_f64();
                         if k == 0 {
                             if rhs[k] > K_HIGHS_TINY {
                                 path_len = k;
@@ -495,21 +489,16 @@ impl PathSeparator {
                             break;
                         }
                         delta = rhs[k].abs().max_cpp(delta);
-                        for j in 0..pinds.len() {
-                            let index = pinds[j];
-                            let pos = &mut index_pos[index as usize];
+                        for v in &trow.vars {
+                            let pos = &mut index_pos[v.col as usize];
                             if *pos == 0 {
-                                inds.push(index);
-                                solval.push(tmp_solval[j]);
-                                upper.push(tmp_upper[j]);
-                                let integral = lp.cols[index as usize].integral;
-                                is_integral.push(integral);
-                                if integral {
-                                    delta = pvals[j].abs().max_cpp(delta);
-                                }
+                                inds.push(v.col);
+                                solval.push(v.solval);
+                                is_integral.push(v.integral);
                                 *pos = inds.len() as i32;
-                            } else if is_integral[*pos as usize - 1] {
-                                delta = pvals[j].abs().max_cpp(delta);
+                            }
+                            if v.integral {
+                                delta = v.val.abs().max_cpp(delta);
                             }
                         }
                     }
@@ -528,10 +517,9 @@ impl PathSeparator {
                             let f = rhs[k] * scale;
                             let f_diff = CDouble::from(f) - f_last;
                             cut_rhs += f_diff;
-                            let (pinds, pvals) = &aggregated_path[k];
-                            for j in 0..pinds.len() {
-                                let ii = (index_pos[pinds[j] as usize] - 1) as usize;
-                                let gj = pvals[j] * scale;
+                            for v in &transformed_path[k].vars {
+                                let ii = (index_pos[v.col as usize] - 1) as usize;
+                                let gj = v.val * scale;
                                 if !is_integral[ii] {
                                     cut_vals[ii] = cut_vals[ii].max_cpp(gj);
                                 } else {
@@ -562,7 +550,7 @@ impl PathSeparator {
                                 viol *= delta;
                                 if viol > 10.0 * feastol {
                                     let scale = -delta;
-                                    let mut rhs = cut_rhs.to_f64() * scale;
+                                    let rhs = cut_rhs.to_f64() * scale;
                                     for v in cut_vals.iter_mut() {
                                         *v *= scale;
                                     }
@@ -578,9 +566,9 @@ impl PathSeparator {
                                     cut_vals.truncate(num_inds);
                                     // the cut is built in a copy so that inds
                                     // keeps the positions to clear
-                                    let mut cut_inds = inds[..num_inds].to_vec();
-                                    if lp.untransform(&mut cut_vals, &mut cut_inds, &mut rhs, false) {
-                                        cutgen.finalize_and_add_cut(lp, &mut cut_inds, &mut cut_vals, &mut rhs);
+                                    let mut cut = Row { inds: inds[..num_inds].to_vec(), vals: cut_vals, rhs: rhs.into() };
+                                    if lp.untransform(&mut cut, false) {
+                                        cutgen.finalize_and_add_cut(lp, cut);
                                     }
                                     break;
                                 }

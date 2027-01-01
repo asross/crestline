@@ -1,12 +1,12 @@
 //! HighsModkSeparator::separateLpSolution: maximally violated mod-k cuts
 //! from the congruence system of the tight integral rows.
 
-use crate::util::fma::ClangFma;
 use super::cut_generation::CutGeneration;
 use super::gfk::{GfkSolve, SolutionEntry};
 use super::integers::{integral_scale, nearest_integer};
 use super::round::SepaRound;
 use super::sort::pdqsort;
+use super::transform::VarRow;
 use std::collections::HashSet;
 
 pub fn separate(lp: &mut SepaRound, cutgen: &mut CutGeneration) {
@@ -39,11 +39,9 @@ pub fn separate(lp: &mut SepaRound, cutgen: &mut CutGeneration) {
     let mut inds: Vec<i32> = Vec::with_capacity(num_col);
     let mut vals: Vec<f64> = Vec::with_capacity(num_col);
     let mut scale_vals: Vec<f64> = Vec::with_capacity(num_col);
-    let mut upper: Vec<f64> = Vec::new();
-    let mut solval: Vec<f64> = Vec::new();
+    let mut trow = VarRow::default();
     let mut num_nonzero_rhs = 0;
-    // 1000 + 0.1 * num_col_, fused by clang
-    let max_int_row_len = (num_col as i32 as f64).mul_add_c(0.1, 1000.0) as i32 as usize;
+    let max_int_row_len = 1000 + num_col / 10;
 
     for row in 0..num_row {
         if skip_row[row] {
@@ -56,52 +54,29 @@ pub fn separate(lp: &mut SepaRound, cutgen: &mut CutGeneration) {
         } else {
             continue;
         };
-        let mut rhs;
-        {
-            let (rinds, rvals) = lp.row(row);
-            inds.clear();
-            inds.extend_from_slice(rinds);
-            vals.clear();
-            if leq_row {
-                rhs = row_upper[row];
-                vals.extend_from_slice(rvals);
-            } else {
-                rhs = -row_lower[row];
-                vals.extend(rvals.iter().map(|&x| -x));
-            }
-        }
-        let mut integral_positive = false;
-        if !lp.transform(&mut vals, &mut upper, &mut solval, &mut inds, &mut rhs, &mut integral_positive, true, false) {
+        let (rinds, rvals) = lp.row(row);
+        inds.clear();
+        inds.extend_from_slice(rinds);
+        vals.clear();
+        vals.extend(rvals.iter().map(|&x| if leq_row { x } else { -x }));
+        let row_rhs = if leq_row { row_upper[row] } else { -row_lower[row] };
+        let mut integers_positive = false;
+        if !lp.transform(&inds, &vals, row_rhs, &mut trow, &mut integers_positive, true, false) {
             continue;
         }
-        let rowlen = inds.len();
-        if rowlen > max_int_row_len {
-            let mut int_row_len = 0;
-            for i in 0..rowlen {
-                if solval[i] <= feastol {
-                    continue;
-                }
-                if !lp.cols[inds[i] as usize].integral {
-                    continue;
-                }
-                int_row_len += 1;
-            }
+        let rhs = trow.rhs.to_f64();
+        // the integral variables that the LP solution does not put at a bound
+        let active = trow.vars.iter().filter(|v| v.integral && v.solval > feastol);
+        if trow.vars.len() > max_int_row_len {
+            let int_row_len = active.clone().count();
             if int_row_len > max_int_row_len || (int_row_len == 0 && rhs.abs() <= epsilon) {
                 continue;
             }
         }
         let intscale;
-        let intrhs;
         if !lp.cols[num_col + row].integral {
             scale_vals.clear();
-            for i in 0..rowlen {
-                if !lp.cols[inds[i] as usize].integral {
-                    continue;
-                }
-                if solval[i] > feastol {
-                    scale_vals.push(vals[i]);
-                }
-            }
+            scale_vals.extend(active.clone().map(|v| v.val));
             if rhs.abs() > epsilon {
                 scale_vals.push(-rhs);
             }
@@ -112,25 +87,14 @@ pub fn separate(lp: &mut SepaRound, cutgen: &mut CutGeneration) {
             if intscale == 0.0 || intscale > 1e6 {
                 continue;
             }
-            intrhs = nearest_integer(intscale * rhs);
-            for i in 0..rowlen {
-                if !lp.cols[inds[i] as usize].integral {
-                    continue;
-                }
-                if solval[i] > feastol {
-                    int_system_index.push(inds[i]);
-                    int_system_value.push(nearest_integer(intscale * vals[i]));
-                }
-            }
         } else {
+            // (all columns of an integral row are integral)
             intscale = 1.0;
-            intrhs = nearest_integer(rhs);
-            for i in 0..rowlen {
-                if solval[i] > feastol {
-                    int_system_index.push(inds[i]);
-                    int_system_value.push(nearest_integer(vals[i]));
-                }
-            }
+        }
+        let intrhs = nearest_integer(intscale * rhs);
+        for v in active {
+            int_system_index.push(v.col);
+            int_system_value.push(nearest_integer(intscale * v.val));
         }
         num_nonzero_rhs += (intrhs != 0) as i32;
         int_system_index.push(num_col as i32);
@@ -164,8 +128,7 @@ pub fn separate(lp: &mut SepaRound, cutgen: &mut CutGeneration) {
                 lp.aggr_add_row(integral_scales[w.index as usize].0 as usize, weight);
             }
             lp.aggr_get(&mut inds, &mut vals, false);
-            let mut rhs = 0.0;
-            cutgen.generate_cut(lp, &mut inds, &mut vals, &mut rhs, true);
+            cutgen.generate_cut(lp, &inds, &vals, true);
             if k != 2 {
                 lp.aggr_clear();
                 for w in weights.iter() {
@@ -174,8 +137,7 @@ pub fn separate(lp: &mut SepaRound, cutgen: &mut CutGeneration) {
                 }
             }
             lp.aggr_get(&mut inds, &mut vals, true);
-            rhs = 0.0;
-            cutgen.generate_cut(lp, &mut inds, &mut vals, &mut rhs, true);
+            cutgen.generate_cut(lp, &inds, &vals, true);
             lp.aggr_clear();
         });
         if lp.num_cuts() != num_cuts {
