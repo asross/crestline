@@ -598,6 +598,38 @@ impl LpS {
         (m.num_col, num_cut as i32, lower, upper, start, index, value)
     }
 
+    /// Solves an LP of the root on a thread of its own if local searches run
+    /// beside the root: this thread takes the solutions they find in the
+    /// meantime, on large models for minutes
+    fn beside_local_mip<R>(&self, solve: impl FnOnce() -> R) -> R {
+        struct Sendable<T>(T);
+        // SAFETY: this thread does not use the LP solver until it has joined
+        // the other one
+        unsafe impl<T> Send for Sendable<T> {}
+        let m = self.ms().mip_data();
+        if m.sc().local_mip.is_null() || m.lp != self.p() {
+            return solve();
+        }
+        let (solve, (done, wait)) = (Sendable(solve), std::sync::mpsc::channel::<()>());
+        std::thread::scope(|s| {
+            let t = std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(s, move || {
+                    let (solve, _done) = (solve, done);
+                    crate::parallel::initialize_thread(1);
+                    Sendable((solve.0)())
+                })
+                .expect("a root LP's thread");
+            // (an error other than the timeout: it has ended)
+            while wait.recv_timeout(std::time::Duration::from_millis(500))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                m.sync_local_mip();
+            }
+            t.join().expect("a root LP").0
+        })
+    }
+
     /// runSolve(use_simplex, extraIterations): the call status
     fn run_solve(&mut self, out: &mut CSolveOut) {
         let ms = self.ms();
@@ -676,7 +708,8 @@ impl LpS {
                 self.set_option("simplex_dse_to_devex_density", OptValue::Double(o.mip_root_lp_devex_density));
             }
             if self.race_ipx == 1 && !valid_basis {
-                let (s, ipx_won) = self.lph().optimize_racing_ipx(o.random_seed, &mut out.extra_iterations);
+                let (s, ipx_won) =
+                    self.beside_local_mip(|| self.lph().optimize_racing_ipx(o.random_seed, &mut out.extra_iterations));
                 callstatus = s;
                 crate::log_user!(
                     ms.log,
@@ -685,7 +718,7 @@ impl LpS {
                     if ipx_won { "IPX" } else { "the dual simplex" }
                 );
             } else {
-                callstatus = self.lph().optimize_lp();
+                callstatus = self.beside_local_mip(|| self.lph().optimize_lp());
             }
             if devex_switch {
                 self.set_option("simplex_dse_to_devex_density", OptValue::Double(f64::INFINITY));
