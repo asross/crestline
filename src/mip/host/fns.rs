@@ -1156,6 +1156,7 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
             gd.add_cutpool(worker.get_cut_pool());
             gd.add_conflict_pool(worker.get_conflict_pool());
             d.pseudocosts.push(Own::new(Box::new(PscostS::new(ms))));
+            d.pseudocosts.last().unwrap().p().take_conflict_scores(d.get_pseudo_cost().p());
             worker.pseudocost = d.pseudocosts.last().unwrap().ptr();
             let wp: *mut WorkerS = worker;
             worker.get_lp().set_mip_worker(wp);
@@ -1174,7 +1175,8 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
                 w.get_cut_pool().sync_cut_pool(ms, d.get_cut_pool());
             }
             d.get_cut_pool().perform_aging();
-            d.get_conflict_pool().perform_aging(false);
+            // (HiGHS forgets which conflicts the workers used)
+            d.get_conflict_pool().perform_aging(true);
         }
         218 => {
             let cols = d.get_domain().changed_cols().to_vec();
@@ -1579,6 +1581,7 @@ fn create_new_workers(ms: &mut MipSolver, num_new_workers: i32) {
             (*dom).add_conflict_pool(&mut *cfp);
         }
         d.pseudocosts.push(Own::new(Box::new(PscostS::new(ms))));
+        d.pseudocosts.last().unwrap().p().take_conflict_scores(d.get_pseudo_cost().p());
         let ps: *mut PscostS = d.pseudocosts.last().unwrap().ptr();
         let lpp: *mut LpS = d.lps.last().unwrap().ptr();
         let w = WorkerS::new(ms, lpp, dom, cp, cfp, ps);

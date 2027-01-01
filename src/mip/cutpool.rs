@@ -336,8 +336,9 @@ impl CutPool {
 
     /// Whether ages wait for the next aging while the workers run. HiGHS
     /// lets those of every pool wait, but only the shared pool is aged
-    /// between the rounds: a cut of a worker's own that left its LP never
-    /// came back, and one that kept propagating died all the same
+    /// after each round, a worker's own at nodes without separation: until
+    /// then a cut that left its LP is not found again, and one that keeps
+    /// propagating can die all the same
     fn waits(&self, thread_safe: bool) -> bool {
         thread_safe && (HIGHS_1_15 || self.index == 0)
     }
@@ -699,9 +700,13 @@ impl CutPool {
     /// selected cuts with their pools' indices, None if no cut is violated.
     ///
     /// `shared`: the pool that all workers share and its cuts in this LP,
-    /// for a worker with a pool of its own. The cuts of both compete with
-    /// each other. (HiGHS selects from the worker's pool first: new cuts
-    /// can keep better ones of the root out of the LP.)
+    /// for a worker with a pool of its own. The violated cuts that another
+    /// worker's LP had after the last round are all taken: each LP only
+    /// meets every n-th node, and with the choice below it never got as
+    /// strong as the one LP of a single worker (trees up to three times as
+    /// large). The rest of both pools compete with each other. (HiGHS
+    /// selects from the worker's pool first: new cuts can keep better ones
+    /// of the root out of the LP.)
     ///
     /// # Safety
     /// `p` live; `pools` the live pools (`pools[self.index] == p`), `shared`
@@ -721,6 +726,7 @@ impl CutPool {
         let nrows = (*p).matrix.num_rows();
         let me = (*p).index;
         let mut efficacious: Vec<(f64, i32, i32)> = Vec::new();
+        let mut chosen: Vec<(i32, i32)> = cutset.to_vec();
         let agelim = {
             let s = &*p;
             let mut agelim = s.agelim;
@@ -777,7 +783,6 @@ impl CutPool {
         debug_assert!((*p).prop_rows.len() as i32 == (*p).num_prop_rows);
         if let Some((shared, in_lp)) = shared {
             let s = &*shared;
-            // an age of -1 only says that the cut is in the LP of some worker
             let mut skip: Vec<bool> = s.rhs.iter().map(|&rhs| rhs == INF).collect();
             in_lp.iter().for_each(|&i| skip[i as usize] = true);
             for i in 0..s.matrix.num_rows() {
@@ -788,12 +793,17 @@ impl CutPool {
                 if viol > feastol {
                     // (its age is reset at the pool's next aging)
                     s.age_reset_while_locked[i as usize].store(1, Relaxed);
-                    efficacious.push((s.score(i, viol, sol, col_lower, col_upper, feastol), i, s.index));
+                    if s.ages[i as usize] < 0 {
+                        s.num_lps[i as usize].fetch_add(1, Relaxed);
+                        chosen.push((i, s.index));
+                    } else {
+                        efficacious.push((s.score(i, viol, sol, col_lower, col_upper, feastol), i, s.index));
+                    }
                 }
             }
         }
         if efficacious.is_empty() {
-            return None;
+            return (chosen.len() > cutset.len()).then(|| chosen.split_off(cutset.len()));
         }
 
         let n = efficacious.len() as u64;
@@ -824,7 +834,6 @@ impl CutPool {
         s.best_observed_score = best;
         efficacious.truncate(numefficacious);
 
-        let mut chosen: Vec<(i32, i32)> = cutset.to_vec();
         for &(_, cut, pool) in &efficacious {
             let s = &*pools[pool as usize];
             if chosen.iter().any(|&(c, other)| {
@@ -1141,10 +1150,11 @@ mod tests {
             // chosen, it is in an LP; the worker's own is still there
             assert_eq!((&(*s).num_lps)[0].load(Relaxed), 1);
             assert_eq!((&(*p).num_lps)[0].load(Relaxed), 0);
-            // another worker's LP can have it too, but not the same one twice
+            // another worker's LP takes it whatever its score, but no LP twice
             CutPool::perform_aging(s);
             assert_eq!((&(*s).ages)[0], -1);
-            assert_eq!(separate([1.0, 1.0], &[]), Some(vec![(0, 0)]));
+            assert_eq!(add(p, -1.0, 0.1), 1);
+            assert_eq!(separate([1.0, 0.1], &[]), Some(vec![(0, 0), (1, 1)]));
             assert_eq!(separate([1.0, 1.0], &[0]), Some(vec![(0, 1)]));
             // violated, but not chosen: it is young again after the aging
             (&(*s).num_lps)[0].store(0, Relaxed);
