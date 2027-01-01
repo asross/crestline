@@ -307,16 +307,20 @@ cholesky.rs models the vector's capacity to follow it.
 
 ## Cut separation (MIP)
 
-src/mip/cuts ports HighsTransformedLp, HighsLpAggregator, HighsCutGeneration,
-the path, tableau, mod-k and machine scheduling separators and HighsGFkSolve.
-They follow HiGHS 84acc16: a row is transformed into an array of structs
-(`Var`: coefficient, upper bound, solution value with and without
+src/mip/cuts ports HighsTransformedLp, HighsLpAggregator,
+HighsCutGeneration, the path, tableau and mod-k separators and
+HighsGFkSolve. They follow HiGHS 84acc16: a row is transformed into an array
+of structs (`Var`: coefficient, upper bound, solution value with and without
 complementation), its right-hand side stays in double-double from the
 aggregation to the cut pool, and the products in the sums that make a cut are
 exact. The search for the best MIR cut runs in lanes (docs/performance.md),
 with the same result. The default build fuses the sums of the search for the
 best MIR cut, as clang did for 1.15.1, and its path separator has work
 limits.
+
+Left out: HiGHS's separator for jobs that share one machine
+(HighsMachineSchedSeparator, 1.16.0), which serves one kind of model (branch
+highs-cuts has it, 250 lines).
 
 The exact build makes the cuts of the C++ app of 84acc16 bit for bit if it
 gets the same inputs (the search around it still follows 1.15.1, so whole
@@ -334,10 +338,10 @@ search. Implications (getBestVub/Vlb, cleanupVarbounds), slack bounds, LP
 rows, the cut pool, the node queue and the basis inverse rows are C++
 callbacks (`Host`). Speed: the per-column data of the transformation is one
 array of structs, the slack bounds are cached until the next addCut (which
-can change the global domain), the LP rows are copied once per round, and the
-work space lives in the separators. Orders that depend on the sorting
-algorithm are kept with ports of pdqsort and libc++'s heap, partial_sort and
-partition (sort.rs, checked against golden_cuts.cpp).
+can change the global domain), the LP rows are copied once per round, and
+the work space lives in the separators. Orders that depend on the sorting
+algorithm are kept with ports of pdqsort and libc++'s heap, partial_sort
+and partition (sort.rs, checked against golden_cuts.cpp).
 HighsSeparation's loop (separationRound and separate: the order of
 propagation, LP resolves, clique and implied bound separation, the
 separators, the cut pools, adding cuts, aging and the termination tests)

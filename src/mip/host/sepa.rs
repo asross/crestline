@@ -1,8 +1,8 @@
 //! HighsSeparation's shell (highs/mip/HighsSeparation.cpp,
-//! HighsSeparationRust.cpp): the separators (tableau, path, mod-k, machine
-//! scheduling, whose work is cuts/), the cut set, the steps of the Rust
-//! separation loop (`CSepaFns`), the separators' host (`Host`: implications,
-//! slack bounds, LP rows, the cut pool) and the conflict generation of
+//! HighsSeparationRust.cpp): the separators (tableau, path, mod-k, whose
+//! work is cuts/), the cut set, the steps of the Rust separation loop
+//! (`CSepaFns`), the separators' host (`Host`: implications, slack bounds,
+//! LP rows, the cut pool) and the conflict generation of
 //! HighsCutGeneration.
 
 use super::dom::DomS;
@@ -12,9 +12,7 @@ use super::solver::MipSolver;
 use super::worker::WorkerS;
 use super::INF;
 use crate::ffi::CHVec;
-use crate::mip::clique::CliqueVar;
 use crate::mip::cuts::ffi as cf;
-use crate::mip::cuts::machine_sched;
 use crate::mip::cuts::path::PathSeparator;
 use crate::mip::cuts::round::{CSepaLp, Host, SepaRound, VarBound};
 use crate::mip::cuts::tableau::TableauSeparator;
@@ -30,9 +28,6 @@ pub struct SepaS {
     /// numCalls and numCutsFound of the tableau, path and mod-k separators
     num_calls: [i32; 3],
     num_cuts_found: [i32; 3],
-    /// the machine scheduling separator has run (HighsMachineSchedSeparator
-    /// tries once)
-    machine_tried: bool,
     cutset: CutSet,
 }
 
@@ -67,7 +62,6 @@ impl SepaS {
             path: cf::highs_rs_path_new(seed as u32),
             num_calls: [0; 3],
             num_cuts_found: [0; 3],
-            machine_tried: false,
             cutset: CutSet::default(),
         })
     }
@@ -145,11 +139,7 @@ impl SepaS {
                 return true;
             }
         }
-        if !std::mem::replace(&mut self.machine_tried, true) {
-            // SAFETY: the live round
-            machine_sched::separate(unsafe { &mut *round.rust(cutpool) }, lp.ms().num_row() as usize);
-        }
-        w.get_global_domain().infeasible
+        false
     }
 }
 
@@ -345,7 +335,6 @@ fn host(ctx: &mut RoundCtx) -> Host {
         slack_upper: h_slack_upper,
         get_row: h_get_row,
         add_cut: h_add_cut,
-        add_clique2: h_add_clique2,
         num_cuts: h_num_cuts,
         num_available_cuts: h_num_available_cuts,
         num_nodes_down: h_num_nodes_down,
@@ -412,10 +401,6 @@ unsafe extern "C" fn h_add_cut(p: *mut c_void, inds: *mut i32, vals: *mut f64, l
     let c = rc(p);
     let (i, v) = (std::slice::from_raw_parts_mut(inds, len as usize), std::slice::from_raw_parts_mut(vals, len as usize));
     (*c.cutpool).add_cut(&*c.ms, i, v, rhs, integral, true, true, conflict)
-}
-unsafe extern "C" fn h_add_clique2(p: *mut c_void, c: *const [i32; 4]) {
-    let [i, vi, j, vj] = *c;
-    super::tables::add_clique(&*rc(p).ms, &mut [CliqueVar::new(i, vi), CliqueVar::new(j, vj)], false, i32::MAX);
 }
 unsafe extern "C" fn h_num_cuts(p: *mut c_void) -> i32 {
     (*rc(p).cutpool).num_cuts()
