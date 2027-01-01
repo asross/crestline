@@ -953,6 +953,51 @@ pub(crate) fn product(a: f64, b: f64) -> CDouble {
     }
 }
 
+/// The side of a row (sum <= side) as a double: rounded up, so that the row
+/// stays valid. HiGHS rounds to the nearest double, but a cut divides the
+/// error of its row by as little as 0.005, and cuts are built from cuts: on
+/// traininstance6 rounding errors grew to 1e-4 within five generations and
+/// cut off the optimum
+#[inline]
+pub(crate) fn side(v: CDouble) -> f64 {
+    let r = v.to_f64();
+    if !HIGHS_1_15 && v - r > 0.0 { r.next_up() } else { r }
+}
+
+/// Likewise the coefficient of a variable that is at least zero
+#[inline]
+pub(crate) fn coef(v: CDouble) -> f64 {
+    if HIGHS_1_15 { v.to_f64() } else { -side(-v) }
+}
+
+/// The largest value of x - lb (x within lb and ub), likewise
+#[inline]
+pub(crate) fn range(lb: f64, ub: f64) -> f64 {
+    let r = ub - lb;
+    if r.is_finite() { side(CDouble::from(ub) - lb) } else { r }
+}
+
+/// v >= x without rounding v (HiGHS compares the rounded value). A lifting
+/// function off its breakpoint by one digit gives a coefficient off by one
+#[inline]
+pub(crate) fn at_least(v: CDouble, x: f64) -> bool {
+    if HIGHS_1_15 { v.to_f64() >= x } else { v - x >= 0.0 }
+}
+
+/// v <= x, likewise
+#[inline]
+pub(crate) fn at_most(v: CDouble, x: f64) -> bool {
+    at_least(-v, -x)
+}
+
+/// What the side gains when the term v * x leaves a row, x within lb and
+/// ub; nothing where that bound is infinite (or in HiGHS)
+#[inline]
+pub(crate) fn left_out(v: CDouble, lb: f64, ub: f64) -> CDouble {
+    let b = if v > 0.0 { lb } else { ub };
+    if HIGHS_1_15 || v == 0.0 || b.is_infinite() { CDouble::default() } else { -(v * b) }
+}
+
 /// HighsDomain::termIsZero (PR #3223): a term val * x with x in [lb, ub]
 /// may be dropped when it is at most epsilon in size
 #[inline]
@@ -1141,12 +1186,15 @@ impl<'a> Bounds<'a> {
             }
         }
 
-        let maxabscoef = maxactivity - *rhs;
+        let mut maxabscoef = maxactivity - *rhs;
         if maxabscoef.to_f64() > self.feastol {
             let mut upper = CDouble::from(*rhs);
             let mut tightened = 0;
-            let m = maxabscoef.to_f64();
-            let negm = (-maxabscoef).to_f64();
+            let m = side(maxabscoef);
+            if !HIGHS_1_15 {
+                maxabscoef = m.into();
+            }
+            let negm = -m;
             for (&c, v) in inds.iter().zip(vals.iter_mut()) {
                 let c = c as usize;
                 if self.is_continuous(c) {
@@ -1165,7 +1213,7 @@ impl<'a> Bounds<'a> {
                 }
             }
             if tightened != 0 {
-                *rhs = upper.to_f64();
+                *rhs = side(upper);
             }
         }
     }
@@ -1447,7 +1495,7 @@ impl<'a> Dom<'a> {
     /// getMinActivity
     pub(crate) fn min_activity(&self, row: usize) -> f64 {
         if self.activitymininf[row] == 0 {
-            self.activitymin[row].to_f64()
+            -side(-self.activitymin[row])
         } else {
             -INF
         }
@@ -1456,7 +1504,7 @@ impl<'a> Dom<'a> {
     /// getMaxActivity
     pub(crate) fn max_activity(&self, row: usize) -> f64 {
         if self.activitymaxinf[row] == 0 {
-            self.activitymax[row].to_f64()
+            side(self.activitymax[row])
         } else {
             INF
         }
@@ -1491,7 +1539,7 @@ impl<'a> Dom<'a> {
                     && (cp.propagatecutflags[cut] & 2) == 0
                     && cp.activitycutsinf[cut] == 0
                 {
-                    cp.activitycuts[cut].to_f64()
+                    -side(-cp.activitycuts[cut])
                 } else {
                     -INF
                 };

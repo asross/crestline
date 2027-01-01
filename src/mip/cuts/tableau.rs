@@ -202,7 +202,7 @@ impl TableauSeparator {
             for &(row, weight) in row_ep {
                 lp.aggr_add_row(row as usize, weight);
             }
-            lp.aggr_get(&mut self.base_row_inds, &mut self.base_row_vals, false);
+            let mut rhs = lp.aggr_get(&mut self.base_row_inds, &mut self.base_row_vals, false);
             if 10usize.wrapping_mul(self.base_row_inds.len().wrapping_sub(fv.ep_len)) > 10000 + num_col {
                 lp.aggr_clear();
                 continue;
@@ -222,13 +222,11 @@ impl TableauSeparator {
                     continue;
                 }
             }
-            let mut rhs = 0.0;
             cutgen.generate_cut(lp, &mut self.base_row_inds, &mut self.base_row_vals, &mut rhs, false);
             if lp.dom_infeasible() {
                 break;
             }
-            lp.aggr_get(&mut self.base_row_inds, &mut self.base_row_vals, true);
-            rhs = 0.0;
+            rhs = lp.aggr_get(&mut self.base_row_inds, &mut self.base_row_vals, true);
             cutgen.generate_cut(lp, &mut self.base_row_inds, &mut self.base_row_vals, &mut rhs, false);
             if lp.dom_infeasible() {
                 break;
