@@ -82,6 +82,9 @@ pub struct Host {
     /// HighsCutPool::addCut(mipsolver, inds, vals, len, rhs, integral, true,
     /// true, isConflict); sorts inds/vals
     pub add_cut: unsafe extern "C" fn(*mut c_void, *mut i32, *mut f64, i32, f64, bool, bool) -> i32,
+    /// cliquetable.addClique of two literals (column, value, column, value);
+    /// may change the global domain
+    pub add_clique2: unsafe extern "C" fn(*mut c_void, *const [i32; 4]),
     /// cutpool.getNumCuts(), cutpool.getNumAvailableCuts()
     pub num_cuts: unsafe extern "C" fn(*mut c_void) -> i32,
     pub num_available_cuts: unsafe extern "C" fn(*mut c_void) -> i32,
@@ -383,8 +386,8 @@ impl SepaRound {
         (lb, ub)
     }
 
-    /// HighsCutPool::addCut; the domain may change
-    pub fn add_cut(&mut self, inds: &mut [i32], vals: &mut [f64], rhs: f64, integral: bool, conflict: bool) -> i32 {
+    /// The global domain may have changed
+    fn domain_changed(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == u32::MAX {
             for d in &mut self.cols {
@@ -392,6 +395,18 @@ impl SepaRound {
             }
             self.generation = 0;
         }
+    }
+
+    /// cliquetable.addClique of two literals (column, value, column, value)
+    pub fn add_clique2(&mut self, clique: [i32; 4]) {
+        self.domain_changed();
+        // SAFETY: a C++ call
+        unsafe { (self.host.add_clique2)(self.host.ctx, &clique) }
+    }
+
+    /// HighsCutPool::addCut; the domain may change
+    pub fn add_cut(&mut self, inds: &mut [i32], vals: &mut [f64], rhs: f64, integral: bool, conflict: bool) -> i32 {
+        self.domain_changed();
         // SAFETY: inds and vals have len entries; C++ only reorders them
         unsafe {
             (self.host.add_cut)(
