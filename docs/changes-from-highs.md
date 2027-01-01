@@ -22,6 +22,8 @@ Still in HiGHS today, worst first. The causes are in
 | The root node is taken from a queue that a solution from a user callback may just have emptied | Out-of-bounds read | reading the code; Crestline's own LNS threads met it | fixed |
 | A new clique edge never prunes a node: `HighsCliqueTable::addClique` looks up both ends of a range with the same key | Lost pruning, no wrong answer | reading the code | fixed |
 | A cut that ages out leaves its hash entry behind (`HighsCutPool::performAging`) | A new cut can be rejected as a duplicate; the map grows | reading the code | fixed |
+| With several threads, a worker fills its LP with cuts from its own pool before it looks at the shared one (`HighsSeparation::separationRound`), and its own pool only ages at nodes without separation: until then a cut that left the LP is not found again (`HighsCutPool::lpCutRemoved`) | Larger trees, no wrong answer | `neos-3627168-kasai` with the workers of four threads in turns, 12 seeds: 10,639 nodes, 5,576 without the two | fixed |
+| After each round of the parallel search the shared conflict pool forgets which conflicts the workers used (`syncPools` calls `performAging()`, not `performAging(true)`) | Conflicts in use are deleted; no effect measured | reading the code | fixed |
 
 Found by us, but HiGHS has fixed or hidden it since 1.15.1:
 
@@ -90,6 +92,9 @@ needed them:
 
 Fixed after 0.1.8:
 
+- the parallel search: a shared cut in any worker's LP was hidden from the
+  other workers, and every round overwrote the workers' conflict scores
+  ([#3986](https://github.com/ERGO-Code/HiGHS/pull/3986));
 - the active-set QP solver's search direction (a wrong sign, a stale
   sparsity pattern) and its factor
   ([#3322](https://github.com/ERGO-Code/HiGHS/pull/3322)); the QP of

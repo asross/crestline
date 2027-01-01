@@ -19,7 +19,8 @@ kept in `actions/cache`; none are committed.
 ## Solvers
 
 - **crest**, built from the given ref (`crest_ref`; x86-64-v3 on
-  x86_64);
+  x86_64); `crestX@REF` is another commit, built the same way, for an A/B
+  of two versions on the same runners;
 - **highs**: the static `highs` binary of the latest
   [HiGHS release](https://github.com/ERGO-Code/HiGHS/releases) (generic
   x86_64 build);
