@@ -2495,6 +2495,11 @@ impl LpHandle {
         ipm.set_option("presolve", OptValue::Str(if use_presolve { b"choose" } else { b"off" }));
         ipm.set_option("solver", OptValue::Str(b"ipx"));
         ipm.set_option("ipm_iteration_limit", OptValue::Int(200));
+        // (HiGHS gives it no time limit: on neos-2746589-doon its presolve
+        // then looked for dependent equations for 40 s past the solve's)
+        if !cfg!(feature = "highs_dual_proofs") {
+            ipm.set_option("time_limit", OptValue::Double((self.opts.time_limit - self.run_time()).max(0.0)));
+        }
         ipm.pass_model(self.model.clone());
         ipm.set_option("simplex_iteration_limit", OptValue::Int(self.info().simplex_iteration_count));
         ipm.optimize_lp();
