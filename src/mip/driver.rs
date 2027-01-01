@@ -730,8 +730,18 @@ unsafe fn search(m: *mut MipData) {
                 md.d(op::SET_ALLOW_HEURISTICS, i as i64, (i < num_heuristic_workers) as i32 as f64);
             }
 
+            // (experiment) ROT=1: one worker per round, in turn
+            static TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let rot = num_workers > 1 && !md.submip && std::env::var_os("ROT").is_some();
+            if rot {
+                let k = TURN.fetch_add(1, Relaxed) as i32 % num_workers;
+                search_indices.clear();
+                search_indices.push(k);
+                md.d(op::SET_ALLOW_HEURISTICS, k as i64, 1.0);
+            }
+            let num_sync = if rot { num_workers as i64 } else { search_indices.len() as i64 };
             // only update the pseudocosts of workers that get a node
-            md.op(op::RESET_WORKER_PSEUDOCOSTS, None, search_indices.len() as i64, 0.0);
+            md.op(op::RESET_WORKER_PSEUDOCOSTS, None, num_sync, 0.0);
 
             // assign nodes to workers
             let mut limit_reached = false;
@@ -853,8 +863,8 @@ unsafe fn search(m: *mut MipData) {
 
             // sync the global information
             md.dstart(clk::DOMAIN_PROPAGATE);
-            md.op(op::SYNC_POOLS, None, search_indices.len() as i64, separated as f64);
-            md.sync_global_domain(search_indices.len() as i32);
+            md.op(op::SYNC_POOLS, None, num_sync, separated as f64);
+            md.sync_global_domain(num_sync as i32);
             md.domain().propagate();
             md.dstop(clk::DOMAIN_PROPAGATE);
 

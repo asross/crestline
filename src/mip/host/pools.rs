@@ -202,13 +202,14 @@ impl CutPoolS {
         cutpools: &[super::Own<CutPoolS>],
         shared: Option<&CutPoolS>,
         in_lp: Option<Vec<i32>>,
+        own_first: bool,
     ) {
         let pools: Vec<*const CutPool> = cutpools.iter().map(|p| p.rs as *const CutPool).collect();
         let old: Vec<(i32, i32)> = cutset.cutindices.iter().copied().zip(cutset.cutpools.iter().copied()).collect();
         let shared_rs = shared.map_or(std::ptr::null(), |s| s.rs as *const CutPool);
         // SAFETY: the live pools
         let new = unsafe {
-            CutPool::separate(self.rs, sol, domain.col_lower(), domain.col_upper(), &old, feastol, &pools, shared_rs, in_lp.as_deref())
+            CutPool::separate(self.rs, sol, domain.col_lower(), domain.col_upper(), &old, feastol, &pools, shared_rs, in_lp.as_deref(), own_first)
         };
         let Some(new) = new else { return };
         for pool in std::iter::once(self).chain(shared) {

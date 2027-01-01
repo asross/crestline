@@ -231,8 +231,9 @@ unsafe extern "C" fn sepa_op(p: *mut c_void, which: i32, arg: i64) -> i64 {
             let (own, all) = (w.get_cut_pool(), d.get_cut_pool());
             let shared = (!std::ptr::eq(own, all)).then_some(&*all);
             // SAFETY: the worker's live LP
+            crate::mip::cutpool::TAKE_ALL.store(ms.opts.mip_parallel_ages & 128 != 0, std::sync::atomic::Ordering::Relaxed);
             let in_lp = (shared.is_some() && ms.opts.mip_parallel_ages & 8 != 0).then(|| unsafe { (*lp.rs_ptr()).cuts_of_pool(0) });
-            own.separate(&sol, propdomain, &mut s.cutset, d.sc.feastol, &d.cutpools, shared, in_lp);
+            own.separate(&sol, propdomain, &mut s.cutset, d.sc.feastol, &d.cutpools, shared, in_lp, ms.opts.mip_parallel_ages & 32 != 0);
             s.cutset.num_cuts() as i64
         }
         13 => {

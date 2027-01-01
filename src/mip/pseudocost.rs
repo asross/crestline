@@ -424,6 +424,14 @@ impl Pseudocost {
         other.remove_changed();
     }
 
+    /// The conflict scores of another one
+    pub fn take_conflict_scores(&mut self, of: &Pseudocost) {
+        self.conflictscoreup.clone_from(&of.conflictscoreup);
+        self.conflictscoredown.clone_from(&of.conflictscoredown);
+        self.conflict_weight = of.conflict_weight;
+        self.conflict_avg_score = of.conflict_avg_score;
+    }
+
     pub fn remove_changed(&mut self) {
         for d in &self.deltas {
             self.changedpos[d.col as usize] = -1;

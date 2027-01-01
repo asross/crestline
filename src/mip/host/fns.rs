@@ -932,7 +932,7 @@ unsafe fn root_op(ms: &mut MipSolver, which: i32, w: P, i: i64, x: f64) -> f64 {
         133 => {
             let mut cutset = CutSet::default();
             let sol = d.get_lp().col_value().to_vec();
-            d.get_cut_pool().separate(&sol, d.get_domain(), &mut cutset, d.sc.feastol, &d.cutpools, None, None);
+            d.get_cut_pool().separate(&sol, d.get_domain(), &mut cutset, d.sc.feastol, &d.cutpools, None, None, false);
             if cutset.is_empty() {
                 return 0.0;
             }
@@ -1156,6 +1156,7 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
             gd.add_cutpool(worker.get_cut_pool());
             gd.add_conflict_pool(worker.get_conflict_pool());
             d.pseudocosts.push(Own::new(Box::new(PscostS::new(ms))));
+            d.pseudocosts.last().unwrap().p().take_conflict_scores(d.get_pseudo_cost().p());
             worker.pseudocost = d.pseudocosts.last().unwrap().ptr();
             let wp: *mut WorkerS = worker;
             worker.get_lp().set_mip_worker(wp);
@@ -1216,12 +1217,22 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
             ms.set_parallel_lock(false);
             let dp = SendPtr(d as *mut SolverData);
             let spawn = n > 1 && !ms.opts.mip_search_simulate_concurrency;
+            let own_scores = ms.opts.mip_parallel_ages & 64 != 0;
             for k in 0..n {
                 let f = move || {
                     let dp = dp;
                     // SAFETY: each task syncs its own worker's pseudocosts
                     let d = unsafe { &*dp.0 };
-                    d.get_pseudo_cost().flush(d.worker(k).get_pseudocost(), true);
+                    let w = d.worker(k).get_pseudocost();
+                    let own = own_scores.then(|| {
+                        let mut own = crate::mip::pseudocost::Pseudocost::default();
+                        own.take_conflict_scores(w.p());
+                        own
+                    });
+                    d.get_pseudo_cost().flush(w, true);
+                    if let Some(own) = own {
+                        w.p().take_conflict_scores(&own);
+                    }
                 };
                 if spawn {
                     (*tg).spawn(f);
@@ -1596,6 +1607,7 @@ fn create_new_workers(ms: &mut MipSolver, num_new_workers: i32) {
             (*dom).add_conflict_pool(&mut *cfp);
         }
         d.pseudocosts.push(Own::new(Box::new(PscostS::new(ms))));
+        d.pseudocosts.last().unwrap().p().take_conflict_scores(d.get_pseudo_cost().p());
         let ps: *mut PscostS = d.pseudocosts.last().unwrap().ptr();
         let lpp: *mut LpS = d.lps.last().unwrap().ptr();
         let w = WorkerS::new(ms, lpp, dom, cp, cfp, ps);
