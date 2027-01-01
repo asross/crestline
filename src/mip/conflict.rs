@@ -235,7 +235,14 @@ impl<'c> ConflictSet<'c> {
         // epsilon
         let mut b0 = domchg.boundval;
         let relax = if !l.is_continuous(domchg.column as usize) {
-            (-10.0f64).mul_add_c(l.feastol, 1.0)
+            let relax = (-10.0f64).mul_add_c(l.feastol, 1.0);
+            if HIGHS_1_15 {
+                relax
+            } else {
+                // (rounded with the row's rounding error, divided by a tiny
+                // coefficient: see propagate_row_impl)
+                relax.min(1.0 - lb_.row_error(inds, vals, rhs, geq) / domchg_val.abs())
+            }
         } else {
             l.epsilon
         };
