@@ -505,6 +505,7 @@ impl MipData {
                     }
                 }
                 nseparounds += 1;
+                self.take_background(false);
                 self.sync_concurrent_lns();
                 self.crossover_with_main(w);
                 if self.import_root_cuts(w) {
@@ -558,7 +559,10 @@ impl MipData {
                     rens_due = false;
                     self.o(op::SAVE_ROOT_LP_SOL);
                     self.start(clk::ROOT_HEURISTICS_RENS);
+                    // (its sub-MIP beside the cuts, with a thread to spare)
+                    self.op(dop::BACKGROUND_LIMIT, None, self.background_possible() as i64, 0.0);
                     self.heur(w, heur::RENS_ROOT);
+                    self.op(dop::BACKGROUND_LIMIT, None, 0, 0.0);
                     self.stop(clk::ROOT_HEURISTICS_RENS);
                     self.heur(w, heur::FLUSH);
                     if self.check_limits_rs(0) {
