@@ -21,12 +21,15 @@ on:
         description: "x64, arm64 or both, comma-separated (x64)"
       crest_ref:
         description: "crest git ref (this commit)"
+      variant:
+        description: "crest options for every model instead of its variant, e.g. threads=4"
 
 env:
   SOURCES: "${{ inputs.sources || 'random:2000,check,miplib,private:6' }}"
   SHARDS: "${{ inputs.shards || '40' }}"
   ARCHS: "${{ inputs.archs || 'x64' }}"
   CREST_REF: "${{ inputs.crest_ref || github.sha }}"
+  VARIANT: "${{ inputs.variant }}"
 
 jobs:
   plan:
@@ -118,7 +121,7 @@ jobs:
           export FUZZ_SCALE_ROWS=$(cat private/fuzz_scale_rows.txt 2>/dev/null)
           python3 bench/fuzz.py run results-$ARCH-$SHARD.jsonl --crest bins/crest --highs highs/bin/highs \
             --sources "$SOURCES" --shard "$SHARD/$SHARDS" --check-dir hsrc/check/instances \
-            --private-dir private/instances --tmp "$RUNNER_TEMP/fuzz"
+            --private-dir private/instances --tmp "$RUNNER_TEMP/fuzz" ${VARIANT:+--variant "$VARIANT"}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

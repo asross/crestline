@@ -23,6 +23,8 @@ Still in HiGHS today, worst first. The causes are in
 | A new clique edge never prunes a node: `HighsCliqueTable::addClique` looks up both ends of a range with the same key | Lost pruning, no wrong answer | reading the code | fixed |
 | The interior point run for a basis after an LP of a MIP met its iteration limit (`HighsLpRelaxation::run`) gets no time limit | A solve can overrun its limit | `neos-2746589-doon`, four threads: 72 s for a limit of 45 s, in presolve's search for dependent equations | fixed |
 | A cut that ages out leaves its hash entry behind (`HighsCutPool::performAging`) | A new cut can be rejected as a duplicate; the map grows | reading the code | fixed |
+| With several threads, a worker fills its LP with cuts from its own pool before it looks at the shared one (`HighsSeparation::separationRound`), and its own pool only ages at nodes without separation: until then a cut that left the LP is not found again (`HighsCutPool::lpCutRemoved`) | Larger trees, no wrong answer | `neos-3627168-kasai` with the workers of four threads in turns, 12 seeds: 10,639 nodes, 5,576 without the two | fixed |
+| After each round of the parallel search the shared conflict pool forgets which conflicts the workers used (`syncPools` calls `performAging()`, not `performAging(true)`) | Conflicts in use are deleted; no effect measured | reading the code | fixed |
 
 Found by us, but HiGHS has fixed or hidden it since 1.15.1:
 
@@ -91,6 +93,9 @@ needed them:
 
 Fixed in 0.1.9:
 
+- the parallel search: a shared cut in any worker's LP was hidden from the
+  other workers, and every round overwrote the workers' conflict scores
+  ([#3986](https://github.com/ERGO-Code/HiGHS/pull/3986));
 - the active-set QP solver's search direction (a wrong sign, a stale
   sparsity pattern) and its factor
   ([#3322](https://github.com/ERGO-Code/HiGHS/pull/3322)); the QP of
@@ -169,6 +174,7 @@ otherwise.
 | A second thread races IPX against the simplex at the root, then runs graph LNS beside the search | `mip_concurrent_helper` (on) | 1.57 / 1.58 times as fast as one thread |
 | From three threads: more LNS threads (up to the physical cores) and a parallel tree search | `threads`, `parallel` | 0.879 / 1.013 at four threads; 4 more MIPLIB models solved |
 | In that search, a worker that is done early goes on with other nodes until every worker is done with its first one; HiGHS's wait for the slowest. A round takes at most an eighth more nodes than the tree has | off with `mip_deterministic` | the 153 MIPLIB models with a search tree, 300 s on four threads: 64 to 70 solved, time 0.962 [0.943, 0.981] |
+| There each worker's LP takes all violated cuts that another worker's LP has, whatever their score; each LP only meets every n-th node and stayed weaker than the one LP of a single worker ([performance.md](./performance.md)) | always | the 153 MIPLIB models with a search tree, 300 s on four threads: 65 to 73 solved, time 0.947 [0.903, 0.985], with the other fixes to the shared cuts |
 | Reproducible runs on several threads | `mip_deterministic` (off) | slower |
 | LP re-solves of graph LNS go on with the values of the last one, updated for the bounds that changed | `mip_graph_lns_light_lp` (on) | 0.88 [0.83, 0.93] / 0.85 [0.80, 0.89] on two threads |
 | LP factors are renewed by work done, over several re-solves | `mip_lp_refactor_clock` (on) | 0.961 on one thread, 0.958 / 0.953 on two |

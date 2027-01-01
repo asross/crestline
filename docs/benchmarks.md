@@ -10,6 +10,7 @@ runners (x86_64 and arm64), to track Crestline against existing solvers.
 |---|---|---|
 | `miplib` | 240 | the [MIPLIB 2017](https://miplib.zib.de) benchmark set |
 | `miplib-easy` | 66 | those HiGHS 1.15.1 solves in under 60 s in the MIPFEAS logs (i9-285K) |
+| `collection` | 518 | the easy models of the MIPLIB 2017 collection outside both versions of the benchmark set: to check changes on models they were not tuned on |
 | `mipfeas` | 233 | MIPFEAS: the benchmark set less its 7 infeasible instances |
 | `lp` | 249 | LP relaxations of the benchmark set (`solve_relaxation`), and 9 models of [Mittelmann's LP test set](https://plato.asu.edu/ftp/lptestset/) that are not MIPLIB relaxations |
 
@@ -19,7 +20,8 @@ kept in `actions/cache`; none are committed.
 ## Solvers
 
 - **crest**, built from the given ref (`crest_ref`; x86-64-v3 on
-  x86_64);
+  x86_64); `crestX@REF` is another commit, built the same way, for an A/B
+  of two versions on the same runners;
 - **highs**: the static `highs` binary of the latest
   [HiGHS release](https://github.com/ERGO-Code/HiGHS/releases) (generic
   x86_64 build);
@@ -138,7 +140,8 @@ buildingenergy).
 not speed: a wrong status, a dual bound past a feasible solution, or an
 infeasible "solution". Each model is solved by crest twice (default
 options, and one variant drawn from the model's key: presolve off, another
-seed, 2 threads, symmetry off, or the C++ app's paths), by the HiGHS
+seed, 2 threads, symmetry off, or the C++ app's paths; the input `variant`
+gives all models the same one, e.g. `threads=4`), by the HiGHS
 release (default options, and the same variant: the *twin*) and by SCIP,
 at `mip_rel_gap` 0 (small models) or 1e-6. Every solution file is checked
 against the model (bounds, integrality, rows; absolute 1e-6, as HiGHS). A

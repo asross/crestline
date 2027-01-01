@@ -400,7 +400,9 @@ impl Pseudocost {
         other.remove_changed();
     }
 
-    /// syncPseudoCost: copies this into `other` (same size)
+    /// syncPseudoCost: copies this into `other` (same size) but for the
+    /// conflict scores: each worker keeps its own, which grow at its own
+    /// pace (1.15.1 copied them too)
     pub fn sync(&self, other: &mut Pseudocost) {
         other.pseudocostup.copy_from_slice(&self.pseudocostup);
         other.pseudocostdown.copy_from_slice(&self.pseudocostdown);
@@ -412,16 +414,20 @@ impl Pseudocost {
         other.ninferencesdown.copy_from_slice(&self.ninferencesdown);
         other.ncutoffsup.copy_from_slice(&self.ncutoffsup);
         other.ncutoffsdown.copy_from_slice(&self.ncutoffsdown);
-        other.conflictscoreup.copy_from_slice(&self.conflictscoreup);
-        other.conflictscoredown.copy_from_slice(&self.conflictscoredown);
-        other.conflict_weight = self.conflict_weight;
-        other.conflict_avg_score = self.conflict_avg_score;
         other.cost_total = self.cost_total;
         other.inferences_total = self.inferences_total;
         other.nsamplestotal = self.nsamplestotal;
         other.ninferencestotal = self.ninferencestotal;
         other.ncutoffstotal = self.ncutoffstotal;
         other.remove_changed();
+    }
+
+    /// The conflict scores of another one, for a new worker
+    pub fn take_conflict_scores(&mut self, of: &Pseudocost) {
+        self.conflictscoreup.clone_from(&of.conflictscoreup);
+        self.conflictscoredown.clone_from(&of.conflictscoredown);
+        self.conflict_weight = of.conflict_weight;
+        self.conflict_avg_score = of.conflict_avg_score;
     }
 
     pub fn remove_changed(&mut self) {
