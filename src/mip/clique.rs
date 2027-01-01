@@ -864,6 +864,10 @@ impl CliqueTable {
     /// left. new_edges: it is no copy or subset of a clique, so clique
     /// merging has to look at the cliques of its literals again
     pub fn do_add_clique(&mut self, cliquevars: &[CliqueVar], equality: bool, origin: i32, new_edges: bool) -> i32 {
+        if super::dbgsol::SUB.with(|s| s.get()) == 0 && !super::dbgsol::X.read().unwrap().is_empty() {
+            let n = { let x = super::dbgsol::X.read().unwrap(); if cliquevars.iter().all(|v| (v.col() as usize) < x.len()) { cliquevars.iter().filter(|v| x[v.col() as usize].round() == v.val() as f64).count() } else { 0 } };
+            if n > 1 { super::dbgsol::alarm(format!("clique {:?} origin {origin}", cliquevars.iter().map(|v| (v.col(), v.val())).collect::<Vec<_>>())); }
+        }
         let numcliquevars = cliquevars.len() as i32;
         let cliqueid = match self.freeslots.pop() {
             None => {

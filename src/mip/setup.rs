@@ -512,6 +512,7 @@ impl MipData {
 
     /// runSetup (the MipData is fresh for the presolved model)
     pub fn run_setup(&self) {
+        self.o(399);
         let sc = self.sc();
         // the first LP has not been solved
         self.o(op::LP_NOT_SOLVED_FIRST);

@@ -1114,6 +1114,7 @@ fn solving_report(md: &MipData, r: &CleanupResult, solutionstatus: &str) {
     let o = &md.opts;
     let gap_str = gap_string(r.gap, r.primal_bound, o.mip_rel_gap, o.mip_abs_gap, o.mip_feasibility_tolerance);
     let log = &md.log;
+    super::dbgsol::hist();
     crate::log_user!(log, LogType::Info, "\nSolving report\n");
     let name = glue::model_name(md);
     if !name.is_empty() {

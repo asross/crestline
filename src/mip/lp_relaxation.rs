@@ -1196,6 +1196,15 @@ impl LpRelax {
                 upper += product(weight, lp.row_lower[ru]);
             }
             upper += weight.abs() * m.row_error(row);
+            if super::dbgsol::active(lp.v.num_col as usize) {
+                let x = super::dbgsol::X.read().unwrap();
+                let (inds, vals) = m.row(row);
+                let mut act = CDouble::from(0.0);
+                for (&j, &v) in inds.iter().zip(vals) { act += CDouble::from(v) * x[j as usize]; }
+                let viol = if weight > 0.0 { (act - lp.row_upper[ru]).to_f64() } else { (CDouble::from(lp.row_lower[ru]) - act).to_f64() };
+                let mx = vals.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+                if viol > 1e-9 { DBGROWS.with(|d| d.borrow_mut().push(format!("row {ru} origin {} pool {} index {} weight {weight:e} violation at x {viol:e} (weighted {:e}) sides [{}, {}] entries {} max coefficient {mx}", row.origin, row.cutpoolindex, row.index, viol * weight.abs(), lp.row_lower[ru], lp.row_upper[ru], inds.len()))); }
+            }
             let (inds, vals) = m.row(row);
             for (&j, &v) in inds.iter().zip(vals) {
                 self.row_ap.add(j, product(weight, v));
@@ -1240,6 +1249,39 @@ impl LpRelax {
             self.sync();
             return;
         }
+        if super::dbgsol::active(lp.v.num_col as usize) {
+            let x = super::dbgsol::X.read().unwrap();
+            let act: f64 = self.proof_inds.iter().zip(&self.proof_vals).map(|(&j, &v)| v * x[j as usize]).sum();
+            let rows = DBGROWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
+            if act > upper.to_f64() + 1e-6 || self.proof_inds.len() <= 3 {
+                let line = format!("BEFORE tighten: activity at x {act:?} rhs {:?} entries {:?}\n   rows violated at x: {rows:#?}", upper.to_f64(), self.proof_inds.iter().zip(&self.proof_vals).take(12).collect::<Vec<_>>());
+                DBGPROOF.with(|d| *d.borrow_mut() = line);
+            } else { DBGPROOF.with(|d| d.borrow_mut().clear()); }
+        }
+        let strict = |inds: &[i32], vals: &[f64], rhs: CDouble| -> f64 {
+            let x = super::dbgsol::X.read().unwrap();
+            let mut e = CDouble::from(0.0);
+            for (&j, &v) in inds.iter().zip(vals) { e += CDouble::product(v, x[j as usize]); }
+            (e - rhs).to_f64()
+        };
+        let on = super::dbgsol::active(lp.v.num_col as usize);
+        let (mut e0, mut e1, mut worst) = (0.0, 0.0, (0.0f64, String::new()));
+        if on {
+            e0 = strict(&self.proof_inds, &self.proof_vals, upper);
+            e1 = strict(&self.proof_inds, &self.proof_vals, side(upper).into());
+            for &r in ep_index {
+                let ru = r as usize;
+                let weight = -unsafe { *arr.add(ru) };
+                let (inds, vals) = m.row(&self.rows[ru]);
+                if weight == 0.0 { continue; }
+                let up = weight > 0.0;
+                let b = if up { lp.row_upper[ru] } else { lp.row_lower[ru] };
+                if b.is_infinite() { continue; }
+                let e = strict(inds, vals, b.into());
+                let e = if up { e } else { -e } * weight.abs();
+                if e > worst.0 { worst = (e, format!("row {ru} origin {} weight {weight:e} side {b:?} entries {:?}", self.rows[ru].origin, inds.iter().zip(vals).take(6).collect::<Vec<_>>())); }
+            }
+        }
         let mut rhs = side(upper);
         drop(lb);
         // SAFETY: callbacks of the C++ side
@@ -1252,6 +1294,13 @@ impl LpRelax {
                 &mut rhs,
             );
             self.sh.proof_rhs = rhs;
+            if on {
+                let e2 = strict(&self.proof_inds, &self.proof_vals, rhs.into());
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if (e1 > 1e-25 || e2 > 1e-25) && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                    eprintln!("PROOFERR before rounding {e0:e}, before tightening {e1:e}, after {e2:e}; worst row {:e}: {}", worst.0, worst.1);
+                }
+            }
             if !m.m.parallel_lock {
                 (self.f().extract_cliques)(
                     self.ctx,
@@ -1744,3 +1793,5 @@ mod proof_tests {
         assert_eq!(proof_bound(1.0, -INF, 0.0), None);
     }
 }
+
+thread_local! { pub static DBGROWS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; pub static DBGPROOF: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }

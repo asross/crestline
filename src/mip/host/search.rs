@@ -257,6 +257,17 @@ impl SearchS {
         if gd.infeasible {
             return;
         }
+        let n = self.ms().num_col() as usize;
+        crate::mip::dbgsol::row(n, &inds, &vals, rhs, "LP infeasibility proof");
+        if crate::mip::dbgsol::active(n) {
+            let x = crate::mip::dbgsol::X.read().unwrap();
+            let line = format!("PROOF rhs {rhs:?} activity of x {} entries {}: {:?}\n  local bounds of its columns {:?}\n  global {:?}\n  x {:?}",
+                inds.iter().zip(&vals).map(|(&i, &v)| v * x[i as usize]).sum::<f64>(), inds.len(), inds.iter().zip(&vals).collect::<Vec<_>>(),
+                inds.iter().map(|&i| (self.localdom.col_lower()[i as usize], self.localdom.col_upper()[i as usize])).collect::<Vec<_>>(),
+                inds.iter().map(|&i| (gd.col_lower()[i as usize], gd.col_upper()[i as usize])).collect::<Vec<_>>(),
+                inds.iter().map(|&i| x[i as usize]).collect::<Vec<_>>());
+            LAST_PROOF.with(|l| *l.borrow_mut() = line);
+        }
         self.localdom.conflict_analysis_proof(&inds, &vals, rhs, w.get_conflict_pool(), gd, self.pscost());
         super::sepa::generate_conflict(self.lp(), w.get_cut_pool(), &self.localdom, gd, &mut inds, &mut vals, &mut rhs);
     }
@@ -703,3 +714,5 @@ static SEARCH_FNS: CSearchFns = CSearchFns {
     log_frac_error,
     model,
 };
+
+thread_local! { pub static LAST_PROOF: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }

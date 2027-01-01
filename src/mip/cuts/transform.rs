@@ -544,3 +544,37 @@ impl SepaRound {
         self.aggr.nonzeroinds.is_empty()
     }
 }
+
+impl SepaRound {
+    /// The known solution's value of a column or row slack, transformed or not
+    pub fn dbg_value(&mut self, col: usize, transformed: bool) -> CDouble {
+        let x = crate::mip::dbgsol::X.read().unwrap();
+        let v = if col < self.num_col { CDouble::from(x[col]) } else {
+            let row = col - self.num_col;
+            let mut a = CDouble::default();
+            for k in self.ar_start[row]..self.ar_start[row + 1] { a += CDouble::product(self.ar_value[k], x[self.ar_index[k] as usize]); }
+            a
+        };
+        if !transformed { return v; }
+        let (lb, ub) = self.bounds(col);
+        let d = self.cols[col];
+        match d.bound_type {
+            K_SIMPLE_LB => v - lb,
+            K_SIMPLE_UB => ub - v,
+            K_VARIABLE_LB => { let b = self.vlb[col]; v - (CDouble::product(b.coef, x[d.vlb_col as usize]) + b.constant) }
+            _ => { let b = self.vub[col]; CDouble::product(b.coef, x[d.vub_col as usize]) + b.constant - v }
+        }
+    }
+    /// How much the row excludes the known solution, and its lowest value (value, column, bound type)
+    pub fn dbg_row(&mut self, inds: &[i32], vals: &[f64], rhs: f64, transformed: bool) -> (f64, (f64, i32, String)) {
+        let mut e = CDouble::from(-rhs);
+        let mut low = (0.0, -1, String::new());
+        for (&j, &v) in inds.iter().zip(vals) {
+            if v == 0.0 { continue; }
+            let x = self.dbg_value(j as usize, transformed);
+            e += x * v;
+            if transformed && x.to_f64() < low.0 { let d = self.cols[j as usize]; low = (x.to_f64(), j, format!("type {:?} coefficient {v:?} bounds {:?} variable bound {:?} column {} at x {:?}", d.bound_type, self.bounds(j as usize), if d.bound_type == K_VARIABLE_LB { (self.vlb[j as usize].coef, self.vlb[j as usize].constant, d.vlb_col) } else if d.bound_type == K_VARIABLE_UB { (self.vub[j as usize].coef, self.vub[j as usize].constant, d.vub_col) } else { (0.0, 0.0, -1) }, if d.integral { "integral" } else { "continuous" }, self.dbg_value(j as usize, false).to_f64())); }
+        }
+        (e.to_f64(), low)
+    }
+}

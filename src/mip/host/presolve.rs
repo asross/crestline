@@ -359,6 +359,7 @@ extern "C" fn h_set_lower_bound_zero(c: *mut c_void) {
 /// op 303: HPresolve okSetInput(mipsolver, limit) and run(postSolveStack):
 /// the model status and the presolve status
 pub fn run_mip_presolve(ms: &mut MipSolver, limit: i32) {
+    if crate::mip::dbgsol::SUB.with(|s| s.get()) == 0 { crate::mip::dbgsol::X.write().unwrap().clear(); }
     let d = ms.d();
     // okSetInput: the presolved model is a copy of the model, or has the
     // global domain's bounds

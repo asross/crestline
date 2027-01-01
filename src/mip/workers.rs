@@ -92,6 +92,7 @@ impl MipData {
 
     /// HighsMipWorker::addIncumbent
     pub fn worker_add_incumbent(&self, w: &Worker, sol: &[f64], solobj: f64, source: i32) -> bool {
+        if super::dbgsol::found(if super::dbgsol::SUB.with(|s| s.get()) == 0 { solobj } else { f64::INFINITY }, source) { return false; }
         if solobj < w.state().upper_bound {
             let (feasible, transformed) = self.worker_transform(w, sol);
             let s = w.state();

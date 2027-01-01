@@ -171,9 +171,11 @@ unsafe extern "C" fn dom_bounds(d: P, lo: *mut *const f64, up: *mut *const f64) 
     *up = dom(d).col_upper().as_ptr();
 }
 unsafe extern "C" fn dom_change_bound(d: P, chg: DomChg, reason: Reason) {
+    let _free = crate::mip::dbgsol::Free::new();
     dom(d).change_bound(chg, reason);
 }
 unsafe extern "C" fn dom_fix_col(d: P, col: i32, val: f64, reason: Reason) {
+    let _free = crate::mip::dbgsol::Free::new();
     dom(d).fix_col(col, val, reason);
 }
 unsafe extern "C" fn dom_propagate(d: P) -> bool {
@@ -352,7 +354,9 @@ unsafe extern "C" fn sub_mip(m: P, w: P, spec: *const SubMipSpec, r: *mut SubMip
         prof.start(prof::SUB_SOLVER_SUB_MIP);
     }
     prof.set_submip(true);
+    crate::mip::dbgsol::SUB.with(|s| s.set(s.get() + 1));
     run(&mut sub);
+    crate::mip::dbgsol::SUB.with(|s| s.set(s.get() - 1));
     if prof.sub_solver() {
         crate::io::log::c_stdout_flush(
             format!(
@@ -1761,6 +1765,50 @@ unsafe fn setup_op(ms: &mut MipSolver, which: i32, _w: P, i: i64, _x: f64) -> f6
             crate::lp_data::run::report_presolve_reductions(&ms.log, ms.opts.output_flag, d.presolve_status, from, to);
         }
         305 => d.get_lp().set_solved_first_lp(false),
+        399 => {
+            if ms.submip { return 0.0; }
+            use crate::mip::dbgsol as dbg;
+            dbg::X.write().unwrap().clear();
+            let Ok(f) = std::env::var("DBGSOLFILE") else { return 0.0 };
+            if dbg::ORIG.read().unwrap().is_empty() {
+                *dbg::ORIG.write().unwrap() = std::fs::read_to_string(f).unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+            }
+            let x = super::presolve::reduced_primal(&d.postsolve_stack, &dbg::ORIG.read().unwrap());
+            let m = ms.model();
+            let mut act = vec![0.0; m.num_row as usize];
+            let mut obj = m.offset;
+            let mut bad = 0.0f64;
+            for c in 0..m.num_col as usize {
+                obj += m.col_cost[c] * x[c];
+                bad = bad.max(m.col_lower[c] - x[c]).max(x[c] - m.col_upper[c]);
+                for k in m.a.start[c] as usize..m.a.start[c + 1] as usize { act[m.a.index[k] as usize] += m.a.value[k] * x[c]; }
+            }
+            let mut rb = 0.0f64;
+            for r in 0..act.len() { rb = rb.max(m.row_lower[r] - act[r]).max(act[r] - m.row_upper[r]); }
+            eprintln!("DBGSOL model {} x {}: objective {obj}, bound violation {bad}, row violation {rb}, cutoff {}", m.num_row, m.num_col, d.sc.upper_limit);
+            if bad > 1e-5 || rb > 1e-5 { dbg::alarm("the presolved model excludes x".into()); }
+            *dbg::XOBJ.write().unwrap() = obj - m.offset;
+            // the cuts that came through presolve
+            {
+                let pool = d.get_cut_pool();
+                let n = pool.pool().dbg_rows();
+                let (mut active, mut wrong) = (0, 0);
+                for i in 0..n {
+                    let (inds, vals) = pool.get_cut(i);
+                    if inds.is_empty() { continue; }
+                    active += 1;
+                    let act: f64 = inds.iter().zip(vals).map(|(&j, &v)| v * x[j as usize]).sum();
+                    let big = vals.iter().fold(1f64, |m, v| m.max(v.abs()));
+                    if act > pool.rhs(i) + 2e-6 * big {
+                        wrong += 1;
+                        eprintln!("WRONG CUT {i} after presolve: activity {act} > {} by {:e}, {} entries: {:?}", pool.rhs(i), act - pool.rhs(i), inds.len(),
+                            inds.iter().zip(vals).map(|(&j, &v)| (j, v, x[j as usize], m.col_lower[j as usize], m.col_upper[j as usize], m.integrality[j as usize])).collect::<Vec<_>>());
+                    }
+                }
+                eprintln!("CUTS after presolve: {active}, wrong {wrong}");
+            }
+            *dbg::X.write().unwrap() = x;
+        }
         306 => {
             let x = super::presolve::reduced_primal(&d.postsolve_stack, &ms.solution);
             d.vecs.set_f64(crate::mip::mip_data::vec::INCUMBENT, &x);

@@ -1640,6 +1640,9 @@ impl<'a> Dom<'a> {
     }
 
     pub(crate) fn set_infeasible(&mut self, kind: i32, index: i32) {
+        if super::dbgsol::active(unsafe { self.col_lower.get() }.len()) && super::dbgsol::inside(unsafe { self.col_lower.get() }, unsafe { self.col_upper.get() }) {
+            super::dbgsol::alarm(format!("set_infeasible with x inside: kind {kind} index {index} cutoff {}", self.upper_limit));
+        }
         *self.infeasible = true;
         *self.infeasible_pos = self.domchgstack.len() as i32;
         *self.infeasible_reason = Reason { kind, index };
@@ -2043,6 +2046,29 @@ impl<'a> Dom<'a> {
     /// the column and value of such a fixing, if any
     pub fn change_bound_no_implications(&mut self, mut chg: DomChg, reason: Reason) -> Option<(i32, i32)> {
         let col = chg.column as usize;
+        let detail = || {
+            let k = reason.kind;
+            let mut o = format!("{} cut pools, {} conflict pools; ", self.cutpools.len(), self.conflictpools.len());
+            let (lo, up) = unsafe { (self.col_lower.get(), self.col_upper.get()) };
+            let x = super::dbgsol::X.read().unwrap();
+            let (inds, vals, rhs, what): (Vec<i32>, Vec<f64>, f64, String) = if k >= 0 && (k as usize) < self.cutpools.len() {
+                let (cp, i) = (self.cutpool(k as usize), reason.index as usize);
+                let [a, b] = cp.ar_range[i];
+                (cp.ar_index[a as usize..b as usize].to_vec(), cp.ar_value[a as usize..b as usize].to_vec(), cp.rhs[i],
+                    format!("cut {i} of pool {k}: stored min activity {:?} ({} infinite), threshold {:?}", cp.activitycuts[i].to_f64(), cp.activitycutsinf[i], cp.capacity_threshold[i]))
+            } else if k == -2 - 1 || k == -4 {
+                let (a, b) = self.row(reason.index as usize);
+                (a.to_vec(), b.to_vec(), self.row_upper[reason.index as usize], format!("row {} [{}, {}]", reason.index, self.row_lower[reason.index as usize], self.row_upper[reason.index as usize]))
+            } else {
+                return o;
+            };
+            let min: f64 = inds.iter().zip(&vals).map(|(&j, &v)| if v > 0.0 { v * lo[j as usize] } else { v * up[j as usize] }).sum();
+            let at: f64 = inds.iter().zip(&vals).map(|(&j, &v)| v * x[j as usize]).sum();
+            o += &format!("{what}\n  true min activity {min:?}, activity at x {at:?}, rhs {rhs:?}\n  (col, coefficient, x, lower, upper): {:?}",
+                inds.iter().zip(&vals).map(|(&j, &v)| (j, v, x[j as usize], lo[j as usize], up[j as usize])).collect::<Vec<_>>());
+            o
+        };
+        super::dbgsol::change(unsafe { self.col_lower.get() }, unsafe { self.col_upper.get() }, col, chg.boundval, chg.boundtype == UPPER, reason.kind, reason.index, self.upper_limit, detail);
         let prev_pos;
         let stacksize = self.domchgstack.len() as i32;
         let integral = !self.is_continuous(col);
@@ -2640,6 +2666,7 @@ impl Ctx {
     /// setDomainChangeStack (branching = None) / setDomainChangeStack with
     /// branching positions
     pub fn set_domain_change_stack(&mut self, stack: &[DomChg], branching: Option<&[i32]>, symmetry: bool) {
+        let _free = super::dbgsol::Free::new();
         {
             let mut d = self.dom();
             *d.infeasible = false;

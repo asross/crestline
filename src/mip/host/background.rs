@@ -139,6 +139,7 @@ pub unsafe fn start(ms: &MipSolver, worker: &WorkerS, spec: &SubMipSpec, fixing_
     let thread = std::thread::Builder::new()
         .stack_size(8 << 20)
         .spawn(move || {
+            crate::mip::dbgsol::SUB.with(|s| s.set(1));
             let own = own;
             let Sendable((mut sub_mip, (host, terminator, level), (cliques, implications, copied), stop)) = own;
             crate::parallel::initialize_thread(1);
