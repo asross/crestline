@@ -399,7 +399,7 @@ def job(a, src, key, tmp, out):
         return
     s = int(lp.sense_)
     tl, gap = TL[src], GAP[src]
-    var = VARIANTS[zlib.crc32(f'{src}{key}'.encode()) % len(VARIANTS)]
+    var = a.variant or VARIANTS[zlib.crc32(f'{src}{key}'.encode()) % len(VARIANTS)]
     refs = [solve('highs', a.highs, path, '', tl, gap, lp, tmp), solve('scip', None, path, '', tl, gap, lp, tmp)]
     for opts in ('', var):
         c = solve('crest', a.crest, path, opts, tl, gap, lp, tmp)
@@ -487,6 +487,7 @@ if __name__ == '__main__':
     r.add_argument('--highs', required=True)
     r.add_argument('--sources', default='random:100')
     r.add_argument('--shard', default='0/1')
+    r.add_argument('--variant', help='crest options for every model instead of its variant, e.g. threads=4')
     m = sp.add_parser('make')
     m.add_argument('src')
     m.add_argument('key')

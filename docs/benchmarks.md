@@ -138,7 +138,8 @@ buildingenergy).
 not speed: a wrong status, a dual bound past a feasible solution, or an
 infeasible "solution". Each model is solved by crest twice (default
 options, and one variant drawn from the model's key: presolve off, another
-seed, 2 threads, symmetry off, or the C++ app's paths), by the HiGHS
+seed, 2 threads, symmetry off, or the C++ app's paths; the input `variant`
+gives all models the same one, e.g. `threads=4`), by the HiGHS
 release (default options, and the same variant: the *twin*) and by SCIP,
 at `mip_rel_gap` 0 (small models) or 1e-6. Every solution file is checked
 against the model (bounds, integrality, rows; absolute 1e-6, as HiGHS). A
