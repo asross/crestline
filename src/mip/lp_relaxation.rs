@@ -773,6 +773,11 @@ impl LpRelax {
         }
     }
 
+    /// The cuts of a pool that are rows of this LP
+    pub fn cuts_of_pool(&self, pool: i32) -> Vec<i32> {
+        self.rows.iter().filter(|r| r.origin == ROW_CUT && r.cutpoolindex == pool).map(|r| r.index).collect()
+    }
+
     pub fn notify_cut_pools_lp_copied(&self, n: i32) {
         let mb = self.mip();
         let m = mb.get();

@@ -2021,6 +2021,46 @@ In the tree search the same steps give little on small models, whose LPs
 have few rows to pass over: 1-8% more nodes on pk1, mas76, gen-ip002 and
 gen-ip054.
 
+## Tree growth in the parallel search (2026-12-31)
+
+With four threads instead of one, the trees of 42 MIPLIB models (over 200
+nodes, solved either way in 300 s) grew to 1.69 times their size; popso
+0.19's to 1.16. So four threads (on arm64 runners) were 1.4 times as fast
+as one (on x86-64 runners), popso's 3 times. The cause was found with
+`mip_search_simulate_concurrency = true`: the workers take turns on one
+thread, so a run is repeatable and its time is the total work. The two
+models that grew most, nodes and work (instruction clock, geometric mean of
+5 seeds):
+
+| | neos-2978193-inde | neos-3627168-kasai |
+|---|---|---|
+| one worker | 2,219, 19 s | 2,218, 19 s |
+| seven, as in 1.15.1 but for the order of the two cut pools | 4,790, 39 s (4 seeds) | 6,387, 39 s (4 seeds) |
+| + they see the shared cuts that are in other LPs (HiGHS #3986) | 7,309, 58 s | 4,328, 28 s |
+| ... with one worker per round, in turn, and everything exchanged after each | 4,141, 35 s | 4,033, 29 s |
+| + an LP takes all violated cuts of the other LPs | 2,908, 25 s | 2,977, 22 s |
+| + each worker keeps its conflict scores (HiGHS #3986) | 2,333, 21 s | 2,570, 20 s |
+
+The fourth row is the telling one: without any concurrency the trees were
+still nearly twice as large. Each worker has an LP of its own, which meets only
+every seventh node, and a separation round adds a few cuts that are not
+similar to each other. So no LP got as strong as the one LP of a single
+worker, which keeps what 2,000 nodes have found.
+
+On the 153 MIPLIB models with a tree (300 s, four threads, arm64) 73 are
+solved instead of 65, in 0.947 [0.903, 0.985] of the time (run 53092023489).
+Where both solve a model, it takes 0.86 [0.78, 0.96] of the nodes and 0.90
+[0.84, 0.97] of the time of the version in the second row (run 53072732079).
+
+Tried, no gain over the 153 models with a tree (300 s, four threads):
+heuristics of every worker at any node, or already while the search starts
+with rounds of 1 to 80 nodes (1.003, 0.999); as many workers as threads
+instead of 1.7 times as many (1.02); pseudocosts, cutoff and global bounds
+shared during a round; a round of up to a quarter, half or all of the tree's
+nodes instead of an eighth (1.000, 0.986, 0.999). Shared pools that age by
+the nodes of a round, not by rounds: up to twice the nodes per second on
+tiny models, larger trees on others.
+
 ## Other platforms
 
 - **gcc / libstdc++.** With the `libstdcxx` and `no_fma` features, Crestline

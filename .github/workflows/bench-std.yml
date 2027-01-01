@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "miplib (240), miplib-easy (66), mipfeas (233) or lp (miplib)"
+        description: "miplib (240), miplib-easy (66), collection (518), mipfeas (233) or lp (miplib)"
       solvers:
-        description: "Comma-separated: crest, highs, highs-src (highs built with crest's flags; highs-src@COMMIT: that HiGHS commit or tag), scip, popso, cbc (crest,highs,scip); crestX: crest again, with options crestX:K=V; highsX likewise for the highs release (e.g. highsP:parallel=on, its parallel tree search)"
+        description: "Comma-separated: crest, highs, highs-src (highs built with crest's flags; highs-src@COMMIT: that HiGHS commit or tag), scip, popso, cbc (crest,highs,scip); crestX: crest again, with options crestX:K=V; crestX@REF: another commit; highsX likewise for the highs release (e.g. highsP:parallel=on, its parallel tree search)"
       time_limit:
         description: "Time limit, s (300)"
       threads:
@@ -83,6 +83,12 @@ jobs:
           fi
           cargo build --release --bin crest
           mkdir -p out && cp target/release/crest out/
+          # crestX@REF: another commit, built the same way
+          for x in ${SOLVERS//,/ }; do
+            case $x in crest*@*) ;; *) continue;; esac
+            git fetch -q --depth 1 origin "${x#*@}" && git checkout -q FETCH_HEAD
+            cargo build --release --bin crest && cp target/release/crest "out/$x"
+          done
       # highs-src: the HiGHS release (or another commit) built as the release
       # binary is (release-cpack.yml), plus crest's target CPU and LTO, to
       # separate algorithm from build flags
@@ -154,7 +160,7 @@ jobs:
             trap "kill $! 2>/dev/null" EXIT
           fi
           s=; for x in ${SOLVERS//,/ }; do
-            case $x in crest*) s+=$x=bins/crest,;; highs-src*) s+=$x=bins/$x,;; highs*) s+=$x=highs/bin/highs,;; *) s+=$x,;; esac
+            case $x in crest*@*) s+=$x=bins/$x,;; crest*) s+=$x=bins/crest,;; highs-src*) s+=$x=bins/$x,;; highs*) s+=$x=highs/bin/highs,;; *) s+=$x,;; esac
           done
           python3 bench/std.py run results-$ARCH-$SHARD.jsonl --suite "$SUITE" --solvers "$s" --tl "$TIME_LIMIT" \
             --threads "$THREADS" --shard "$SHARD/$SHARDS" ${SELECT:+--select $SELECT} ${OPTIONS:+--opts $OPTIONS}

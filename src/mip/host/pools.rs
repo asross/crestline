@@ -191,7 +191,9 @@ impl CutPoolS {
         cutset.ar_start[n] = offset as i32;
     }
 
-    /// separate(sol, domain, cutset, feastol, cutpools, thread_safe)
+    /// separate(sol, domain, cutset, feastol, cutpools); `shared`: the pool
+    /// that all workers share and its cuts in this LP, if this is a
+    /// worker's own
     pub fn separate(
         &self,
         sol: &[f64],
@@ -199,36 +201,20 @@ impl CutPoolS {
         cutset: &mut CutSet,
         feastol: f64,
         cutpools: &[super::Own<CutPoolS>],
-        thread_safe: bool,
+        shared: Option<(&CutPoolS, &[i32])>,
     ) {
         let pools: Vec<*const CutPool> = cutpools.iter().map(|p| p.rs as *const CutPool).collect();
-        let mut num = 0;
-        // SAFETY: the live pools and the vectors of the given lengths
-        let cuts = unsafe {
-            cpf::highs_rs_cutpool_separate(
-                self.rs,
-                sol.as_ptr(),
-                sol.len() as i32,
-                domain.col_lower().as_ptr(),
-                domain.col_upper().as_ptr(),
-                cutset.cutindices.as_ptr(),
-                cutset.cutpools.as_ptr(),
-                cutset.num_cuts() as i32,
-                feastol,
-                pools.as_ptr(),
-                pools.len() as i32,
-                thread_safe,
-                &mut num,
-            )
+        let old: Vec<(i32, i32)> = cutset.cutindices.iter().copied().zip(cutset.cutpools.iter().copied()).collect();
+        let shared_rs = shared.map(|(s, in_lp)| (s.rs as *const CutPool, in_lp));
+        // SAFETY: the live pools
+        let new = unsafe {
+            CutPool::separate(self.rs, sol, domain.col_lower(), domain.col_upper(), &old, feastol, &pools, shared_rs)
         };
-        if num == -1 {
-            return;
+        let Some(new) = new else { return };
+        for pool in std::iter::once(self).chain(shared.map(|(s, _)| s)) {
+            let cuts: Vec<i32> = new.iter().filter(|c| std::ptr::eq(pools[c.1 as usize], pool.rs)).map(|c| c.0).collect();
+            pool.append_cuts(cutset, &cuts, 0);
         }
-        // SAFETY: the buffer of num cuts
-        let c = unsafe { crate::ffi::sl(cuts, num) }.to_vec();
-        self.append_cuts(cutset, &c, 0);
-        // SAFETY: the buffer from separate
-        unsafe { cpf::highs_rs_cutpool_free_buf(cuts as *mut i32, num) };
     }
 
     /// separateLpCutsAfterRestart
