@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "miplib (240), miplib-easy (66), mipfeas (233) or lp (miplib)"
+        description: "miplib (240), miplib-easy (66), collection (518), mipfeas (233) or lp (miplib)"
       solvers:
-        description: "Comma-separated: crest, highs, highs-src (highs built with crest's flags; highs-src@COMMIT: that HiGHS commit or tag), scip, popso, cbc (crest,highs,scip); crestX: crest again, with options crestX:K=V; highsX likewise for the highs release (e.g. highsP:parallel=on, its parallel tree search)"
+        description: "Comma-separated: crest, highs, highs-src (highs built with crest's flags; highs-src@COMMIT: that HiGHS commit or tag), scip, popso, cbc (crest,highs,scip); crestX: crest again, with options crestX:K=V; crestX@REF: another commit; highsX likewise for the highs release (e.g. highsP:parallel=on, its parallel tree search)"
       time_limit:
         description: "Time limit, s (300)"
       threads:

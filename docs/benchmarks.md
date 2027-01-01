@@ -10,6 +10,7 @@ runners (x86_64 and arm64), to track Crestline against existing solvers.
 |---|---|---|
 | `miplib` | 240 | the [MIPLIB 2017](https://miplib.zib.de) benchmark set |
 | `miplib-easy` | 66 | those HiGHS 1.15.1 solves in under 60 s in the MIPFEAS logs (i9-285K) |
+| `collection` | 518 | the easy models of the MIPLIB 2017 collection outside both versions of the benchmark set: to check changes on models they were not tuned on |
 | `mipfeas` | 233 | MIPFEAS: the benchmark set less its 7 infeasible instances |
 | `lp` | 249 | LP relaxations of the benchmark set (`solve_relaxation`), and 9 models of [Mittelmann's LP test set](https://plato.asu.edu/ftp/lptestset/) that are not MIPLIB relaxations |
 

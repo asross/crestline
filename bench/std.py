@@ -9,6 +9,7 @@
 Suites (instances are downloaded at run time into --cache, never committed):
   miplib       MIPLIB 2017 benchmark set (240), from miplib.zib.de
   miplib-easy  the 66 of them HiGHS 1.15.1 solves in < 60 s (MIPFEAS logs, i9-285K)
+  collection   the easy models of the MIPLIB 2017 collection outside the benchmark sets (518)
   mipfeas      MIPFEAS: the benchmark set less its 7 infeasible instances (233)
   lp           LP relaxations of the MIPLIB benchmark set (solve_relaxation)
                + Mittelmann LP test set models (plato.asu.edu/ftp/lptestset)
@@ -77,12 +78,15 @@ def solu(cache):
 
 def instances(suite, cache):
     """[(name, url, is_lp)]"""
-    bench = [l.strip()[:-len('.mps.gz')] for l in open(fetch(f'{MIPLIB}/downloads/benchmark-v2.test', f'{cache}/benchmark-v2.test')) if l.strip()]
+    test = lambda f: [l.strip()[:-len('.mps.gz')] for l in open(fetch(f'{MIPLIB}/downloads/{f}.test', f'{cache}/{f}.test')) if l.strip()]
+    bench = test('benchmark-v2')
     mip = lambda ns: [(n, f'{MIPLIB}/WebData/instances/{n}.mps.gz', False) for n in ns]
     if suite == 'miplib':
         return mip(bench)
     if suite == 'miplib-easy':
         return mip(EASY)
+    if suite == 'collection':
+        return mip(sorted(set(test('collection-v1')) & set(test('easy-v20')) - set(bench) - set(test('benchmark-v1'))))
     if suite == 'mipfeas':
         ref = solu(cache)
         return mip([n for n in bench if ref.get(n, ('',))[0] != 'inf'])
