@@ -845,7 +845,7 @@ pub const RECORDS: &[Meta] = &[
         type_: BOOL,
         advanced: false,
         name: "mip_concurrent_helper",
-        description: "Whether, when graph LNS runs, to use a second thread (unless threads is 1) to race IPX against the dual simplex on the first root LP and to run graph LNS alongside the MIP solver: this makes the solve non-deterministic",
+        description: "Whether, when graph LNS runs, to use a second thread (unless threads is 1) to race IPX against the dual simplex on the first root LP and to run graph LNS alongside the MIP solver; from three threads the race also runs without graph LNS: this makes the solve non-deterministic",
         bool_default: true,
         int: (0, 0, 0),
         dbl: (0.0, 0.0, 0.0),

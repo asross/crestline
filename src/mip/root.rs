@@ -302,7 +302,11 @@ impl MipData {
             }
             self.o(op::LP_FIRST_SOLVE_SETUP);
             // with a core to spare, IPX races the dual simplex on a large
-            // first LP
+            // first LP. (Without the concurrent LNS helper the second of
+            // two threads is busy with the analytic center and the
+            // symmetries: from three on.)
+            let spare = self.ob(op::USE_CONCURRENT_HELPER)
+                || (o.mip_concurrent_helper && !self.submip && !self.concurrent_helper && crate::parallel::num_threads() >= 3);
             let nnz = self.a_start()[self.num_col as usize];
             let no_basis = !self.ob(op::FIRSTROOTBASIS_VALID) && nnz >= 10000;
             let race = if no_basis && o.mip_root_lp_ipx && !self.submip {
@@ -310,7 +314,7 @@ impl MipData {
             } else {
                 // not in a deterministic solve: which solver wins depends on
                 // the timing
-                (no_basis && self.ob(op::USE_CONCURRENT_HELPER) && !o.mip_deterministic) as i64
+                (no_basis && spare && !o.mip_deterministic) as i64
             };
             self.oi(op::LP_SET_RACE_IPX, race);
             let mut status = self.eval_root_lp_timed(w);
