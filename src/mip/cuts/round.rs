@@ -23,6 +23,7 @@
 use crate::hvector::OwnedHVec;
 use crate::lp_data::lp_handle::LpHandle;
 use crate::mip::domain::HIGHS_1_15;
+use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
 use crate::util::sparse_vector_sum::HighsSparseVectorSum;
 use std::ffi::c_void;
@@ -55,7 +56,7 @@ impl VarBound {
         if self.constant.is_infinite() || coef.is_infinite() {
             return self.constant + coef;
         }
-        (crate::util::cdouble::CDouble::from(self.constant) + coef).to_f64()
+        (CDouble::from(self.constant) + coef).to_f64()
     }
 }
 
@@ -258,6 +259,9 @@ pub struct SepaRound {
     pub vectorsum: HighsSparseVectorSum,
     /// HighsLpAggregator's vectorsum
     pub aggr: HighsSparseVectorSum,
+    /// what the terms dropped from it can add to its side, and to that of
+    /// its negative
+    pub aggr_dropped: [CDouble; 2],
 }
 
 impl SepaRound {
@@ -303,6 +307,7 @@ impl SepaRound {
             generation: 0,
             vectorsum: HighsSparseVectorSum::new(n),
             aggr: HighsSparseVectorSum::new(n),
+            aggr_dropped: [CDouble::default(); 2],
         });
         r.copy_rows();
         r.setup();
@@ -381,6 +386,17 @@ impl SepaRound {
         d.lb = lb;
         d.ub = ub;
         d.gen = self.generation;
+        // (a variable bound beyond the column's own would leave a distance
+        // to it that exceeds ub - lb)
+        if !HIGHS_1_15 && col < self.num_col {
+            let (vub, vlb) = (d.vub_col, d.vlb_col);
+            if vub != -1 && self.vub[col].max_value() > ub {
+                self.cleanup_vub(col, ub);
+            }
+            if vlb != -1 && self.vlb[col].min_value() < lb {
+                self.cleanup_vlb(col, lb);
+            }
+        }
         (lb, ub)
     }
 
