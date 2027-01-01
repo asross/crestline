@@ -1107,7 +1107,7 @@ unsafe fn analytic_center(d: &mut SolverData) {
 }
 
 /// the driver's operations of driver.rs (mod op)
-unsafe fn driver_op(ms: &mut MipSolver, which: i32, _w: P, i: i64, x: f64) -> f64 {
+unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f64 {
     let d = ms.d();
     let prof = ms.prof;
     let lock = d.parallel_lock_active();
@@ -1261,6 +1261,23 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, _w: P, i: i64, x: f64) -> f6
             return is_best as i32 as f64;
         }
         231 => return d.worker(i as usize).search().get_current_estimate(),
+        297 => {
+            let w = d.worker(i as usize);
+            w.search().open_nodes_to_queue(&mut *w.nodequeue);
+            return w.nodequeue.best_estimate();
+        }
+        298 => {
+            let w = d.worker(i as usize);
+            let own;
+            let n = if wp.is_null() {
+                own = w.nodequeue.pop_node(false);
+                &own
+            } else {
+                // SAFETY: the driver's node, alive during the call
+                &*(wp as *const crate::mip::nodequeue::OpenNode)
+            };
+            w.search().install_node(&n.domchgstack, &n.branchings, n.lower_bound, n.estimate, n.depth);
+        }
         232 => {
             if !lock {
                 prof.start(prof::EVALUATE_NODE1);
