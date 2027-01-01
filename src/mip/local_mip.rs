@@ -15,7 +15,9 @@
 use super::concurrent::physical_cores;
 use super::glue::{source, MipData};
 use crate::parallel::num_threads;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 const INF: f64 = f64::INFINITY;
 /// A row is satisfied within this (the solver accepts a solution at 1e-6)
@@ -47,6 +49,8 @@ const CHECK_EFFORT: i64 = 100_000;
 const EFFORT_PER_NONZERO: f64 = 4096.0;
 const MIN_EFFORT: f64 = 1e7;
 const MAX_EFFORT: f64 = 1e9;
+/// Times that for the searches beside the first LP and the root cuts
+const LASTING: i64 = 40;
 
 /// min c x, integer and continuous columns, rows by row
 pub struct Model<'a> {
@@ -85,6 +89,14 @@ pub struct Stats {
     pub first_effort: i64,
     /// Without a solution: the fewest violated rows met
     pub min_violated: usize,
+}
+
+/// What a search does next (see run)
+pub enum Check {
+    GoOn,
+    Stop,
+    /// It goes on from this better solution and objective
+    From(Vec<f64>, f64),
 }
 
 struct Rng(u64);
@@ -680,7 +692,7 @@ impl<'a> Search<'a> {
         self.recompute();
     }
 
-    fn run(&mut self, lim: &Limits, stop: &mut dyn FnMut() -> bool, report: &mut dyn FnMut(&[f64], f64)) -> Stats {
+    fn run(&mut self, lim: &Limits, check: &mut dyn FnMut(f64) -> Check, report: &mut dyn FnMut(&[f64], f64)) -> Stats {
         let mut stats = Stats { first_effort: -1, ..Default::default() };
         for j in 0..self.x.len() {
             self.x[j] = self.clamped(j, lim.start.map_or(0.0, |x| x[j]));
@@ -708,8 +720,16 @@ impl<'a> Search<'a> {
                     report(&self.best_x, self.best_obj);
                     (pending, last_report) = (false, self.effort);
                 }
-                if stop() {
-                    break;
+                match check(if self.found { self.best_obj } else { INF }) {
+                    Check::GoOn => {}
+                    Check::Stop => break,
+                    Check::From(x, obj) => {
+                        (self.found, self.best_obj, self.best_x) = (true, obj, x);
+                        self.target = self.target_below(obj);
+                        pending = false;
+                        self.restart();
+                        progress = self.effort;
+                    }
                 }
             }
             if self.effort - progress > lim.stall_effort {
@@ -773,10 +793,135 @@ impl<'a> Search<'a> {
     }
 }
 
-/// Searches; `stop` is asked now and then, `report` gets the first solution
-/// and better ones as they come (not every one), with their objectives
-pub fn solve(p: &Model, lim: &Limits, stop: &mut dyn FnMut() -> bool, report: &mut dyn FnMut(&[f64], f64)) -> Stats {
-    Search::new(p, lim.seed).run(lim, stop, report)
+/// Searches; `check` is asked now and then, with the best objective so far,
+/// `report` gets the first solution and better ones as they come (not every
+/// one), with their objectives
+pub fn solve(
+    p: &Model,
+    lim: &Limits,
+    check: &mut dyn FnMut(f64) -> Check,
+    report: &mut dyn FnMut(&[f64], f64),
+) -> Stats {
+    Search::new(p, lim.seed).run(lim, check, report)
+}
+
+/// The arrays of a Model
+struct OwnedModel {
+    col: [Vec<f64>; 3],
+    col_integer: Vec<bool>,
+    row: [Vec<f64>; 2],
+    ar_start: Vec<i32>,
+    ar_index: Vec<i32>,
+    ar_value: Vec<f64>,
+}
+
+impl OwnedModel {
+    fn new(p: &Model) -> Self {
+        OwnedModel {
+            col: [p.col_lower.to_vec(), p.col_upper.to_vec(), p.col_cost.to_vec()],
+            col_integer: p.col_integer.to_vec(),
+            row: [p.row_lower.to_vec(), p.row_upper.to_vec()],
+            ar_start: p.ar_start.to_vec(),
+            ar_index: p.ar_index.to_vec(),
+            ar_value: p.ar_value.to_vec(),
+        }
+    }
+    fn view(&self) -> Model<'_> {
+        Model {
+            col_lower: &self.col[0],
+            col_upper: &self.col[1],
+            col_cost: &self.col[2],
+            col_integer: &self.col_integer,
+            row_lower: &self.row[0],
+            row_upper: &self.row[1],
+            ar_start: &self.ar_start,
+            ar_index: &self.ar_index,
+            ar_value: &self.ar_value,
+        }
+    }
+}
+
+struct Shared {
+    model: OwnedModel,
+    stop: AtomicBool,
+    /// the best solution and its objective, the searches' or the solver's
+    best: Mutex<(Vec<f64>, f64)>,
+    /// the objective's bits, for a look without the lock
+    best_obj: AtomicU64,
+}
+
+impl Shared {
+    fn best_obj(&self) -> f64 {
+        f64::from_bits(self.best_obj.load(Relaxed))
+    }
+    fn offer(&self, x: &[f64], obj: f64) {
+        let mut best = self.best.lock().unwrap();
+        if obj < best.1 {
+            *best = (x.to_vec(), obj);
+            self.best_obj.store(obj.to_bits(), Relaxed);
+        }
+    }
+}
+
+/// Searches on threads of their own that go on beside the first LP and the
+/// root cuts (from three threads on). On large models these take minutes,
+/// and there the searches go on finding better solutions. They share the
+/// best one with each other and the solver.
+pub struct Beside {
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Beside {
+    /// `others` searches from other seeds, of which `lasting` go on for
+    /// longer than the limits
+    fn start(p: &Model, lim: &Limits, others: usize, lasting: usize) -> Self {
+        let shared = Arc::new(Shared {
+            model: OwnedModel::new(p),
+            stop: AtomicBool::new(false),
+            best: Mutex::new((lim.start.map_or(Vec::new(), |x| x.to_vec()), lim.cutoff)),
+            best_obj: AtomicU64::new(lim.cutoff.to_bits()),
+        });
+        let (seed, effort, stall_effort, cutoff) = (lim.seed, lim.effort, lim.stall_effort, lim.cutoff);
+        let threads = (1..=others as u64)
+            .map(|k| {
+                let sh = Arc::clone(&shared);
+                let longer = if k <= lasting as u64 { LASTING } else { 1 };
+                std::thread::spawn(move || {
+                    let p = sh.model.view();
+                    let start = sh.best.lock().unwrap().0.clone();
+                    let lim = Limits {
+                        seed: seed + (k << 32),
+                        effort: effort * longer,
+                        stall_effort: stall_effort * longer,
+                        start: (!start.is_empty()).then_some(&start),
+                        cutoff,
+                    };
+                    let mut check = |obj| {
+                        if sh.stop.load(Relaxed) {
+                            Check::Stop
+                        } else if sh.best_obj() < obj {
+                            let best = sh.best.lock().unwrap();
+                            Check::From(best.0.clone(), best.1)
+                        } else {
+                            Check::GoOn
+                        }
+                    };
+                    solve(&p, &lim, &mut check, &mut |x, obj| sh.offer(x, obj));
+                })
+            })
+            .collect();
+        Beside { shared, threads }
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Relaxed);
+        for t in self.threads.drain(..) {
+            t.join().expect("a local search");
+        }
+    }
 }
 
 impl MipData {
@@ -815,6 +960,22 @@ impl MipData {
             cutoff: self.sc().upper_bound,
         };
         let t0 = self.timer_read();
+        let threads = num_threads() as usize;
+        if self.background_possible() {
+            let others = threads.min(physical_cores()).max(2) - 1;
+            let beside = Beside::start(&p, &lim, others, others.min(threads - 2));
+            let st = solve(&p, &lim, &mut |_| if self.check_limits_rs(0) { Check::Stop } else { Check::GoOn }, &mut |x, _| {
+                self.try_solution_rs(x, source::LOCAL_MIP);
+            });
+            self.log_local_mip(&st, t0);
+            self.sc().local_mip = Box::into_raw(Box::new(beside));
+            self.sync_local_mip();
+            // without an objective, one solution is enough
+            if self.sc().upper_bound < INF && p.col_cost.iter().all(|&c| c == 0.0) {
+                self.stop_local_mip();
+            }
+            return;
+        }
         // The other threads have nothing to do yet: the same search from
         // other seeds. Their solutions are taken at the end, best first, so
         // that a solve does not depend on the timing
@@ -833,12 +994,13 @@ impl MipData {
                     let (p, stopped, lim) = (&p, &stopped, Limits { seed: lim.seed + (k << 32), ..lim });
                     s.spawn(move || {
                         let mut best = (INF, Vec::new());
-                        solve(p, &lim, &mut || stopped.load(Relaxed), &mut |x, obj| best = (obj, x.to_vec()));
+                        let mut check = |_| if stopped.load(Relaxed) { Check::Stop } else { Check::GoOn };
+                        solve(p, &lim, &mut check, &mut |x, obj| best = (obj, x.to_vec()));
                         best
                     })
                 })
                 .collect();
-            let st = solve(&p, &lim, &mut || stop(), &mut |x, _| {
+            let st = solve(&p, &lim, &mut |_| if stop() { Check::Stop } else { Check::GoOn }, &mut |x, _| {
                 self.try_solution_rs(x, source::LOCAL_MIP);
             });
             // without an objective, one solution is enough
@@ -856,6 +1018,35 @@ impl MipData {
                 self.try_solution_rs(x, source::LOCAL_MIP);
             }
         }
+        self.log_local_mip(&st, t0);
+    }
+
+    /// Takes a better solution from the searches beside the solve, or gives
+    /// them the solver's
+    pub fn sync_local_mip(&self) {
+        // SAFETY: from run_local_mip, freed only by stop_local_mip on this
+        // thread
+        let Some(b) = (unsafe { self.sc().local_mip.as_ref() }) else { return };
+        if b.shared.best_obj() < self.sc().upper_bound {
+            let x = b.shared.best.lock().unwrap().0.clone();
+            self.try_solution_rs(&x, source::LOCAL_MIP);
+        }
+        if self.sc().upper_bound < b.shared.best_obj() && !self.incumbent().is_empty() {
+            b.shared.offer(self.incumbent(), self.sc().upper_bound);
+        }
+    }
+
+    /// Takes their best solution and ends them
+    pub fn stop_local_mip(&self) {
+        self.sync_local_mip();
+        let b = std::mem::replace(&mut self.sc().local_mip, std::ptr::null_mut());
+        if !b.is_null() {
+            // SAFETY: as sync_local_mip
+            drop(unsafe { Box::from_raw(b) });
+        }
+    }
+
+    fn log_local_mip(&self, st: &Stats, t0: f64) {
         crate::log_dev!(
             self.log,
             crate::lp_data::LogType::Info,
@@ -901,7 +1092,7 @@ mod tests {
         };
         let mut found = (INF, vec![]);
         let lim = Limits { seed: 0, effort, stall_effort: effort / 2, start: None, cutoff: INF };
-        let stats = solve(&p, &lim, &mut || false, &mut |x, obj| {
+        let stats = solve(&p, &lim, &mut |_| Check::GoOn, &mut |x, obj| {
             for (a, lo, up) in rows {
                 let act: f64 = a.iter().zip(x).map(|(a, x)| a * x).sum();
                 assert!(act >= lo - 1e-6 && act <= up + 1e-6);
@@ -956,7 +1147,7 @@ mod tests {
             row_upper: &[7.0],
         };
         let lim = Limits { seed: 0, effort: 100_000, stall_effort: 50_000, start: Some(&[6.0, 1.0]), cutoff: 6.0 };
-        let r = solve(&p, &lim, &mut || false, &mut |_, _| panic!("no better solution"));
+        let r = solve(&p, &lim, &mut |_| Check::GoOn, &mut |_, _| panic!("no better solution"));
         assert_eq!(r.solutions, 0);
     }
 }

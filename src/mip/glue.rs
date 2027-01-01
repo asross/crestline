@@ -318,6 +318,8 @@ pub struct MipScalars {
     pub root_cuts_imported: bool,
     /// the main solver's concurrent helper (concurrent.rs), or null
     pub concurrent_lns: *mut super::concurrent::Main,
+    /// the local searches beside the root (null: none)
+    pub local_mip: *mut super::local_mip::Beside,
     /// the root LP's effort estimate less the simplex iterations it took
     /// (mip_root_lp_effort_from_basis), added to total_lp_iterations in the
     /// graph LNS budgets

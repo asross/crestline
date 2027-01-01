@@ -334,6 +334,7 @@ impl MipData {
     /// Takes the results so far and stops the others: the end of the
     /// search, or of the model they are for
     pub fn stop_background(&self) {
+        self.stop_local_mip();
         self.take_background(false);
         self.d(op::BACKGROUND_LIMIT, 0, 0.0);
         self.d(op::STOP_BACKGROUND, 0, 0.0);
@@ -628,6 +629,8 @@ unsafe fn search(m: *mut MipData) {
             glue::refill(m);
             let md = &*m;
             md.dstop(clk::EVALUATE_ROOT_NODE);
+            // (the tree has work for every thread)
+            md.stop_local_mip();
             if md.op(rop::TERMINATE, None, 0, 0.0) != 0.0 {
                 md.set_modelstatus(md.op(op::TERMINATION_STATUS, None, 0, 0.0) as i32);
                 return cleanup_solve(md);

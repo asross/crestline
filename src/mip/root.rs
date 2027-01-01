@@ -376,6 +376,7 @@ impl MipData {
             // make sure first line after solving root LP is printed
             self.sc().last_disptime = -INF;
             self.sc().disptime = 0.0;
+            self.sync_local_mip();
             if o.run_zi_round {
                 self.heur(w, heur::ZI_ROUND_FIRST);
             }
@@ -506,6 +507,7 @@ impl MipData {
                     }
                 }
                 nseparounds += 1;
+                self.sync_local_mip();
                 self.take_background(false);
                 self.sync_concurrent_lns();
                 self.crossover_with_main(w);

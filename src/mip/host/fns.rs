@@ -91,6 +91,7 @@ pub fn scalars_default() -> MipScalars {
         crossover_start_logged: false,
         root_cuts_imported: false,
         concurrent_lns: std::ptr::null_mut(),
+        local_mip: std::ptr::null_mut(),
     }
 }
 
