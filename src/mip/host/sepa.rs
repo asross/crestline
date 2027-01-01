@@ -102,6 +102,11 @@ impl SepaS {
         let w = unsafe { &*self.worker };
         for k in 0..3 {
             self.num_calls[k] += 1;
+            // the path separator only every second time: on the private
+            // suite it takes more than a third of a root round
+            if k == 1 && self.num_calls[k] % 2 == 0 && !crate::mip::domain::HIGHS_1_15 {
+                continue;
+            }
             let curr = cutpool.num_cuts();
             let r = round.rust(cutpool);
             let seed = cutgen_seed(lp, cutpool);
