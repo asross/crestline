@@ -1844,6 +1844,28 @@ goes on for 100 iterations gets what other starts have
 24 MIPLIB models, and on the others all but this one ended within 50
 iterations. The 36 models of the private suite keep their path.
 
+### Devex only where steepest edge is the dearest solve (2027-01-01)
+
+The first root LP of a model of at least 10000 rows switches from dual
+steepest edge (DSE) to Devex once its DSE FTRAN results are 70% dense. That
+was set on models where the other solves of an iteration are sparse, so that
+the switch saves most of its cost. On satellites2-60-fs they are dense too:
+Devex saves little, and the LP takes 221,000 iterations instead of 30,500.
+The densities when 70% is reached, and the time of the first LP with the
+switch over that without (one thread):
+
+| | pivot row, pivot column | 70% over the larger | time |
+|---|---|---|---|
+| eleven models of the private suite | 0.07-0.14, 0.01-0.11 | 5-10 | 0.33-1.10 |
+| four others | 0.07-0.09, 0.22-0.36 | 2-3.2 | 1.03-1.14 |
+| satellites2-40, triptim1, satellites2-60-fs | 0.11-0.35, 0.25-0.36 | 1.9-2.2 | 1.1, 1.1, 9 |
+
+So the DSE result must now also be 4 times as dense as both. Time of the
+first LP against the rule by density alone, where it changes: four models of
+the private suite 0.92-0.97, the others keep their path; on MIPLIB 2017 (84
+models of at least 10000 rows, 22 where the switch fires) 0.85, among them
+satellites2-60-fs 0.13, neos-3402294-bobin and highschool1-aigio 0.5-0.6.
+
 ## Memory: the propagation scratch (2026-11-06)
 
 crest was killed (rc -9, out of memory) on rail507 and

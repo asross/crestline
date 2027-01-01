@@ -1636,11 +1636,15 @@ impl<'a> Dual<'a> {
         let mut switch_to_devex = false;
         // Firstly consider switching on the basis of NLA cost
         let row_dse_density = *self.e.row_dse_density;
-        // Crestline: on the density of the DSE FTRAN alone. Where B^-1 is
-        // dense (long equality chains), every solve is
-        // dense, so the relative test below does not fire, but the DSE
-        // FTRAN (on a dense row of B^-1) is the dearest of them
-        if x.allow_dual_steepest_edge_to_devex_switch && row_dse_density > x.dse_to_devex_density {
+        // Crestline: once the DSE FTRAN (on a dense row of B^-1, as with
+        // long equality chains) is dense, and by far the dearest solve of
+        // an iteration. The relative test below fires too late for that.
+        // (Where the others are dense as well, Devex saves little, and can
+        // take many times the iterations: satellites2-60-fs, 7)
+        if x.allow_dual_steepest_edge_to_devex_switch
+            && row_dse_density > x.dse_to_devex_density
+            && row_dse_density > 4.0 * std_max(*self.e.row_ep_density, *self.e.col_aq_density)
+        {
             self.density_switch_iteration = std::cmp::max(1, x.iteration_count.get() - x.control_iteration_count0);
             return true;
         }
