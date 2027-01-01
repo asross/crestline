@@ -258,8 +258,11 @@ impl PathSeparator {
             w <= max_weight && w >= min_weight
         };
 
-        let max_work = WORK_PER_NONZERO * a_start[num_col] as usize;
-        let max_aggr_len = 100 + MAX_AGGR_ROWS * a_start[num_col] as usize / num_row.max(1);
+        let (mut max_work, mut max_aggr_len) = (usize::MAX, usize::MAX);
+        if !HIGHS_1_15 {
+            max_work = WORK_PER_NONZERO * a_start[num_col] as usize;
+            max_aggr_len = 100 + MAX_AGGR_ROWS * a_start[num_col] as usize / num_row.max(1);
+        }
         let mut work = 0usize;
         let start = if self.over_budget { self.next_row % num_row.max(1) } else { 0 };
         for k in 0..num_row {
@@ -305,7 +308,9 @@ impl PathSeparator {
                     let mut best_in_arc_col = -1i32;
                     let mut in_arc_col_val = 0.0;
                     let mut in_arc_col_bound_dist = 0.0;
-                    let mut fractional = false;
+                    // Crestline: an aggregation without a fractional column
+                    // gives no violated cut, and is not tried
+                    let mut fractional = HIGHS_1_15;
 
                     // skipCol of the C++ (updates try_negated_scale)
                     let skip_col = |col: usize, arcs: Arcs, other: Arcs, tns: &mut bool| -> bool {
@@ -464,14 +469,12 @@ impl PathSeparator {
                     is_integral.clear();
                     let mut rhs = [0.0f64; MAX_PATH_LEN];
                     let mut delta = 1.0f64;
-                    if !HIGHS_1_15 {
-                        lp.forget_bound_types(&aggregated_path[..path_len]);
-                    }
+                    lp.forget_bound_types(&aggregated_path[..path_len]);
                     for k in 0..path_len {
                         let mut integers_positive = false;
                         let (pinds, pvals) = &aggregated_path[k];
                         let trow = &mut transformed_path[k];
-                        if !lp.transform(pinds, pvals, 0.0, trow, &mut integers_positive, false, !HIGHS_1_15) {
+                        if !lp.transform(pinds, pvals, 0.0, trow, &mut integers_positive, false, true) {
                             path_len = k;
                             break;
                         }
