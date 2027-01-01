@@ -1829,6 +1829,25 @@ unsafe fn setup_op(ms: &mut MipSolver, which: i32, _w: P, i: i64, _x: f64) -> f6
             eprintln!("DBGSOL model {} x {}: objective {obj}, bound violation {bad}, row violation {rb}, cutoff {}", m.num_row, m.num_col, d.sc.upper_limit);
             if bad > 1e-5 || rb > 1e-5 { dbg::alarm("the presolved model excludes x".into()); }
             *dbg::XOBJ.write().unwrap() = obj - m.offset;
+            // the cuts that came through presolve
+            {
+                let pool = d.get_cut_pool();
+                let n = pool.pool().dbg_rows();
+                let (mut active, mut wrong) = (0, 0);
+                for i in 0..n {
+                    let (inds, vals) = pool.get_cut(i);
+                    if inds.is_empty() { continue; }
+                    active += 1;
+                    let act: f64 = inds.iter().zip(vals).map(|(&j, &v)| v * x[j as usize]).sum();
+                    let big = vals.iter().fold(1f64, |m, v| m.max(v.abs()));
+                    if act > pool.rhs(i) + 2e-6 * big {
+                        wrong += 1;
+                        eprintln!("WRONG CUT {i} after presolve: activity {act} > {} by {:e}, {} entries: {:?}", pool.rhs(i), act - pool.rhs(i), inds.len(),
+                            inds.iter().zip(vals).map(|(&j, &v)| (j, v, x[j as usize], m.col_lower[j as usize], m.col_upper[j as usize], m.integrality[j as usize])).collect::<Vec<_>>());
+                    }
+                }
+                eprintln!("CUTS after presolve: {active}, wrong {wrong}");
+            }
             *dbg::X.write().unwrap() = x;
         }
         306 => {

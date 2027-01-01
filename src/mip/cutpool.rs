@@ -296,6 +296,9 @@ impl CutPool {
         self.matrix.num_rows() - self.matrix.num_del_rows()
     }
 
+    pub fn dbg_rows(&self) -> i32 {
+        self.matrix.num_rows()
+    }
     pub fn num_available_cuts(&self) -> i32 {
         self.num_cuts() - self.num_lp_cuts
     }

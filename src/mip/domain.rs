@@ -1998,7 +1998,29 @@ impl<'a> Dom<'a> {
     /// the column and value of such a fixing, if any
     pub fn change_bound_no_implications(&mut self, mut chg: DomChg, reason: Reason) -> Option<(i32, i32)> {
         let col = chg.column as usize;
-        super::dbgsol::change(unsafe { self.col_lower.get() }, unsafe { self.col_upper.get() }, col, chg.boundval, chg.boundtype == UPPER, reason.kind, reason.index, self.upper_limit);
+        let detail = || {
+            let k = reason.kind;
+            let mut o = format!("{} cut pools, {} conflict pools; ", self.cutpools.len(), self.conflictpools.len());
+            let (lo, up) = unsafe { (self.col_lower.get(), self.col_upper.get()) };
+            let x = super::dbgsol::X.read().unwrap();
+            let (inds, vals, rhs, what): (Vec<i32>, Vec<f64>, f64, String) = if k >= 0 && (k as usize) < self.cutpools.len() {
+                let (cp, i) = (self.cutpool(k as usize), reason.index as usize);
+                let [a, b] = cp.ar_range[i];
+                (cp.ar_index[a as usize..b as usize].to_vec(), cp.ar_value[a as usize..b as usize].to_vec(), cp.rhs[i],
+                    format!("cut {i} of pool {k}: stored min activity {:?} ({} infinite), threshold {:?}", cp.activitycuts[i].to_f64(), cp.activitycutsinf[i], cp.capacity_threshold[i]))
+            } else if k == -2 - 1 || k == -4 {
+                let (a, b) = self.row(reason.index as usize);
+                (a.to_vec(), b.to_vec(), self.row_upper[reason.index as usize], format!("row {} [{}, {}]", reason.index, self.row_lower[reason.index as usize], self.row_upper[reason.index as usize]))
+            } else {
+                return o;
+            };
+            let min: f64 = inds.iter().zip(&vals).map(|(&j, &v)| if v > 0.0 { v * lo[j as usize] } else { v * up[j as usize] }).sum();
+            let at: f64 = inds.iter().zip(&vals).map(|(&j, &v)| v * x[j as usize]).sum();
+            o += &format!("{what}\n  true min activity {min:?}, activity at x {at:?}, rhs {rhs:?}\n  (col, coefficient, x, lower, upper): {:?}",
+                inds.iter().zip(&vals).map(|(&j, &v)| (j, v, x[j as usize], lo[j as usize], up[j as usize])).collect::<Vec<_>>());
+            o
+        };
+        super::dbgsol::change(unsafe { self.col_lower.get() }, unsafe { self.col_upper.get() }, col, chg.boundval, chg.boundtype == UPPER, reason.kind, reason.index, self.upper_limit, detail);
         let prev_pos;
         let stacksize = self.domchgstack.len() as i32;
         let integral = !self.is_continuous(col);

@@ -18,10 +18,11 @@ pub fn alarm(what: String) {
     eprintln!("ALARM {what}\n{}", std::backtrace::Backtrace::force_capture());
     if std::env::var("DBGGO").is_err() { std::process::exit(3); }
 }
-pub fn change(lo: &[f64], up: &[f64], col: usize, val: f64, upper: bool, kind: i32, index: i32, limit: f64) {
+pub fn change(lo: &[f64], up: &[f64], col: usize, val: f64, upper: bool, kind: i32, index: i32, limit: f64, detail: impl Fn() -> String) {
     if !active(lo.len()) || kind == -1 || (kind == -2 && FREE.with(|f| f.get()) > 0) { return; }
     let xj = X.read().unwrap()[col];
     if (if upper { val < xj - 1e-5 } else { val > xj + 1e-5 }) && inside(lo, up) {
+        eprintln!("DETAIL {}", detail());
         alarm(format!("bound change excludes: col {col} x {xj} {} {val} (was [{}, {}]) reason kind {kind} index {index}, cutoff {limit}", if upper { "<=" } else { ">=" }, lo[col], up[col]));
     }
 }
