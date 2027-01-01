@@ -1,7 +1,8 @@
 //! HighsCutGeneration (highs/mip/HighsCutGeneration.cpp): cuts from single
 //! row relaxations by lifted cover inequalities and the complemented MIR
 //! heuristic, and their postprocessing. Step for step as the C++,
-//! including where clang fuses `a + b * c`.
+//! including where clang fuses `a + b * c`; only the search for the best MIR
+//! cut first rejects in lanes, with the same result.
 
 use crate::mip::domain::{product, HIGHS_1_15};
 use crate::util::fma::ClangFma;
@@ -11,8 +12,28 @@ use super::sort::{partial_sort, partition, pdqsort, pdqsort_branchless, upper_bo
 use crate::util::cdouble::CDouble;
 use crate::util::hash::pair_hash;
 use crate::util::random::HighsRandom;
+use std::array::from_fn;
 
 const K_HIGHS_TINY: f64 = 1e-14;
+/// The range of the right-hand side's fraction in a MIR cut
+const F0MIN: f64 = 0.005;
+const F0MAX: f64 = 0.995;
+
+/// Variables that the MIR search evaluates side by side
+const LANES: usize = 4;
+type Lanes = [f64; LANES];
+
+/// Integral variables of the MIR search, in lanes (the last ones may be
+/// zeros)
+#[derive(Clone, Copy, Default)]
+struct Block {
+    val: Lanes,
+    solval: Lanes,
+    /// 1 if the variable counts for the norm, 0 if not (see
+    /// update_violation_and_norm): val says which, since the coefficient in
+    /// the cut has its sign or is zero
+    counts: Lanes,
+}
 
 /// What cut generation needs from the MIP solver.
 pub trait CutEnv {
@@ -100,9 +121,12 @@ pub struct CutGeneration {
     rowlen: usize,
     initial_scale: f64,
 
+    /// the integral variables that a MIR cut's efficacy depends on
     integerinds: Vec<usize>,
-    /// (vals, solval, upper) of integerinds, packed for cmir_efficacy
-    intdata: Vec<[f64; 3]>,
+    blocks: Vec<Block>,
+    /// at least their sums of |solval| and |val * solval|, to bound rounding
+    /// errors
+    abs_sums: [f64; 2],
     deltas: Vec<f64>,
 
     tmp_vals: Vec<f64>,
@@ -140,7 +164,8 @@ impl Default for CutGeneration {
             rowlen: 0,
             initial_scale: 0.0,
             integerinds: Vec::new(),
-            intdata: Vec::new(),
+            blocks: Vec::new(),
+            abs_sums: [0.0; 2],
             deltas: Vec::new(),
             tmp_vals: Vec::new(),
             tmp_inds: Vec::new(),
@@ -627,13 +652,35 @@ impl CutGeneration {
         *norm = aj.mul_add_c(aj, *norm);
     }
 
-    /// The efficacy of the MIR cut for delta (NaN-free inputs); None if
-    /// f0 or the scale are out of range
-    #[inline]
-    fn cmir_efficacy(&self, delta: f64, contcontribution: f64, contsqrnorm: f64) -> Option<f64> {
+    /// Puts the k-th variable of integerinds into its block
+    fn pack_integer(&mut self, k: usize) {
+        let i = self.integerinds[k];
+        let (val, solval) = (self.vals[i], self.solval[i]);
+        let at_bound = if val > 0.0 { solval <= self.feastol } else { solval >= self.upper[i] - self.feastol };
+        let (b, l) = (&mut self.blocks[k / LANES], k % LANES);
+        b.val[l] = val;
+        b.solval[l] = solval;
+        b.counts[l] = if at_bound { 0.0 } else { 1.0 };
+        self.abs_sums[0] += solval.abs();
+        self.abs_sums[1] += (val * solval).abs();
+    }
+
+    /// The blocks of integerinds
+    fn pack_integers(&mut self) {
+        self.blocks.clear();
+        self.blocks.resize(self.integerinds.len().div_ceil(LANES), Block::default());
+        self.abs_sums = [0.0; 2];
+        for k in 0..self.integerinds.len() {
+            self.pack_integer(k);
+        }
+    }
+
+    /// The efficacy of the MIR cut for delta (NaN-free inputs) if it is above
+    /// `best`; None as well if f0 or the scale are out of range
+    fn better_cmir_efficacy(&self, delta: f64, contcontribution: f64, contsqrnorm: f64, best: f64) -> Option<f64> {
         const MAX_CMIR_SCALE: f64 = 1e6;
-        const F0MIN: f64 = 0.005;
-        const F0MAX: f64 = 0.995;
+        // adding 1.5 * 2^52 rounds to an integer
+        const ROUND: f64 = 6755399441055744.0;
         let scale = 1.0 / delta;
         let scalrhs = self.rhs.to_f64() * scale;
         let downrhs = fast_floor(scalrhs);
@@ -648,28 +695,48 @@ impl CutGeneration {
         let contscale = scale * oneoveroneminusf0;
         let mut sqrnorm = contscale * contscale * contsqrnorm;
         let mut viol = contscale.mul_add_c(contcontribution, -downrhs);
-        let feastol = self.feastol;
-        for &[v, s, u] in &self.intdata {
-            let scalaj = v * scale;
-            let downaj = fast_floor(scalaj + K_HIGHS_TINY);
-            let fj = scalaj - downaj;
-            let aj = downaj + 0.0f64.max_cpp((fj - f0) * oneoveroneminusf0);
-            // updateViolationAndNorm
-            viol = aj.mul_add_c(s, viol);
-            if aj > 0.0 && s <= feastol {
-                continue;
-            }
-            if aj < 0.0 && s >= u - feastol {
-                continue;
-            }
-            sqrnorm = aj.mul_add_c(aj, sqrnorm);
+
+        // Few cuts are better. The sums below show that for nearly all the
+        // others, with a margin for the rounding errors: they add in another
+        // order, and their floor can be one off at an integer, where the
+        // coefficient is the same either way
+        let (mut lane_viol, mut lane_sqrnorm) = ([0.0; LANES], [0.0; LANES]);
+        for b in &self.blocks {
+            let scalaj: Lanes = from_fn(|l| b.val[l] * scale);
+            let downaj: Lanes = from_fn(|l| scalaj[l] - (0.5 - K_HIGHS_TINY) + ROUND - ROUND);
+            let aj: Lanes =
+                from_fn(|l| downaj[l] + 0.0f64.max_cpp((scalaj[l] - downaj[l] - f0) * oneoveroneminusf0));
+            lane_viol = from_fn(|l| aj[l].mul_add_c(b.solval[l], lane_viol[l]));
+            lane_sqrnorm = from_fn(|l| (aj[l] * b.counts[l]).mul_add_c(aj[l], lane_sqrnorm[l]));
         }
-        Some(viol / sqrnorm.sqrt())
+        let [abs_sol, abs_act] = self.abs_sums;
+        let margin = (1e-11 + 1e-15 * self.integerinds.len() as f64)
+            * (downrhs.abs() + viol.abs() + scale * abs_act + abs_sol);
+        let max_viol = viol + lane_viol.iter().sum::<f64>() + margin;
+        let min_sqrnorm = (sqrnorm + lane_sqrnorm.iter().sum::<f64>()) * (1.0 - 1e-9);
+        // (a conflict's lifted cut is kept with a negative efficacy too)
+        if best >= 0.0 && (max_viol <= 0.0 || max_viol * max_viol <= best * best * min_sqrnorm) {
+            return None;
+        }
+
+        for b in &self.blocks {
+            for l in 0..LANES {
+                let scalaj = b.val[l] * scale;
+                let downaj = fast_floor(scalaj + K_HIGHS_TINY);
+                let fj = scalaj - downaj;
+                let aj = downaj + 0.0f64.max_cpp((fj - f0) * oneoveroneminusf0);
+                // updateViolationAndNorm
+                viol = aj.mul_add_c(b.solval[l], viol);
+                if b.counts[l] != 0.0 {
+                    sqrnorm = aj.mul_add_c(aj, sqrnorm);
+                }
+            }
+        }
+        let efficacy = viol / sqrnorm.sqrt();
+        (efficacy > best).then_some(efficacy)
     }
 
     fn cmir_cut_generation_heuristic(&mut self, min_efficacy: f64, only_initial_cmir_scale: bool) -> bool {
-        const F0MIN: f64 = 0.005;
-        const F0MAX: f64 = 0.995;
         let feastol = self.feastol;
         self.integral_support = false;
         self.integral_coefficients = false;
@@ -684,9 +751,13 @@ impl CutGeneration {
 
         for i in 0..self.rowlen {
             if self.isintegral[i] != 0 {
-                self.integerinds.push(i);
                 if self.upper[i] < 2.0 * self.solval[i] {
                     self.flip_complementation(i);
+                }
+                // (a variable at zero whose coefficient in the cut is not
+                // negative adds nothing to the violation or the norm)
+                if self.solval[i] != 0.0 || self.vals[i] < 0.0 {
+                    self.integerinds.push(i);
                 }
                 if only_initial_cmir_scale {
                     continue;
@@ -730,21 +801,23 @@ impl CutGeneration {
                 curdelta = self.deltas[i];
             }
         }
-        self.deltas.retain(|&d| d != 0.0);
+        // (many rows have no scale with f0 in range)
+        let rhs = self.rhs.to_f64();
+        self.deltas.retain(|&d| {
+            let scalrhs = rhs * (1.0 / d);
+            d != 0.0 && (F0MIN..=F0MAX).contains(&(scalrhs - fast_floor(scalrhs)))
+        });
+        if self.deltas.is_empty() {
+            return false;
+        }
         let mut bestdelta = -1.0;
         let mut bestefficacy = min_efficacy;
 
-        self.intdata.clear();
-        for &j in &self.integerinds {
-            self.intdata.push([self.vals[j], self.solval[j], self.upper[j]]);
-        }
-        for di in 0..self.deltas.len() {
-            let delta = self.deltas[di];
-            if let Some(efficacy) = self.cmir_efficacy(delta, contcontribution, contsqrnorm) {
-                if efficacy > bestefficacy {
-                    bestdelta = delta;
-                    bestefficacy = efficacy;
-                }
+        self.pack_integers();
+        for &delta in &self.deltas {
+            if let Some(efficacy) = self.better_cmir_efficacy(delta, contcontribution, contsqrnorm, bestefficacy) {
+                bestdelta = delta;
+                bestefficacy = efficacy;
             }
         }
         if bestdelta == -1.0 {
@@ -754,11 +827,9 @@ impl CutGeneration {
         let mut k = 1;
         while !only_initial_cmir_scale && k <= 3 {
             let delta = bestdelta * (1 << k) as f64;
-            if let Some(efficacy) = self.cmir_efficacy(delta, contcontribution, contsqrnorm) {
-                if efficacy > bestefficacy {
-                    bestdelta = delta;
-                    bestefficacy = efficacy;
-                }
+            if let Some(efficacy) = self.better_cmir_efficacy(delta, contcontribution, contsqrnorm, bestefficacy) {
+                bestdelta = delta;
+                bestefficacy = efficacy;
             }
             k += 1;
         }
@@ -772,21 +843,13 @@ impl CutGeneration {
                 continue;
             }
             self.flip_complementation(k);
-            self.intdata[kk] = [self.vals[k], self.solval[k], self.upper[k]];
-            let keep = match self.cmir_efficacy(bestdelta, contcontribution, contsqrnorm) {
-                None => false,
-                Some(efficacy) => {
-                    if efficacy > bestefficacy {
-                        bestefficacy = efficacy;
-                        true
-                    } else {
-                        false
-                    }
+            self.pack_integer(kk);
+            match self.better_cmir_efficacy(bestdelta, contcontribution, contsqrnorm, bestefficacy) {
+                Some(efficacy) => bestefficacy = efficacy,
+                None => {
+                    self.flip_complementation(k);
+                    self.pack_integer(kk);
                 }
-            };
-            if !keep {
-                self.flip_complementation(k);
-                self.intdata[kk] = [self.vals[k], self.solval[k], self.upper[k]];
             }
         }
 
@@ -1412,5 +1475,68 @@ impl CutGeneration {
             }
         }
         self.postprocess_cut(env)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The efficacy of the MIR cut, summed over all variables one by one
+    fn efficacy(g: &CutGeneration, delta: f64, cont: f64, contsqr: f64) -> Option<f64> {
+        let scale = 1.0 / delta;
+        let scalrhs = g.rhs.to_f64() * scale;
+        let f0 = scalrhs - scalrhs.floor();
+        if !(F0MIN..=F0MAX).contains(&f0) {
+            return None;
+        }
+        let one = 1.0 / (1.0 - f0);
+        let mut viol = (scale * one).mul_add_c(cont, -scalrhs.floor());
+        let mut sqrnorm = scale * one * (scale * one) * contsqr;
+        for i in 0..g.vals.len() {
+            let scalaj = g.vals[i] * scale;
+            let downaj = (scalaj + K_HIGHS_TINY).floor();
+            let aj = downaj + 0.0f64.max_cpp((scalaj - downaj - f0) * one);
+            g.update_violation_and_norm(i, aj, &mut viol, &mut sqrnorm);
+        }
+        Some(viol / sqrnorm.sqrt())
+    }
+
+    /// The sums in lanes never reject a cut that is better by the last bit
+    #[test]
+    fn mir_lanes_reject_only_worse_cuts() {
+        let mut g = CutGeneration::new(0, 1e-6, 1e-9);
+        let mut r = HighsRandom::new(3);
+        let mut better = 0;
+        for round in 0..5000 {
+            (g.vals, g.solval, g.upper) = Default::default();
+            for _ in 0..1 + r.integer_below(11) {
+                // multiples of 1/16 as well: their scaled values are integers
+                let val = if r.integer_below(2) == 0 { r.real(-1.0, 1.0) } else { (r.integer_below(33) - 16) as f64 / 16.0 };
+                let upper = [1.0, 1.0, 7.0][r.integer_below(3) as usize];
+                let solval = [0.0, upper, r.real(0.0, upper)][r.integer_below(3) as usize];
+                if val != 0.0 {
+                    g.vals.push(val);
+                    g.upper.push(upper);
+                    g.solval.push(solval);
+                }
+            }
+            let activity: f64 = g.vals.iter().zip(&g.solval).map(|(v, s)| v * s).sum();
+            g.rhs = (activity - 0.3 * r.real(0.0, 1.0)).into();
+            g.integerinds = (0..g.vals.len()).filter(|&i| g.solval[i] != 0.0 || g.vals[i] < 0.0).collect();
+            g.pack_integers();
+            let (cont, contsqr) = if round % 2 == 0 { (-r.real(0.0, 0.5), 0.1) } else { (0.0, 0.0) };
+            for i in 0..g.vals.len() {
+                let delta = g.vals[i].abs();
+                let want = efficacy(&g, delta, cont, contsqr);
+                let e = want.unwrap_or(0.0);
+                for best in [-1.0, 0.0, 1e-5, e - e.abs() * 1e-15, e, e + e.abs() * 1e-15] {
+                    let want = want.filter(|&e| e > best);
+                    assert_eq!(g.better_cmir_efficacy(delta, cont, contsqr, best).map(f64::to_bits), want.map(f64::to_bits));
+                    better += want.is_some() as i32;
+                }
+            }
+        }
+        assert!(better > 1000);
     }
 }

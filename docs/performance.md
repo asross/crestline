@@ -2061,6 +2061,49 @@ nodes instead of an eighth (1.000, 0.986, 0.999). Shared pools that age by
 the nodes of a round, not by rounds: up to twice the nodes per second on
 tiny models, larger trees on others.
 
+## The search for the best MIR cut in lanes (2027-01-01)
+
+For every row, `cmir_cut_generation_heuristic` computes the efficacy of the
+MIR cut for each scale, and then with each integer variable complemented, one
+variable after the other, where each sum waits for the one before. Few of the
+cuts are better than the best so far: in most models less than one call in
+ten finds one.
+
+So `better_cmir_efficacy` first takes the sums four variables at a time, in
+arrays of four doubles that the compiler turns into NEON or AVX2 code. They
+add in another order, so they only reject, with a margin for the rounding
+errors. What they do not reject is computed as before. Variables that add
+nothing (an LP value of zero and a positive coefficient) are left out, and
+rows that have no scale to try end early.
+
+Every cut stays the same bit for bit: checked on the recorded separation
+rounds of 61 models, in the default and the exact build, on arm64, x86-64-v3
+and generic x86-64, and by the logs of 25 models. A unit test compares the
+two ways on random rows.
+
+| one thread, M1 | share of the time before | after | instructions of the solve |
+|---|---|---|---|
+| pk1 | 15.5% | 4.4% | 0.956 |
+| mas76 | 15.4% | 5.0% | 0.958 |
+| pg | 12.7% | 4.0% | 0.962 |
+| mas74 | 11.1% | 4.1% | 0.972 |
+| h80x6320d | 4.1% | 2.2% | 0.972 |
+| roll3000 | 7.3% | 2.6% | 0.983 |
+| gen-ip002 | 4.9% | 2.3% | 0.990 |
+| timtab1 | 5.8% | 3.9% | 0.993 |
+| markshare_4_0 | 4.8% | 1.6% | 0.995 |
+| gen-ip054 | 3.3% | 1.6% | 0.996 |
+| binkar10_1 | 1.2% | 0.8% | 0.998 |
+| net12 | 0.9% | 0.6% | 0.998 |
+
+On the recorded rounds the separators take 0.97 of the instructions, and 0.95
+with x86-64-v3 code (under Rosetta 2, so indicative only).
+
+Not kept: a bound that needs no loop (a coefficient of the cut is at most the
+row's, times the scale) ahead of the lanes. It rejects up to 96% of the scales
+on models with continuous variables, but it saves 6% of the separators'
+instructions on two models only, and costs 0.4% in the mean.
+
 ## Other platforms
 
 - **gcc / libstdc++.** With the `libstdcxx` and `no_fma` features, Crestline
