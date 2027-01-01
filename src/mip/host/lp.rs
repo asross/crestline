@@ -127,8 +127,10 @@ impl LpS {
         if o.mip_lp_refactor_clock {
             s.set_option("simplex_refactor_clock_over_rebuilds", OptValue::Bool(true));
         }
+        s.lph().interrupt = s.ms().lp_interrupt();
         s
     }
+
 
     /// The copy constructor (no worker, no profiling)
     pub fn copy(other: &LpS) -> Box<LpS> {
@@ -158,6 +160,7 @@ impl LpS {
         let n = s.ms().num_col() as usize;
         s.col_lb_buffer.resize(n, 0.0);
         s.col_ub_buffer.resize(n, 0.0);
+        s.lph().interrupt = s.ms().lp_interrupt();
         s
     }
 

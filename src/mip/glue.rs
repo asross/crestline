@@ -178,6 +178,12 @@ pub struct CMipFns {
     /// solveSubMip's run: the HighsMipSolver of the sub-MIP of the spec,
     /// for the worker; the solution goes to `sol`
     pub sub_mip: unsafe extern "C" fn(P, P, *const SubMipSpec, *mut SubMipResult, *mut f64),
+    /// the same beside the search (host/background.rs); its fixing rate
+    /// comes back with the result
+    pub sub_mip_start: unsafe extern "C" fn(P, P, *const SubMipSpec, f64),
+    /// the result of one that has ended, or with true of the oldest: its
+    /// fixing rate, or NaN if there is none
+    pub sub_mip_take: unsafe extern "C" fn(P, bool, *mut SubMipResult, *mut f64) -> f64,
     /// a scalar operation on the solver (mip_data.rs, mod op)
     pub op: unsafe extern "C" fn(P, i32, P, i64, f64) -> f64,
     /// the scratch solution of transformNewIntegerFeasibleSolution:
@@ -923,7 +929,8 @@ pub fn try_solution(m: &MipData, w: &Worker, sol: &[f64], source: i32) -> bool {
 
 /// The sub-MIP run of solveSubMip (see CMipFns::sub_mip): the options
 /// that differ from the caller's and the start's row activities; abs_gap
-/// NaN to keep the caller's gaps
+/// NaN to keep the caller's gaps. With `beside`, its fixing rate, it runs
+/// beside the search and sub_mip_take gives the result
 #[allow(clippy::too_many_arguments)]
 pub fn sub_mip(
     m: &MipData,
@@ -937,6 +944,7 @@ pub fn sub_mip(
     start: Option<&[f64]>,
     time_cap: f64,
     abs_gap: f64,
+    beside: Option<f64>,
     sol: &mut [f64],
 ) -> SubMipResult {
     // the start's row activities (calculateRowValuesQuad, which needs a
@@ -977,8 +985,19 @@ pub fn sub_mip(
         lns_target: m.sub_mip_lns_target(),
     };
     let mut r = SubMipResult::default();
-    c!(sub_mip, m.mipsolver, w.p, &spec, &mut r, sol.as_mut_ptr());
+    match beside {
+        Some(fixing_rate) => c!(sub_mip_start, m.mipsolver, w.p, &spec, fixing_rate),
+        None => c!(sub_mip, m.mipsolver, w.p, &spec, &mut r, sol.as_mut_ptr()),
+    }
     r
+}
+
+/// The fixing rate and result of a sub-MIP beside the search that has
+/// ended, or with `wait` of the oldest one; its solution goes to `sol`
+pub fn sub_mip_take(m: &MipData, wait: bool, sol: &mut [f64]) -> Option<(f64, SubMipResult)> {
+    let mut r = SubMipResult::default();
+    let fixing_rate = c!(sub_mip_take, m.mipsolver, wait, &mut r, sol.as_mut_ptr());
+    (!fixing_rate.is_nan()).then_some((fixing_rate, r))
 }
 
 /// The vectors of the scratch solution (see CMipFns::scratch_solution)

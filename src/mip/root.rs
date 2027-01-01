@@ -6,6 +6,7 @@
 //! centre, the separator, the profiling clocks and the C++ objects are
 //! reached through CMipFns::op (codes in `op` below).
 
+use super::driver::op as dop;
 use super::glue::{self, lp_status, Lp, MipData, Worker, P};
 use super::mip_data::{op as mop, status};
 use crate::lp_data::LogType;
@@ -777,7 +778,10 @@ impl MipData {
                 }
                 if o.run_root_reduced_cost {
                     self.start(clk::ROOT_HEURISTICS_REDUCED_COST);
+                    // (its sub-MIP beside RENS, with a thread to spare)
+                    self.op(dop::BACKGROUND_LIMIT, None, self.background_possible() as i64, 0.0);
                     self.heur(w, heur::ROOT_REDUCED_COST);
+                    self.op(dop::BACKGROUND_LIMIT, None, 0, 0.0);
                     self.stop(clk::ROOT_HEURISTICS_REDUCED_COST);
                     self.heur(w, heur::FLUSH);
                 }
@@ -855,6 +859,11 @@ impl MipData {
                     return self.clock_off_done();
                 }
                 break;
+            }
+
+            self.take_background(true);
+            if self.check_limits_rs(0) {
+                return self.clock_off_done();
             }
 
             self.stop(clk::EVALUATE_ROOT_NODE1);
