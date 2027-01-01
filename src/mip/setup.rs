@@ -625,12 +625,7 @@ impl MipData {
             let (col_lower, col_upper) = (self.col_lower(), self.col_upper());
             let mut rowintegral = vec![0u8; num_row];
             let mut max_abs_row_coef = vec![0.0f64; num_row];
-            // A number that takes all the digits of a double was rounded, by
-            // the reader or by presolve: 0.1 x + 0.2 y <= 0.3 excludes
-            // (1, 1) by 2.8e-17. Cuts would multiply that (see domain::side).
-            // (limited, so that an equation's slack still counts as fixed)
             let mut row_error = vec![0.0f64; num_row];
-            let rounded = |v: f64| if v.is_finite() && v.to_bits() & 0xfff != 0 { v.abs() } else { 0.0 };
             // SAFETY: the presolved model's row sides (model_ is
             // presolvedModel), changed in place as by the C++; no slice of
             // them is live
@@ -638,7 +633,6 @@ impl MipData {
             for i in 0..num_row {
                 let mut maxabsval: f64 = 0.0;
                 let mut integral = true;
-                let mut size = rounded(rl[i]).max(rounded(ru[i]));
                 for j in ar_start[i] as usize..ar_start[i + 1] as usize {
                     let c = ar_index[j] as usize;
                     let frac = fractionality(ar_value[j]);
@@ -649,11 +643,11 @@ impl MipData {
                     if maxabsval < a {
                         maxabsval = a;
                     }
-                    let finite = |b: f64| if b.is_finite() { b.abs() } else { 0.0 };
-                    size += rounded(a) * finite(col_lower[c]).max(finite(col_upper[c])).max(1.0);
                 }
-                if !integral && !HIGHS_1_15 {
-                    row_error[i] = (f64::EPSILON * size).min(0.25 * self.opts.small_matrix_value);
+                if !integral {
+                    let row = ar_start[i] as usize..ar_start[i + 1] as usize;
+                    let terms = row.map(|j| (ar_value[j], col_lower[ar_index[j] as usize], col_upper[ar_index[j] as usize]));
+                    row_error[i] = super::domain::row_error([rl[i], ru[i]], terms, self.opts.small_matrix_value);
                 }
                 if integral {
                     if rl[i] != -INF {
@@ -669,11 +663,8 @@ impl MipData {
             glue::set_bytes(self, vec::ROW_INTEGRAL, &rowintegral);
             glue::set_vec(self, vec::MAX_ABS_ROW_COEF, &max_abs_row_coef);
             glue::set_vec(self, vec::ROW_ERROR, &row_error);
-            // An integral row gets the integers that its coefficients stand
-            // for: with presolve's 0.9999999999999999 its slack would be a
-            // fraction, which its cuts take for an integer
             if !HIGHS_1_15 {
-                let to_integer = |v: f64| if v.round() != 0.0 { v.round() } else { v };
+                let to_integer = super::domain::to_integer;
                 let mut ar_value = ar_value.to_vec();
                 for i in (0..num_row).filter(|&i| rowintegral[i] != 0) {
                     for v in &mut ar_value[ar_start[i] as usize..ar_start[i + 1] as usize] {

@@ -998,6 +998,31 @@ pub(crate) fn left_out(v: CDouble, lb: f64, ub: f64) -> CDouble {
     if HIGHS_1_15 || v == 0.0 || b.is_infinite() { CDouble::default() } else { -(v * b) }
 }
 
+/// What the rounding of a row's numbers can add to its activity. A number
+/// that takes all the digits of a double was rounded, when it was read or
+/// several times in presolve: 0.1 x + 0.2 y <= 0.3 excludes (1, 1) by
+/// 2.8e-17, and the cuts of the row would multiply that (see `side`).
+/// Limited, so that the slack of an equation still counts as fixed.
+pub(crate) fn row_error(sides: [f64; 2], terms: impl Iterator<Item = (f64, f64, f64)>, small: f64) -> f64 {
+    if HIGHS_1_15 {
+        return 0.0;
+    }
+    let finite = |b: f64| if b.is_finite() { b.abs() } else { 0.0 };
+    let rounded = |v: f64| if v.to_bits() & 0xfff != 0 { finite(v) } else { 0.0 };
+    let mut size = rounded(sides[0]).max(rounded(sides[1]));
+    for (val, lb, ub) in terms {
+        size += rounded(val) * finite(lb).max(finite(ub)).max(1.0);
+    }
+    (1e-14 * size).min(0.25 * small)
+}
+
+/// The integer that a coefficient of an integral row stands for. With
+/// presolve's 0.9999999999999999 the row's slack would be a fraction, which
+/// its cuts take for an integer
+pub(crate) fn to_integer(v: f64) -> f64 {
+    if HIGHS_1_15 || v.round() == 0.0 { v } else { v.round() }
+}
+
 /// HighsDomain::termIsZero (PR #3223): a term val * x with x in [lb, ub]
 /// may be dropped when it is at most epsilon in size
 #[inline]
