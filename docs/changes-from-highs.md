@@ -1,8 +1,8 @@
 # HiGHS bugs, and what Crestline changes
 
 Crestline is a port of HiGHS 1.15.1, with the MIP presolve of a later
-version. This page sums up, as of 2026-12-31 (Crestline 0.1.8 and what has
-been merged since), the HiGHS bugs we found, the bugs HiGHS has fixed since
+version. This page sums up, as of Crestline 0.1.9 (2027-01-01), the HiGHS
+bugs we found, the bugs HiGHS has fixed since
 1.15.1 and Crestline with it, and what Crestline does differently. "HiGHS
 today" is its `latest` branch at 84acc16 (2026-12-23, after 1.16.1). The
 bugs of section 1 have not been reported to HiGHS.
@@ -88,7 +88,7 @@ needed them:
 - since before 0.1.8: [#3223](https://github.com/ERGO-Code/HiGHS/pull/3223) (dual proofs), [#3234](https://github.com/ERGO-Code/HiGHS/pull/3234) and [#3468](https://github.com/ERGO-Code/HiGHS/pull/3468)
   (`strengthenInequalities`) and [#3182](https://github.com/ERGO-Code/HiGHS/pull/3182) (a symmetry crash).
 
-Fixed after 0.1.8:
+Fixed in 0.1.9:
 
 - the active-set QP solver's search direction (a wrong sign, a stale
   sparsity pattern) and its factor
