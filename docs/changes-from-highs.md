@@ -1,7 +1,7 @@
 # HiGHS bugs, and what Crestline changes
 
 Crestline is a port of HiGHS 1.15.1, with the MIP presolve of a later
-version. This page sums up, as of Crestline 0.1.9 (2027-01-01), the HiGHS
+version. This page sums up, as of Crestline 0.1.10 (2027-01-01), the HiGHS
 bugs we found, the bugs HiGHS has fixed since
 1.15.1 and Crestline with it, and what Crestline does differently. "HiGHS
 today" is its `latest` branch at 84acc16 (2026-12-23, after 1.16.1). The
@@ -148,8 +148,12 @@ of 1.15.1 is
 (runs 52957262475 and 52983967334; 52991343022 and 52996986848). One small
 synthetic model still takes twice as long, 3 s instead of 1.5.
 
-For the rest, the feature `highs_dual_proofs` restores 1.15.1's code, and
-what HiGHS has added since then to solve models faster is not here.
+For the rest, the feature `highs_dual_proofs` restores 1.15.1's code. Of what
+HiGHS has added since then to solve models faster, its cut generation as of
+84acc16 was ported and measured, but is not here: on the 240 MIPLIB 2017
+models (300 s, one thread) 99 are solved with it instead of 102, in 1.018
+[0.999, 1.039] of the time, and the private suite takes 0.986 [0.966, 1.005]
+(branch `highs-cuts-general`; runs 53093068442 and 53081791593).
 
 ## 3. What Crestline changes
 
