@@ -1085,7 +1085,7 @@ mod tests {
     #[test]
     fn layouts() {
         // HighsMipScalars (static_assert in HighsPrimalHeuristics.cpp)
-        assert_eq!(std::mem::size_of::<MipScalars>(), 384);
+        assert_eq!(std::mem::size_of::<MipScalars>(), 392);
         assert_eq!(std::mem::offset_of!(MipScalars, pdi), 320);
         assert_eq!(std::mem::size_of::<HeurStats>(), 72);
         // HighsMipWorker::RsState (static_assert in HighsMipWorker.cpp)
