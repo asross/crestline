@@ -177,7 +177,7 @@ pub struct CSearchFns {
     /// 0 feastol, 1 epsilon, 2 upper limit, 3 optimality limit
     pub mip_value: unsafe extern "C" fn(*mut c_void, i32) -> f64,
     /// 0 heuristic, 1 total, 2 strong branching LP iterations of mipdata;
-    /// 3 whether graph LNS alternates with the tree (lns_tree_next >= 0)
+    /// 3 whether graph LNS alternates with the tree (lns_tree_next >= 0), 4 restarts
     pub mip_stat: unsafe extern "C" fn(*mut c_void, i32) -> i64,
     pub check_limits: unsafe extern "C" fn(*mut c_void, i64) -> bool,
     pub add_incumbent: unsafe extern "C" fn(*mut c_void, *const f64, i32, f64, i32),
@@ -1362,6 +1362,10 @@ impl Search {
                 sbmaxiters = sb_base
                     + ((self.total_lp_iterations() - self.heuristic_lp_iterations() - self.strong_branching_lp_iterations())
                         >> 1);
+                // a quarter of it before the third restart (HiGHS 3fa0104)
+                if cb!(self, mip_stat, 4) <= 2 && !HIGHS_1_15 {
+                    sbmaxiters >>= 2;
+                }
                 if sbiters > sbmaxiters {
                     self.ps().minreliable = 0;
                 } else if sbiters > (sbmaxiters >> 1) {

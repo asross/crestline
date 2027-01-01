@@ -599,6 +599,7 @@ unsafe extern "C" fn mip_stat(p: *mut c_void, which: i32) -> i64 {
         0 => sc.heuristic_lp_iterations,
         1 => sc.total_lp_iterations,
         2 => sc.sb_lp_iterations,
+        4 => sc.num_restarts as i64,
         _ => (sc.lns_tree_next >= 0) as i64,
     }
 }
