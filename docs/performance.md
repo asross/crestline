@@ -1787,6 +1787,38 @@ pass. It removes the loops on the scaled LPs but changes the root LP's
 path for the worse (47.6k -> 58.0k iterations, seeds 1-3 268-274G against
 239-264G) and is moot once the LPs are unscaled.
 
+### Only where rows and columns are balanced (2027-01-01)
+
+The size of the model was not the right test. MIPLIB's unit commitment
+models are as large as those of the private suite, and unscaled their LPs
+are much slower. What tells them apart is whether there is anything to even
+out. Take the largest entry of each row, and of each column, and the
+standard deviation of their binary logarithms: in the private suite it is
+0.6 to 0.8 on all 36 models, on uccase9 and uccase12, sing44, sing326 and
+irish-electricity 3 to 4.5. At most 1, a factor of 2, now counts as
+balanced (`SparseMatrix::balanced`), and only balanced models of at least
+10000 rows go unscaled.
+
+First LP of the MIP, one thread, scaled against unscaled, 55 MIPLIB models
+where it takes at least half a second: 1.11 over the 28 balanced ones, 0.79
+over the 27 others. The largest differences:
+
+| | spread | unscaled | scaled |
+|---|---|---|---|
+| uccase12 | 3.2 | 59.5 s | 1.4 s |
+| irish-electricity | 4.5 | 56.1 s | 13.2 s |
+| uccase9 | 3.2 | 7.8 s | 4.3 s |
+| sing44 | 3.4 | 5.9 s | 2.9 s |
+| neos-4532248-waihi | 4.7 | 3.1 s | 0.9 s |
+| triptim1 | 3.1 | 24.8 s | 33.2 s |
+| supportcase42 | 0 | 0.6 s | 8.6 s |
+
+After 120 s on one thread irish-electricity is 1.2% from the optimum, not
+45%. The 60 models of the MIPLIB benchmark set that change, 300 s, against
+the rule by size alone: four threads (arm64) 20 to 24 solved, time 0.918
+[0.841, 0.997]; one thread (x86-64) 22 to 22, 0.964 [0.898, 1.031] (runs
+53128137554 and 53128134777).
+
 ## Memory: the propagation scratch (2026-11-06)
 
 crest was killed (rc -9, out of memory) on rail507 and

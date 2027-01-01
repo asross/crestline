@@ -180,7 +180,7 @@ otherwise.
 | LP re-solves of graph LNS go on with the values of the last one, updated for the bounds that changed | `mip_graph_lns_light_lp` (on) | 0.88 [0.83, 0.93] / 0.85 [0.80, 0.89] on two threads |
 | LP factors are renewed by work done, over several re-solves | `mip_lp_refactor_clock` (on) | 0.961 on one thread, 0.958 / 0.953 on two |
 | Root LPs of 10,000 rows or more switch to Devex pricing when steepest edge gets dense; sparse solves use a bitmap | `mip_root_lp_devex_density` (0.7) | 0.882 / 0.915 on one thread, 0.929 / 0.939 on two |
-| LPs of MIPs of 10,000 rows or more are solved unscaled | `mip_lp_scaling` (off) | root LP instructions 0.82; 0.91 on 60 MIPLIB relaxations |
+| LPs of MIPs of 10,000 rows or more are solved unscaled if the largest entries of their rows, and of their columns, are alike | `mip_lp_scaling` (off) | root LP instructions 0.82; 0.91 on 60 MIPLIB relaxations |
 | Packing orbitopes are handled from the root on, in a fixed row order | `mip_symmetry_static_orbitopes` (on) | MIPLIB at 300 s: 91 to 93 / 92 to 93 solved |
 
 **Infeasible LPs.** HiGHS drops a proof of infeasibility if rounding leaves
