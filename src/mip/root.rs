@@ -484,7 +484,8 @@ impl MipData {
             let mut stall = 0;
             let mut smoothprogress = 0.0;
             let mut nseparounds: i32 = 0;
-            let mut objectives = Vec::new(); // of the LP after each round
+            let mut objectives = vec![lp.objective()]; // of the LP, before and after each round
+            let cut_iters = self.sc().total_lp_iterations;
             let mut rens_due = o.run_rens && !self.submip && !super::domain::HIGHS_1_15;
             self.op(op::SEPA_NEW, Some(w), 0, 0.0);
             while scaled_optimal(status) && !lp.frac().is_empty() && stall < 3 {
@@ -546,15 +547,17 @@ impl MipData {
                         return self.clock_off_done();
                     }
                 }
-                // Crestline: RENS as soon as three rounds close less than a
-                // tenth of the gap. What the solve needs then is a better
-                // solution, and on large models the cuts can go on for
-                // minutes before the heuristics below get their turn. (Not
-                // where graph LNS found solutions: it goes on after the cuts)
+                // Crestline: RENS as soon as three rounds, or as many LP
+                // iterations as the first LP took, close less than a tenth of
+                // the gap. What the solve needs then is a better solution,
+                // and on large models the cuts can go on for minutes before
+                // the heuristics below get their turn. (Not where graph LNS
+                // found solutions: it goes on after the cuts)
                 objectives.push(lp.objective());
                 let sc = self.sc();
-                let slow = matches!(objectives[..], [.., before, _, _, now]
-                    if now - before < 0.1 * (sc.upper_limit - sc.lower_bound));
+                let dear = sc.total_lp_iterations - cut_iters > 10000.max(sc.firstrootlpiters as i64);
+                let before = if dear { objectives.first() } else { objectives.iter().nth_back(3) };
+                let slow = before.is_some_and(|b| lp.objective() - b < 0.1 * (sc.upper_limit - sc.lower_bound));
                 if rens_due && slow && scaled_optimal(status) && !(run_graph_lns && sc.lns_quick_improved) {
                     rens_due = false;
                     self.o(op::SAVE_ROOT_LP_SOL);
