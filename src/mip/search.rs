@@ -1667,7 +1667,9 @@ impl Search {
             let mut nodelb = max2(curr.lower_bound, curr.other_child_lb);
             nodelb = max2(nodelb, cb!(self, objective_lower_bound));
             let mut to_queue = nodelb > self.optimality_limit();
-            if !to_queue {
+            // HiGHS 1.15.1 also left the node if an ancestor's other branch
+            // had the better score; later versions dive on (70d3faa)
+            if !to_queue && HIGHS_1_15 {
                 let feastol = self.feastol();
                 let ps = self.ps();
                 let m = self.nodestack.len();
