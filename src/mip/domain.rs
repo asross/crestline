@@ -973,6 +973,9 @@ pub(crate) fn coef(v: CDouble) -> f64 {
 /// The largest value of x - lb (x within lb and ub), likewise
 #[inline]
 pub(crate) fn range(lb: f64, ub: f64) -> f64 {
+    if lb == 0.0 {
+        return ub;
+    }
     let r = ub - lb;
     if r.is_finite() { side(CDouble::from(ub) - lb) } else { r }
 }
@@ -998,21 +1001,29 @@ pub(crate) fn left_out(v: CDouble, lb: f64, ub: f64) -> CDouble {
     if HIGHS_1_15 || v == 0.0 || b.is_infinite() { CDouble::default() } else { -(v * b) }
 }
 
-/// What the rounding of a row's numbers can add to its activity. A number
-/// that takes all the digits of a double was rounded, when it was read or
-/// several times in presolve: 0.1 x + 0.2 y <= 0.3 excludes (1, 1) by
-/// 2.8e-17, and the cuts of the row would multiply that (see `side`).
-/// Limited, so that the slack of an equation still counts as fixed.
-pub(crate) fn row_error(sides: [f64; 2], terms: impl Iterator<Item = (f64, f64, f64)>, small: f64) -> f64 {
-    if HIGHS_1_15 {
+/// The size of the term val * x if val may have been rounded, as a number
+/// that takes all the digits of a double, or else 0; x counts by its finite
+/// bounds
+#[inline]
+pub(crate) fn rounded_term(val: f64, lb: f64, ub: f64) -> f64 {
+    if HIGHS_1_15 || val.to_bits() & 0xfff == 0 {
         return 0.0;
     }
-    let finite = |b: f64| if b.is_finite() { b.abs() } else { 0.0 };
-    let rounded = |v: f64| if v.to_bits() & 0xfff != 0 { finite(v) } else { 0.0 };
-    let mut size = rounded(sides[0]).max(rounded(sides[1]));
-    for (val, lb, ub) in terms {
-        size += rounded(val) * finite(lb).max(finite(ub)).max(1.0);
+    let largest = lb.abs().max(ub.abs());
+    if largest < INF {
+        return val.abs() * largest;
     }
+    val.abs() * if lb.is_finite() { lb.abs() } else if ub.is_finite() { ub.abs() } else { 0.0 }
+}
+
+/// What the rounding of a row's numbers, when they were read or several
+/// times in presolve, can add to its activity: 0.1 x + 0.2 y <= 0.3
+/// excludes (1, 1) by 2.8e-17, and the cuts of the row would multiply that
+/// (see `side`). Limited, so that the slack of an equation still counts as
+/// fixed.
+pub(crate) fn row_error(sides: [f64; 2], terms: impl Iterator<Item = (f64, f64, f64)>, small: f64) -> f64 {
+    let sides = sides.map(|s| if s.is_finite() { rounded_term(s, 1.0, 1.0) } else { 0.0 });
+    let size = sides[0].max(sides[1]) + terms.map(|(val, lb, ub)| rounded_term(val, lb, ub).max(rounded_term(val, 1.0, 1.0))).sum::<f64>();
     (1e-14 * size).min(0.25 * small)
 }
 

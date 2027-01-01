@@ -3,14 +3,14 @@
 //! HighsLpAggregator, on a [`SepaRound`].
 
 use super::round::*;
-use crate::mip::domain::{coef, left_out, product, range, side, term_is_zero, HIGHS_1_15};
+use crate::mip::domain::{coef, left_out, product, range, rounded_term, side, term_is_zero, HIGHS_1_15};
 use crate::util::cdouble::CDouble;
 
 impl SepaRound {
     /// HighsImplications::cleanupVub(col, vubCol, vub, ub, ..., false), and
     /// a redundant bound (no tighter than the column's) is not used (HiGHS
     /// PR #3177)
-    fn cleanup_vub(&mut self, col: usize, ub: f64) {
+    pub(super) fn cleanup_vub(&mut self, col: usize, ub: f64) {
         let vub = &mut self.vub[col];
         let maxub = CDouble::from(vub.max_value());
         let minub = CDouble::from(vub.min_value());
@@ -31,7 +31,7 @@ impl SepaRound {
     }
 
     /// HighsImplications::cleanupVlb, as cleanup_vub
-    fn cleanup_vlb(&mut self, col: usize, lb: f64) {
+    pub(super) fn cleanup_vlb(&mut self, col: usize, lb: f64) {
         let vlb = &mut self.vlb[col];
         let maxlb = CDouble::from(vlb.max_value());
         let minlb = CDouble::from(vlb.min_value());
@@ -102,6 +102,9 @@ impl SepaRound {
         let feastol = self.feastol;
         let small = self.small_matrix_value;
         let mut num_nz = inds.len();
+        // the sizes of the terms whose coefficients were rounded, here or in
+        // aggr_get; their error goes to the side at the end
+        let mut rounded = 0.0;
 
         let mut i = 0;
         while i < num_nz {
@@ -118,6 +121,8 @@ impl SepaRound {
                 }};
             }
 
+            rounded += rounded_term(vals[i], lb, ub);
+
             if ub - lb < small {
                 let fixed = if HIGHS_1_15 || vals[i] > 0.0 { lb.min_cpp(ub) } else { lb.max_cpp(ub) };
                 tmp_rhs -= product(fixed, vals[i]);
@@ -130,15 +135,15 @@ impl SepaRound {
                 return false;
             }
 
-            let d = self.cols[col];
-            // (beyond the column's bound, the distance to the variable bound
-            // could exceed `upper`)
-            let beyond = if HIGHS_1_15 { feastol } else { 0.0 };
-            if d.vub_col != -1 && self.vub[col].max_value() > ub + beyond {
-                self.cleanup_vub(col, ub);
-            }
-            if d.vlb_col != -1 && self.vlb[col].min_value() < lb - beyond {
-                self.cleanup_vlb(col, lb);
+            // (without HIGHS_1_15 `load_bounds` did this)
+            if HIGHS_1_15 {
+                let d = self.cols[col];
+                if d.vub_col != -1 && self.vub[col].max_value() > ub + feastol {
+                    self.cleanup_vub(col, ub);
+                }
+                if d.vlb_col != -1 && self.vlb[col].min_value() < lb - feastol {
+                    self.cleanup_vlb(col, lb);
+                }
             }
             let d = self.cols[col];
 
@@ -295,9 +300,9 @@ impl SepaRound {
             num_nz = inds.len();
             vals.clear();
             for &j in inds.iter() {
-                let exact = self.vectorsum.values[j as usize];
-                let val = exact.to_f64();
-                tmp_rhs += self.left_out_of_sum(exact - val, j as usize);
+                let val = self.vectorsum.get_value(j);
+                let (lb, ub) = self.bounds(j as usize);
+                rounded += rounded_term(val, lb, ub);
                 vals.push(val);
             }
             self.vectorsum.clear();
@@ -361,7 +366,7 @@ impl SepaRound {
             }
         }
 
-        *rhs = side(tmp_rhs);
+        *rhs = side(tmp_rhs + f64::EPSILON * rounded);
         !(num_nz == 0 && *rhs >= -feastol)
     }
 
@@ -491,53 +496,43 @@ impl SepaRound {
     }
 
     /// HighsLpAggregator::getCurrentAggregation; returns the row's side: 0
-    /// and what the dropped terms and the rounding can add
+    /// and what the dropped terms can add (transform sees to the rounding)
     pub fn aggr_get(&mut self, inds: &mut Vec<i32>, vals: &mut Vec<f64>, negate: bool) -> f64 {
         let droptol = self.small_matrix_value;
         let num_col = self.num_col as i32;
-        let sign = if negate { -1.0 } else { 1.0 };
-        inds.clear();
-        vals.clear();
         if HIGHS_1_15 {
             self.aggr.cleanup(|col, val| col < num_col && val.abs() <= droptol);
-            inds.extend_from_slice(&self.aggr.nonzeroinds);
-            vals.extend(inds.iter().map(|&j| sign * self.aggr.get_value(j)));
-            return 0.0;
-        }
-        let mut rhs = CDouble::default();
-        // (the sum keeps the dropped terms: more rows may be added to it)
-        inds.extend_from_slice(&self.aggr.nonzeroinds);
-        let mut num_nz = inds.len();
-        for i in (0..num_nz).rev() {
-            let col = inds[i] as usize;
-            let val = self.aggr.get_value(inds[i]);
+        } else {
             // a small value counts on a column with large bounds (HiGHS PR
             // #3507)
-            if inds[i] < num_col && val.abs() <= droptol {
-                let (lb, ub) = self.bounds(col);
-                if term_is_zero(val, lb, ub, droptol) {
-                    rhs += left_out((sign * val).into(), lb, ub);
-                    num_nz -= 1;
-                    inds.swap(num_nz, i);
+            let (lower, upper) = (self.col_lower, self.col_upper);
+            let dropped = &mut self.aggr_dropped;
+            self.aggr.cleanup(|col, val| {
+                col < num_col && val.abs() <= droptol && {
+                    let (lb, ub) = (lower.at(col as usize), upper.at(col as usize));
+                    let zero = term_is_zero(val, lb, ub, droptol);
+                    if zero && val.abs() > f64::MIN_POSITIVE {
+                        dropped[0] += left_out(val.into(), lb, ub);
+                        dropped[1] += left_out((-val).into(), lb, ub);
+                    }
+                    zero
                 }
-            }
+            });
         }
-        inds.truncate(num_nz);
-        for &j in inds.iter() {
-            let exact = self.aggr.values[j as usize];
-            let val = exact.to_f64();
-            let error = exact - val;
-            if error != 0.0 {
-                let (lb, ub) = self.bounds(j as usize);
-                rhs += left_out(sign * error, lb, ub);
-            }
-            vals.push(sign * val);
+        inds.clear();
+        inds.extend_from_slice(&self.aggr.nonzeroinds);
+        vals.clear();
+        if negate {
+            vals.extend(inds.iter().map(|&j| -self.aggr.get_value(j)));
+        } else {
+            vals.extend(inds.iter().map(|&j| self.aggr.get_value(j)));
         }
-        side(rhs)
+        side(self.aggr_dropped[negate as usize])
     }
 
     pub fn aggr_clear(&mut self) {
         self.aggr.clear();
+        self.aggr_dropped = [CDouble::default(); 2];
     }
 
     pub fn aggr_is_empty(&self) -> bool {
