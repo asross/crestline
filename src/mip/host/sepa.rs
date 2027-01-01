@@ -11,6 +11,7 @@ use super::pools::{CutPoolS, CutSet};
 use super::solver::MipSolver;
 use super::worker::WorkerS;
 use super::INF;
+use crate::ffi::CHVec;
 use crate::mip::cuts::ffi as cf;
 use crate::mip::cuts::path::PathSeparator;
 use crate::mip::cuts::round::{CSepaLp, Host, SepaRound, VarBound};
@@ -311,7 +312,6 @@ impl Round {
             parallel_lock_active: d.parallel_lock_active(),
             mip_pool_soft_limit: ms.opts.mip_pool_soft_limit,
             host: host(&mut *ctx),
-            lph: h,
         };
         // SAFETY: the views live during the call
         let rs = unsafe { cf::highs_rs_sepa_round_new(&c) };
@@ -340,6 +340,8 @@ fn host(ctx: &mut RoundCtx) -> Host {
         num_nodes_down: h_num_nodes_down,
         num_nodes_up: h_num_nodes_up,
         num_lp_iterations: h_num_lp_iterations,
+        dual_edge_weights: h_dual_edge_weights,
+        basis_inverse_row: h_basis_inverse_row,
     }
 }
 
@@ -414,6 +416,12 @@ unsafe extern "C" fn h_num_nodes_up(p: *mut c_void, col: i32) -> i64 {
 }
 unsafe extern "C" fn h_num_lp_iterations(p: *mut c_void) -> i64 {
     (*rc(p).lp).num_lp_iterations()
+}
+unsafe extern "C" fn h_dual_edge_weights(p: *mut c_void) -> *const f64 {
+    (*rc(p).lp).lph().dual_edge_weights()
+}
+unsafe extern "C" fn h_basis_inverse_row(p: *mut c_void, i: i32, row: *mut CHVec) {
+    (*rc(p).lp).lph().basis_inverse_row_sparse(i, &mut *row)
 }
 
 /// HighsCutGeneration::generateConflict(localdom, globaldom, proof)
