@@ -2021,7 +2021,8 @@ impl Presolve<'_> {
     }
 
     pub(crate) fn check_time_limit(&self) -> R {
-        if self.opt.time_limit < INF && self.host.timer_read() >= self.opt.time_limit {
+        // (a stopped solver's clock is at infinity)
+        if self.host.timer_read() >= self.opt.time_limit {
             return Err(Stop::Stopped);
         }
         Ok(())
