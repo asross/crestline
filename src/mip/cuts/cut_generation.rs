@@ -985,7 +985,21 @@ impl CutGeneration {
                         self.rhs -= product(delta, lb);
                     }
                 }
+                let before = self.rhs;
                 self.rhs = (self.rhs + feastol).floor();
+                {
+                    let x = crate::mip::dbgsol::X.read().unwrap();
+                    if crate::mip::dbgsol::SUB.with(|s| s.get()) == 0 && !x.is_empty() && self.inds[..self.rowlen].iter().all(|&j| (j as usize) < x.len()) {
+                        let act: f64 = self.inds[..self.rowlen].iter().zip(&self.vals).map(|(&j, &v)| v * x[j as usize]).sum();
+                        if act > self.rhs.to_f64() + 0.5 {
+                            let n = DBGFLOOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if n < 20 {
+                                eprintln!("FLOOR WRONG: integral scale {intscale:?}, side before rounding {:?} = {:?} + {:e}, activity at x {act}, off by {:e} before the scaling; largest coefficient {max_abs_value}, {} entries\n  {}",
+                                    before.to_f64(), before.to_f64().ceil(), (before - before.to_f64().ceil()).to_f64(), ((CDouble::from(act) - before) / intscale).to_f64(), self.rowlen, DBGCUT.with(|c| c.borrow().chars().take(2500).collect::<String>()));
+                            }
+                        }
+                    }
+                }
                 if intscale * max_abs_value * feastol < 0.5 {
                     scale_smallest_val_to_one = false;
                     self.integral_coefficients = true;
@@ -1289,6 +1303,11 @@ impl CutGeneration {
         only_initial_cmir_scale: bool,
     ) -> bool {
         let mut ints_positive = true;
+        {
+            let x = crate::mip::dbgsol::X.read().unwrap();
+            let o = inds_.iter().zip(vals_.iter()).map(|(&j, &v)| if (j as usize) < x.len() { (v * x[j as usize]).abs() } else { 0.0 }).fold(rhs_.abs(), f64::max);
+            DBGORIG.with(|c| c.set(o));
+        }
         if !round.transform(vals_, &mut self.upper, &mut self.solval, inds_, rhs_, &mut ints_positive, false, false) {
             return false;
         }
@@ -1316,6 +1335,8 @@ impl CutGeneration {
         if !crate::mip::dbgsol::X.read().unwrap().is_empty() {
             let s = format!("rhs {rhs_:?}, (col, val, upper, lp value) {:?}", (0..self.rowlen).map(|i| (self.inds[i], self.vals[i], self.upper[i], self.solval[i])).collect::<Vec<_>>());
             DBGBASE.with(|c| *c.borrow_mut() = s);
+            let b = (0..self.rowlen).map(|i| if self.upper[i].is_finite() { (self.vals[i] * self.upper[i]).abs() } else { self.vals[i].abs() }).fold(rhs_.abs(), f64::max);
+            DBGCARRY.with(|c| c.set((b, 0.0)));
         }
         let (ok, has_unbounded_ints, has_general_ints, has_continuous) = self.preprocess_base_inequality(round);
         if !ok {
@@ -1345,6 +1366,10 @@ impl CutGeneration {
         self.remove_complementation();
         self.remove_zeros();
         *rhs_ = self.rhs.to_f64();
+        {
+            let t = (0..self.rowlen).map(|i| { let u = self.upper.get(i).copied().unwrap_or(0.0); if u.is_finite() { (self.vals[i] * u).abs() } else { 0.0 } }).fold(rhs_.abs(), f64::max);
+            DBGCARRY.with(|c| { let (b, _) = c.get(); c.set((b, t)) });
+        }
         self.vals.truncate(self.rowlen);
         self.inds.truncate(self.rowlen);
         if !round.untransform(&mut self.vals, &mut self.inds, rhs_, false) {
@@ -1354,12 +1379,19 @@ impl CutGeneration {
         self.rhs = CDouble::from(*rhs_);
         {
             let x = crate::mip::dbgsol::X.read().unwrap();
-            if !x.is_empty() && self.inds.iter().all(|&j| (j as usize) < x.len()) {
+            if crate::mip::dbgsol::SUB.with(|s| s.get()) == 0 && !x.is_empty() && self.inds.iter().all(|&j| (j as usize) < x.len()) {
                 let mut act = CDouble::from(0.0);
                 for (&j, &v) in self.inds.iter().zip(&self.vals) { act += product(v, x[j as usize]); }
                 let s = format!("before postprocessing: activity at x - rhs = {:e}, rhs {:?}, initial scale {:e}, (col, val, x) {:?}\n   base row (transformed): {}",
                     (act - self.rhs).to_f64(), rhs_, self.initial_scale, self.inds.iter().zip(&self.vals).map(|(&j, &v)| (j, v, x[j as usize])).collect::<Vec<_>>(), DBGBASE.with(|b| b.borrow().clone()));
                 DBGCUT.with(|c| *c.borrow_mut() = s);
+                // the largest violation at x so far, and the largest numbers on the way
+                let e = (act - self.rhs).to_f64();
+                let here = self.inds.iter().zip(&self.vals).map(|(&j, &v)| (v * x[j as usize]).abs()).fold(rhs_.abs(), f64::max);
+                let (base, trans) = DBGCARRY.with(|c| c.get());
+                let bucket = if e > 1e-15 { (e.log10().floor() as i32 + 16).clamp(0, 20) as usize } else { 0 };
+                let n = DBGHIST[bucket].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if bucket >= 6 && n < 12 { eprintln!("CUTERR {e:.2e}: row terms at x up to {:.2e}, base terms up to {base:.2e}, before untransform {trans:.2e}, final {here:.2e}, rhs {:?}, ratio to the largest {:.1e}", DBGORIG.with(|c| c.get()), rhs_, e / base.max(trans).max(here)); }
             }
         }
         self.postprocess_cut(round)
@@ -1556,5 +1588,9 @@ mod tests {
 }
 
 
+pub static DBGFLOOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+thread_local! { static DBGORIG: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) }; }
+thread_local! { static DBGCARRY: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) }; }
+pub static DBGHIST: [std::sync::atomic::AtomicU32; 21] = [const { std::sync::atomic::AtomicU32::new(0) }; 21];
 thread_local! { pub static DBGBASE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
 thread_local! { pub static DBGCUT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }

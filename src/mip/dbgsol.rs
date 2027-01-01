@@ -42,6 +42,7 @@ pub fn found(obj: f64, source: i32) -> bool {
     if as_good && std::env::var_os("DBGREJECT").is_some() && !X.read().unwrap().is_empty() {
         use super::glue::source as src;
         if [super::mip_data::src::EVALUATE_NODE, src::BRANCHING, src::SOLVE_LP].contains(&source) {
+            eprintln!("CUT ERRORS by power of ten from <=1e-15 up: {:?}", super::cuts::cut_generation::DBGHIST.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>());
             println!("REACHED: the tree found a solution as good as x, source {source}");
             std::process::exit(0);
         }

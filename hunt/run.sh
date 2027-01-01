@@ -12,5 +12,6 @@ awk -v k=$K -v n=$N 'NR%n==k' hunt/tasks.txt | while read -r m s; do
   DBGREJECT=1 DBGSOLFILE=m/$m.txt timeout 900 $B --options_file o m/$m.mps.gz > log 2>&1; r=$?
   a=$(grep -E '^ALARM|^REACHED|panicked' log | head -1 | cut -c1-200)
   echo "$m seed $s exit $r: $a $(grep -E '^  (Status|Primal bound|Dual bound|Nodes|Timing)' log | tr -s ' ' | tr '\n' ' ')"
+  grep -A2 -E '^FLOOR WRONG' log | cut -c1-1500 | head -6
   case "$a" in ALARM*|*panicked*) cp log out/$m-$s.txt; grep -E '^DETAIL|^CUTGEN|^   base|^  true|^  \(col|^BEFORE' log | cut -c1-3000;; esac
 done
