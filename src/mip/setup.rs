@@ -937,6 +937,7 @@ impl MipData {
 /// performRestart (the model changes: the caller's MipData must be
 /// refilled after it)
 pub fn perform_restart(md: &MipData) {
+    md.stop_background();
     // the helper's solutions would be for the model before the restart
     md.concurrent_final_sync();
     md.stop_concurrent_lns();

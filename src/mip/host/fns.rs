@@ -6,6 +6,7 @@
 //! (HighsPrimalHeuristics.cpp's mipglue, HighsMipSolver.cpp's
 //! mipDriverOp, HighsMipSolverData.cpp's mipSetupOp).
 
+use super::background;
 use super::dom::DomS;
 use super::lp::LpS;
 use super::pools::{ConflictPoolS, CutPoolS, CutSet};
@@ -128,7 +129,7 @@ fn dom<'a>(p: P) -> &'a mut DomS {
     // SAFETY: a domain handle
     unsafe { &mut *(p as *mut DomS) }
 }
-fn lpr<'a>(p: P) -> &'a mut LpS {
+pub(super) fn lpr<'a>(p: P) -> &'a mut LpS {
     // SAFETY: an LP relaxation handle
     unsafe { &mut *(p as *mut LpS) }
 }
@@ -316,78 +317,20 @@ unsafe extern "C" fn worker_view(w: P, d: *mut WorkerData) {
 /// HighsPrimalHeuristics::solveSubMip's run of the sub-MIP of the spec
 unsafe extern "C" fn sub_mip(m: P, w: P, spec: *const SubMipSpec, r: *mut SubMipResult, sol: *mut f64) {
     let ms = ms_of(m);
-    let worker = wk(w);
     let spec = &*spec;
-    let r = &mut *r;
     let d = ms.d();
-    // the LP relaxation's model and basis (copies), or the MIP's
-    let (lp_model, basis) = if spec.lp.is_null() {
-        (ms.model().clone(), d.firstrootbasis.clone())
-    } else {
-        let l = lpr(spec.lp);
-        (l.get_lp_copy(), l.get_lp_basis())
-    };
-    let mut o: Opts = ms.opts.clone();
-    let n = lp_model.num_col as usize;
-    let mut submip = lp_model;
-    submip.col_lower = crate::ffi::sl(spec.col_lower, n as i32).to_vec();
-    submip.col_upper = crate::ffi::sl(spec.col_upper, n as i32).to_vec();
-    submip.integrality = ms.model().integrality.clone();
-    submip.offset = 0.0;
-    o.mip_max_leaves = spec.mip_max_leaves;
-    o.output_flag = spec.output_flag;
-    o.mip_max_nodes = spec.mip_max_nodes;
-    o.mip_max_stall_nodes = spec.mip_max_stall_nodes;
-    o.mip_pscost_minreliable = spec.mip_pscost_minreliable;
-    o.time_limit = spec.time_limit;
-    o.objective_bound = spec.objective_bound;
-    if !spec.mip_abs_gap.is_nan() {
-        o.mip_rel_gap = spec.mip_rel_gap;
-        o.mip_abs_gap = spec.mip_abs_gap;
-    }
-    o.set("presolve", OptValue::Str(if spec.presolve { b"on" } else { b"off" }));
-    o.mip_detect_symmetry = spec.mip_detect_symmetry;
-    o.mip_heuristic_effort = spec.mip_heuristic_effort;
-    if spec.heur_flags >= 0 {
-        o.mip_heuristic_run_rins = spec.heur_flags & 1 != 0;
-        o.mip_heuristic_run_rens = (spec.heur_flags >> 1) & 1 != 0;
-        o.mip_heuristic_run_root_reduced_cost = (spec.heur_flags >> 2) & 1 != 0;
-    }
-    let start: Option<(Vec<f64>, Vec<f64>)> = if spec.start_cols.is_null() {
-        None
-    } else {
-        Some((
-            crate::ffi::sl(spec.start_cols, ms.num_col()).to_vec(),
-            crate::ffi::sl(spec.start_rows, spec.num_start_rows).to_vec(),
-        ))
-    };
+    let mut sub_mip = background::SubMip::new(ms, wk(w), spec);
     let prof = ms.prof;
     let lock = d.parallel_lock_active();
     if !ms.submip && !lock {
         prof.start(prof::SUB_MIP_SOLVE);
     }
     prof.solve_call(4, ms.submip);
-    let log = if o.output_flag { ms.log } else { Log::none() };
-    let name = Vec::new();
-    let mut sub = MipSolver::new(
-        ms.host,
-        prof,
-        o,
-        log,
-        submip,
-        name,
-        start.as_ref().map(|(c, r)| (c.as_slice(), r.as_slice())),
-        true,
-        ms.submip_level + 1,
-    );
+    let log = if sub_mip.output() { ms.log } else { Log::none() };
+    let mut sub = sub_mip.solver(ms.host, prof, log, ms.submip_level + 1);
     sub.initialise_terminator_from(ms);
     sub.lns_target_reached = spec.lns_target;
-    // (none before the root LP: Local-MIP's sub-MIP)
-    if basis.b.valid {
-        sub.rootbasis = &basis;
-    }
-    let pscostinit = PscostInit::new(worker.get_pseudocost(), 1);
-    sub.pscostinit = &pscostinit;
+    sub.stop = ms.stop;
     sub.clqtableinit = &*d.cliquetable;
     sub.implicinit = &*d.implications;
     let was_running_solve = prof.running(prof::SOLVE_TIME);
@@ -431,19 +374,22 @@ unsafe extern "C" fn sub_mip(m: P, w: P, spec: *const SubMipSpec, r: *mut SubMip
     if was_running_solve {
         prof.restart(prof::SOLVE_TIME);
     }
-    let sd = sub.d();
-    r.termination_status = sub.termination_status;
-    r.model_status = sub.modelstatus;
-    r.node_count = sub.node_count;
-    r.max_submip_level = sub.max_submip_level;
-    r.total_lp_iterations = sd.sc.total_lp_iterations;
-    r.total_repair_lp = sd.sc.total_repair_lp;
-    r.total_repair_lp_feasible = sd.sc.total_repair_lp_feasible;
-    r.total_repair_lp_iterations = sd.sc.total_repair_lp_iterations;
-    r.has_solution = !sub.solution.is_empty();
+    *r = background::result(&sub);
+    let r = &*r;
     if r.has_solution {
         std::ptr::copy_nonoverlapping(sub.solution.as_ptr(), sol, sub.solution.len());
     }
+}
+
+unsafe extern "C" fn sub_mip_start(m: P, w: P, spec: *const SubMipSpec, fixing_rate: f64) {
+    background::start(ms_of(m), wk(w), &*spec, fixing_rate);
+}
+
+unsafe extern "C" fn sub_mip_take(m: P, wait: bool, r: *mut SubMipResult, sol: *mut f64) -> f64 {
+    let Some((fixing_rate, result, x)) = background::take(ms_of(m), wait) else { return f64::NAN };
+    *r = result;
+    std::ptr::copy_nonoverlapping(x.as_ptr(), sol, x.len());
+    fixing_rate
 }
 
 /// The primal postsolve of a solution into the scratch solution, with its
@@ -729,7 +675,7 @@ unsafe extern "C" fn op(m: P, which: i32, w: P, i: i64, x: f64) -> f64 {
     let d = ms.d();
     match which {
         0 => ms.timer.read(0),
-        1 => (d.terminator_active() && d.terminator_terminated()) as i32 as f64,
+        1 => (ms.stopped() || (d.terminator_active() && d.terminator_terminated())) as i32 as f64,
         4 => d.get_cut_pool().num_cuts() as f64,
         5 => d.get_conflict_pool().num_conflicts() as f64,
         6 => d.get_lp().num_rows() as f64,
@@ -1081,6 +1027,7 @@ unsafe fn analytic_center(d: &mut SolverData) {
     ipm.set_option("time_limit", OptValue::Double(max2(0.0, ms.opts.time_limit - ms.timer.read(0))));
     ipm.set_option("run_crossover", OptValue::Str(b"off"));
     ipm.set_option("run_centring", OptValue::Bool(true));
+    ipm.interrupt = ms.lp_interrupt();
     let mut lpmodel = ms.model().clone();
     lpmodel.col_cost = vec![0.0; lpmodel.num_col as usize];
     lpmodel.integrality.clear();
@@ -1263,6 +1210,15 @@ unsafe fn driver_op(ms: &mut MipSolver, which: i32, wp: P, i: i64, x: f64) -> f6
             return is_best as i32 as f64;
         }
         231 => return d.worker(i as usize).search().get_current_estimate(),
+        292 => return (d.background.lock().unwrap().len() < d.background_limit) as i32 as f64,
+        293 => return d.background.lock().unwrap().len() as f64,
+        294 => d.background_limit = i as usize,
+        295 => {
+            let w = d.worker(0);
+            heur(ms, w as *mut WorkerS as P, if i != 0 { 10 } else { 9 }, None);
+            flush_heur_statistics(ms, w);
+        }
+        296 => background::stop(&d.background),
         297 => {
             let w = d.worker(i as usize);
             w.search().open_nodes_to_queue(&mut *w.nodequeue);
@@ -1783,6 +1739,9 @@ unsafe fn setup_op(ms: &mut MipSolver, which: i32, _w: P, i: i64, _x: f64) -> f6
             if !ms.implicinit.is_null() {
                 d.implications.build_from(&*ms.implicinit);
             }
+            if let Some(copied) = ms.tables_copied.take() {
+                let _ = copied.send(());
+            }
         }
         302 => {
             if i == 0 {
@@ -2023,6 +1982,8 @@ pub static MIP_FNS: CMipFns = CMipFns {
     num_workers,
     worker_view,
     sub_mip,
+    sub_mip_start,
+    sub_mip_take,
     op,
     scratch_solution,
     refill,

@@ -126,6 +126,17 @@ pub mod op {
     /// the end of cleanupSolve in C++: the solver's result fields from the
     /// values given in the CleanupResult, the report, the timer
     pub const CLEANUP_END: i32 = 256;
+    /// 1 if another sub-MIP may run beside the search (host/background.rs)
+    pub const BACKGROUND_ROOM: i32 = 292;
+    /// how many do
+    pub const BACKGROUND_RUNS: i32 = 293;
+    /// i may
+    pub const BACKGROUND_LIMIT: i32 = 294;
+    /// takes the results of those that have ended, or with i != 0 waits
+    /// for all
+    pub const TAKE_BACKGROUND: i32 = 295;
+    /// stops them, without their results
+    pub const STOP_BACKGROUND: i32 = 296;
     /// worker i's open nodes to its queue; returns the best estimate there
     pub const OPEN_NODES_TO_QUEUE: i32 = 297;
     /// installs the given node on worker i, or without one the best of its
@@ -295,6 +306,37 @@ impl MipData {
             return Vote::NoHugeTree;
         }
         Vote::NoCheck
+    }
+
+    /// Whether a heuristic's sub-MIP may run beside the search
+    pub fn background_room(&self) -> bool {
+        self.d(op::BACKGROUND_ROOM, 0, 0.0) != 0.0
+    }
+
+    /// Whether sub-MIPs can run beside the main search: on threads that it
+    /// has to spare, and the path then depends on the timing
+    pub fn background_possible(&self) -> bool {
+        !self.submip
+            && !self.concurrent_helper
+            && !self.opts.mip_deterministic
+            && !super::domain::HIGHS_1_15
+            && crate::parallel::num_threads() >= 3
+    }
+
+    /// The results of the sub-MIPs beside the search so far, or with
+    /// `wait` of all
+    pub fn take_background(&self, wait: bool) {
+        if self.d(op::BACKGROUND_RUNS, 0, 0.0) != 0.0 {
+            self.d(op::TAKE_BACKGROUND, wait as i64, 0.0);
+        }
+    }
+
+    /// Takes the results so far and stops the others: the end of the
+    /// search, or of the model they are for
+    pub fn stop_background(&self) {
+        self.take_background(false);
+        self.d(op::BACKGROUND_LIMIT, 0, 0.0);
+        self.d(op::STOP_BACKGROUND, 0, 0.0);
     }
 
     /// processNode (the task of processNodes for worker i), and further
@@ -640,6 +682,11 @@ unsafe fn search(m: *mut MipData) {
             && !super::domain::HIGHS_1_15
             && [o.mip_max_nodes, o.mip_max_leaves, o.mip_max_stall_nodes] == [IINF; 3];
         let mut taken = 0; // the nodes set aside that it took
+        // a quarter of the threads may run heuristics' sub-MIPs beside it
+        let threads = crate::parallel::num_threads();
+        if max_num_workers > 1 && md.background_possible() {
+            md.d(op::BACKGROUND_LIMIT, 1.max(threads / 4) as i64, 0.0);
+        }
         let mut node_lim: i32 = if max_num_workers > 1 { 1 } else { IINF }; // for ramp up
         while md.nodequeue().num_active_nodes() != 0 {
             md.sync_concurrent_lns();
@@ -672,7 +719,11 @@ unsafe fn search(m: *mut MipData) {
             // getSearchIndicesWithNoNodes
             search_indices.clear();
             worker_restart_votes.iter_mut().for_each(|v| *v = (Vote::NoCheck, 0));
-            let num_search_workers = (num_workers as i64).min(md.nodequeue().num_active_nodes()) as i32;
+            let mut num_search_workers = (num_workers as i64).min(md.nodequeue().num_active_nodes()) as i32;
+            let beside = md.d(op::BACKGROUND_RUNS, 0, 0.0) as i32;
+            if beside > 0 {
+                num_search_workers = num_search_workers.min(1.max(threads - beside));
+            }
             let num_heuristic_workers = if md.sc().upper_bound < INF {
                 1.max((num_search_workers + 3) / 4)
             } else {
@@ -793,6 +844,7 @@ unsafe fn search(m: *mut MipData) {
                 break;
             }
             md.update_lower_bound_ex(min2(sc.upper_bound, md.nodequeue().best_lower_bound()), true, true);
+            md.take_background(false);
             md.sync_solutions();
             if md.check_limits_rs(0) {
                 md.print_display_line(src::NONE);
@@ -968,6 +1020,7 @@ pub fn gap_string(gap: f64, primal_bound: f64, rel_gap: f64, abs_gap: f64, feast
 
 /// cleanupSolve
 pub fn cleanup_solve(md: &MipData) {
+    md.stop_background();
     // take the helper's best solution even if no crossover took place, and
     // its root bound, valid for the whole solve
     let helper_bound = md.concurrent_final_sync();
