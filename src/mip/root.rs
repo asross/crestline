@@ -483,6 +483,8 @@ impl MipData {
             let mut stall = 0;
             let mut smoothprogress = 0.0;
             let mut nseparounds: i32 = 0;
+            let mut objectives = Vec::new(); // of the LP after each round
+            let mut rens_due = o.run_rens && !self.submip && !super::domain::HIGHS_1_15;
             self.op(op::SEPA_NEW, Some(w), 0, 0.0);
             while scaled_optimal(status) && !lp.frac().is_empty() && stall < 3 {
                 self.print_display_line(-1);
@@ -537,6 +539,32 @@ impl MipData {
                     self.start(clk::ROOT_SEPARATION_EVALUATE_ROOT_LP);
                     status = self.evaluate_root_lp(w);
                     self.stop(clk::ROOT_SEPARATION_EVALUATE_ROOT_LP);
+                    if status == lp_status::INFEASIBLE {
+                        self.stop(clk::ROOT_SEPARATION);
+                        return self.clock_off_done();
+                    }
+                }
+                // Crestline: RENS as soon as three rounds close less than a
+                // tenth of the gap. What the solve needs then is a better
+                // solution, and on large models the cuts can go on for
+                // minutes before the heuristics below get their turn. (Not
+                // where graph LNS found solutions: it goes on after the cuts)
+                objectives.push(lp.objective());
+                let sc = self.sc();
+                let slow = matches!(objectives[..], [.., before, _, _, now]
+                    if now - before < 0.1 * (sc.upper_limit - sc.lower_bound));
+                if rens_due && slow && scaled_optimal(status) && !(run_graph_lns && sc.lns_quick_improved) {
+                    rens_due = false;
+                    self.o(op::SAVE_ROOT_LP_SOL);
+                    self.start(clk::ROOT_HEURISTICS_RENS);
+                    self.heur(w, heur::RENS_ROOT);
+                    self.stop(clk::ROOT_HEURISTICS_RENS);
+                    self.heur(w, heur::FLUSH);
+                    if self.check_limits_rs(0) {
+                        self.stop(clk::ROOT_SEPARATION);
+                        return self.clock_off_done();
+                    }
+                    status = self.evaluate_root_lp(w);
                     if status == lp_status::INFEASIBLE {
                         self.stop(clk::ROOT_SEPARATION);
                         return self.clock_off_done();
