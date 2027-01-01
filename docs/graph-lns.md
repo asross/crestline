@@ -91,6 +91,13 @@ at the root") and alternate with the tree search, where strong branching
 then starts with a smaller budget (10000 LP iterations rather than
 100000).
 
+**Root cuts.** They end once three rounds together close less than a tenth
+of what the bound still misses to the target gap, and the deep search
+starts. HiGHS's rule only asks whether the LP still changes. On the private
+suite (two threads, 1% gap), going from a gap of 2% to 1% takes half of the
+median solve, and better solutions close 85% of it, the bound 15%, while
+the main solver spent that time on 20 to 30 more rounds of cuts.
+
 ## A second core
 
 With `threads` other than 1 and graph LNS active, `mip_concurrent_helper`
@@ -114,6 +121,12 @@ non-deterministic:
   integer columns where they agree are fixed and the rest solved as a
   sub-MIP. On two threads it took 1.12 times the time on the solved models
   of the private suite.
+
+Dividing the work more strictly was no better (the 16 real models of the
+private suite, two seeds, time against the above): the main solver goes
+straight to its cuts and leaves the quick search to the helper, 1.04 [0.90,
+1.19]; the helper makes no cuts of its own, 1.04 [0.91, 1.20]; both, 1.19
+[1.07, 1.33].
 
 From three threads on there is a helper on each thread but the main
 solver's, at most the physical cores less one, each with its own seed
@@ -358,6 +371,12 @@ and hands each aggregation to the cut generator. Two limits:
   through them (30-130 average rows long) took 99% of a call's work and
   gave no cut (the cuts came from aggregations under 100 plus 16 average
   rows); with the limit a call there costs 1-3% as much.
+
+On typical models of the private suite the separator still takes a third of
+a root round, the LP half. It is worth that: without it solves take 1.24
+[1.07, 1.46] times as long. Taking cuts more similar to each other into the
+LP per round (at most 0.3, 0.5 or 0.8 instead of 0.1) made no clear
+difference: 0.96, 1.07, 1.03.
 
 ## Cheaper LP re-solves
 
