@@ -1,9 +1,9 @@
 # Temporary: looks for steps of the solver that exclude a known optimal
 # solution (hunt/tasks.txt), on a branch with the tracer
-name: hunt-valid
+name: hunt-all
 on:
   push:
-    branches: [trace-hunt-valid]
+    branches: [trace-hunt-all2]
 jobs:
   hunt:
     strategy:
@@ -11,7 +11,7 @@ jobs:
       matrix:
         k: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
       - run: cargo build --release --bin crest
