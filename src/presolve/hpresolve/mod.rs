@@ -38,7 +38,7 @@ mod enumeration;
 mod probing;
 
 use crate::mip::clique::{CliqueTable, CliqueVar};
-use crate::mip::domain::{rounded_size, term_is_zero, HIGHS_1_15, ROUNDING};
+use crate::mip::domain::{rounded_size, rounding_error, term_is_zero, HIGHS_1_15, ROUNDING};
 use crate::mip::implications::Implications;
 use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
@@ -1733,7 +1733,7 @@ impl Presolve<'_> {
         if HIGHS_1_15 || self.integrality[col] == CONTINUOUS {
             return 0.0;
         }
-        std_max(ROUNDING * size() / val.abs() - self.primal_feastol, 0.0)
+        std_max(rounding_error(size()) / val.abs() - self.primal_feastol, 0.0)
     }
 
     /// The size of a side of the row, for its rounding error
@@ -2021,7 +2021,8 @@ impl Presolve<'_> {
     }
 
     pub(crate) fn check_time_limit(&self) -> R {
-        if self.opt.time_limit < INF && self.host.timer_read() >= self.opt.time_limit {
+        // (a stopped solver's clock is at infinity)
+        if self.host.timer_read() >= self.opt.time_limit {
             return Err(Stop::Stopped);
         }
         Ok(())

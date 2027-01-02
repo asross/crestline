@@ -15,7 +15,7 @@ use super::tables::{ImplicsS, ObjFunc, PscostInit, PscostS, StabS};
 use super::worker::WorkerS;
 use super::{Own, Prof, P};
 use crate::lp_data::lp::Lp;
-use crate::lp_data::lp_handle::Timer;
+use crate::lp_data::lp_handle::{Interrupt, Timer};
 use crate::lp_data::lp_presolve::PostsolveStack;
 use crate::lp_data::lp_run::{Basis, Solution};
 use crate::lp_data::opts::Opts;
@@ -29,7 +29,7 @@ use crate::mip::primal::Heur;
 use crate::mip::redcost::RedcostFixing;
 use crate::presolve::symmetry::Symmetries;
 use crate::util::cdouble::CDouble;
-use std::sync::atomic::{AtomicBool, AtomicI32};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 use std::sync::Arc;
 
 pub const MODEL_STATUS_NOTSET: i32 = 0;
@@ -90,6 +90,11 @@ pub struct MipSolver {
     pub pscostinit: *const PscostInit,
     pub clqtableinit: *const CliqueTable,
     pub implicinit: *const ImplicsS,
+    /// told once clqtableinit and implicinit are copied: a sub-MIP beside
+    /// the search reads nothing else of the caller
+    pub tables_copied: Option<std::sync::mpsc::Sender<()>>,
+    /// 2 stops this solver and its LP solves (Interrupt), or null
+    pub stop: *const AtomicI32,
     pub mipdata: Option<Own<SolverData>>,
     /// this solver (its own address, for the views of its fields)
     this: *mut MipSolver,
@@ -149,6 +154,8 @@ impl MipSolver {
             pscostinit: std::ptr::null(),
             clqtableinit: std::ptr::null(),
             implicinit: std::ptr::null(),
+            tables_copied: None,
+            stop: std::ptr::null(),
             mipdata: None,
             this: std::ptr::null_mut(),
             termination_status: MODEL_STATUS_NOTSET,
@@ -280,6 +287,16 @@ impl MipSolver {
         }
         self.termination_status = MODEL_STATUS_NOTSET;
         self.terminator = parent.terminator;
+    }
+
+    /// What stops this solver's LP solves with it
+    pub fn lp_interrupt(&self) -> Option<Interrupt> {
+        (!self.stop.is_null()).then_some(Interrupt { flag: self.stop, simplex: true, ipm: true })
+    }
+
+    pub fn stopped(&self) -> bool {
+        // SAFETY: a flag that outlives the solve, or null
+        !self.stop.is_null() && unsafe { (*self.stop).load(Relaxed) } != 0
     }
 
     /// terminate()
@@ -483,6 +500,9 @@ pub struct SolverData {
     pub root: Option<Box<super::fns::RootCtx>>,
     pub restart: Option<Box<super::fns::RestartCtx>>,
     pub run: Option<Box<super::fns::RunCtx>>,
+    /// the heuristics' sub-MIPs beside the search, and how many may run
+    pub background: std::sync::Mutex<Vec<super::background::Run>>,
+    pub background_limit: usize,
 }
 
 // SAFETY: as MipSolver
@@ -524,6 +544,8 @@ impl SolverData {
             root: None,
             restart: None,
             run: None,
+            background: Default::default(),
+            background_limit: 0,
         });
         ms.mipdata = Some(Own::new(d));
         let d = ms.d();
@@ -622,6 +644,7 @@ impl Drop for SolverData {
     /// before the domains they registered with the pools, the domains
     /// before the pools)
     fn drop(&mut self) {
+        super::background::stop(&self.background);
         // SAFETY: the address of the scalars' helper
         unsafe { crate::mip::concurrent::highs_rs_concurrent_lns_stop(&mut self.sc.concurrent_lns) };
         self.run = None;

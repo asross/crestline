@@ -22,6 +22,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub mod background;
 pub mod dom;
 pub mod fns;
 pub mod lp;

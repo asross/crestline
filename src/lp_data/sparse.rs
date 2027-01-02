@@ -115,6 +115,29 @@ impl<I: Buf<i32>, F: Buf<f64>> Mat<I, F> {
         self.start.sl().get(n as usize).copied().unwrap_or(0)
     }
 
+    /// Whether the rows' largest entries are alike, and the columns': their
+    /// binary logarithms have a standard deviation of at most 1 (a factor of
+    /// 2). Scaling has little to even out then.
+    pub fn balanced(&self) -> bool {
+        let (major, minor) =
+            if self.is_colwise() { (self.num_col, self.num_row) } else { (self.num_row, self.num_col) };
+        let (start, index, value) = (self.start.sl(), self.index.sl(), self.value.sl());
+        let mut max = [vec![0.0f64; major as usize], vec![0.0f64; minor as usize]];
+        for i in 0..major as usize {
+            for k in start[i] as usize..start[i + 1] as usize {
+                let (v, j) = (value[k].abs(), index[k] as usize);
+                max[0][i] = max[0][i].max(v);
+                max[1][j] = max[1][j].max(v);
+            }
+        }
+        max.iter().all(|max| {
+            let logs = || max.iter().filter(|&&v| v > 0.0).map(|v| v.log2());
+            let n = logs().count().max(1) as f64;
+            let mean = logs().sum::<f64>() / n;
+            logs().map(|x| (x - mean).powi(2)).sum::<f64>() <= n
+        })
+    }
+
     /// HighsSparseMatrix::clear
     pub fn clear(&mut self) {
         self.num_col = 0;
@@ -1000,6 +1023,23 @@ mod tests {
             index: vec![0, 1, 0, 1],
             value: vec![1.0, 3.0, 2.0, 4.0],
         }
+    }
+
+    #[test]
+    fn balanced_looks_at_the_largest_entries() {
+        let mut m = colwise();
+        assert!(m.balanced());
+        // tiny entries beside larger ones do not count
+        m.value[2] = 1e-9;
+        assert!(m.balanced());
+        // rows of sizes 1 and 400
+        m.value = vec![1.0, 400.0, 1.0, 400.0];
+        assert!(!m.balanced());
+        // (and by rows: columns of sizes 1, 400 and 1)
+        m.format = matrix_format::ROWWISE;
+        (m.num_col, m.num_row) = (2, 3);
+        assert!(!m.balanced());
+        assert!(SparseMatrix::default().balanced());
     }
 
     #[test]

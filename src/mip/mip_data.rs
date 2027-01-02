@@ -105,6 +105,7 @@ pub mod vec {
     pub const AR_VALUE: i32 = 20;
     pub const MAX_ABS_ROW_COEF: i32 = 21;
     pub const ANALYTIC_CENTER: i32 = 22;
+    pub const ROW_ERROR: i32 = 23;
     /// bytes
     pub const ROW_INTEGRAL: i32 = 30;
 }
@@ -123,6 +124,8 @@ pub struct MipVecs {
     pub ar_index: StdVec<i32>,
     pub ar_value: StdVec<f64>,
     pub max_abs_row_coef: StdVec<f64>,
+    /// what the rounding of a model row's numbers can add to its activity
+    pub row_error: StdVec<f64>,
     pub row_integral: StdVec<u8>,
     pub uplocks: StdVec<i32>,
     pub downlocks: StdVec<i32>,
@@ -155,6 +158,7 @@ impl MipVecs {
             ar_index: e(),
             ar_value: e(),
             max_abs_row_coef: e(),
+            row_error: e(),
             row_integral: e(),
             uplocks: e(),
             downlocks: e(),
@@ -171,6 +175,7 @@ impl MipVecs {
             vec::ROOTLPSOL => &mut self.rootlpsol,
             vec::AR_VALUE => &mut self.ar_value,
             vec::MAX_ABS_ROW_COEF => &mut self.max_abs_row_coef,
+            vec::ROW_ERROR => &mut self.row_error,
             _ => &mut self.analytic_center,
         }
     }
@@ -209,6 +214,7 @@ impl Drop for MipVecs {
             drop(self.ar_index.take_vec());
             drop(self.ar_value.take_vec());
             drop(self.max_abs_row_coef.take_vec());
+            drop(self.row_error.take_vec());
             drop(self.row_integral.take_vec());
             drop(self.uplocks.take_vec());
             drop(self.downlocks.take_vec());

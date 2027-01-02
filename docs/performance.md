@@ -1787,6 +1787,85 @@ pass. It removes the loops on the scaled LPs but changes the root LP's
 path for the worse (47.6k -> 58.0k iterations, seeds 1-3 268-274G against
 239-264G) and is moot once the LPs are unscaled.
 
+### Only where rows and columns are balanced (2027-01-01)
+
+The size of the model was not the right test. MIPLIB's unit commitment
+models are as large as those of the private suite, and unscaled their LPs
+are much slower. What tells them apart is whether there is anything to even
+out. Take the largest entry of each row, and of each column, and the
+standard deviation of their binary logarithms: in the private suite it is
+0.6 to 0.8 on all 36 models, on uccase9 and uccase12, sing44, sing326 and
+irish-electricity 3 to 4.5. At most 1, a factor of 2, now counts as
+balanced (`SparseMatrix::balanced`), and only balanced models of at least
+10000 rows go unscaled.
+
+First LP of the MIP, one thread, scaled against unscaled, 55 MIPLIB models
+where it takes at least half a second: 1.11 over the 28 balanced ones, 0.79
+over the 27 others. The largest differences:
+
+| | spread | unscaled | scaled |
+|---|---|---|---|
+| uccase12 | 3.2 | 59.5 s | 1.4 s |
+| irish-electricity | 4.5 | 56.1 s | 13.2 s |
+| uccase9 | 3.2 | 7.8 s | 4.3 s |
+| sing44 | 3.4 | 5.9 s | 2.9 s |
+| neos-4532248-waihi | 4.7 | 3.1 s | 0.9 s |
+| triptim1 | 3.1 | 24.8 s | 33.2 s |
+| supportcase42 | 0 | 0.6 s | 8.6 s |
+
+After 120 s on one thread irish-electricity is 1.2% from the optimum, not
+45%. The 60 models of the MIPLIB benchmark set that change, 300 s, against
+the rule by size alone: four threads (arm64) 20 to 24 solved, time 0.918
+[0.841, 0.997]; one thread (x86-64) 22 to 22, 0.964 [0.898, 1.031] (runs
+53128137554 and 53128134777).
+
+### Starts close to the optimum that stall (2027-01-01)
+
+With its LPs scaled, triptim1 did not finish its root node in 300 s, where
+it was solved in 80 s before. The LP after the first cuts was the reason: it
+starts with 2 infeasibilities of 9.8e-4, just inside HiGHS's limits for a
+start that is nearly optimal (fewer than 1000, below 1e-3). Such a start gets
+no perturbed costs, and Devex rather than steepest edge weights, to save
+their computation. This LP is so degenerate that it has thousands of
+infeasibilities a few hundred iterations later, and its objective does not
+move in 250,000. Iterations of this re-solve, and the time for the model (one
+thread, M3 Pro):
+
+| | iterations | model |
+|---|---|---|
+| as HiGHS | no end | no end |
+| perturbed costs from the start, Devex | 50,000 | 104 s |
+| after 500 iterations: perturbed costs | 64,000 | 107 s |
+| after 100 iterations: perturbed costs and steepest edge weights | 19,000 | 80 s |
+
+(another build; the released one takes 58 s.) So now a nearly optimal start that
+goes on for 100 iterations gets what other starts have
+(`leave_near_optimal_start`). They are rare: none at all within 60 s on 18 of
+24 MIPLIB models, and on the others all but this one ended within 50
+iterations. The 36 models of the private suite keep their path.
+
+### Devex only where steepest edge is the dearest solve (2027-01-01)
+
+The first root LP of a model of at least 10000 rows switches from dual
+steepest edge (DSE) to Devex once its DSE FTRAN results are 70% dense. That
+was set on models where the other solves of an iteration are sparse, so that
+the switch saves most of its cost. On satellites2-60-fs they are dense too:
+Devex saves little, and the LP takes 221,000 iterations instead of 30,500.
+The densities when 70% is reached, and the time of the first LP with the
+switch over that without (one thread):
+
+| | pivot row, pivot column | 70% over the larger | time |
+|---|---|---|---|
+| eleven models of the private suite | 0.07-0.14, 0.01-0.11 | 5-10 | 0.33-1.10 |
+| four others | 0.07-0.09, 0.22-0.36 | 2-3.2 | 1.03-1.14 |
+| satellites2-40, triptim1, satellites2-60-fs | 0.11-0.35, 0.25-0.36 | 1.9-2.2 | 1.1, 1.1, 9 |
+
+So the DSE result must now also be 4 times as dense as both. Time of the
+first LP against the rule by density alone, where it changes: four models of
+the private suite 0.92-0.97, the others keep their path; on MIPLIB 2017 (84
+models of at least 10000 rows, 22 where the switch fires) 0.85, among them
+satellites2-60-fs 0.13, neos-3402294-bobin and highschool1-aigio 0.5-0.6.
+
 ## Memory: the propagation scratch (2026-11-06)
 
 crest was killed (rc -9, out of memory) on rail507 and
@@ -2060,6 +2139,107 @@ shared during a round; a round of up to a quarter, half or all of the tree's
 nodes instead of an eighth (1.000, 0.986, 0.999). Shared pools that age by
 the nodes of a round, not by rounds: up to twice the nodes per second on
 tiny models, larger trees on others.
+
+## Heuristics' sub-MIPs beside the search (2027-01-01)
+
+In the parallel search a worker may run RENS or RINS at its first node of a
+round. Their sub-MIP can take seconds, in which the round cannot end: the
+other workers go on with further nodes for a while, then they wait. At the
+root everything waits, for the reduced cost heuristic's sub-MIP and then for
+RENS's: 10% of the time on average at four threads.
+
+Now such a sub-MIP gets a thread of its own, with copies of the LP and the
+pseudocosts, and the worker goes on with the tree. At most a quarter of the
+threads (but one) do this at a time, and the search uses the others. The
+result is taken before the next round. At the root the sub-MIP of the
+reduced cost heuristic runs beside RENS. At the end of the solve and at a
+restart the sub-MIPs still running are stopped, also in their presolve and
+their LPs (`src/mip/host/background.rs`).
+
+300 s on four threads (arm64), against the search without it:
+
+| | solved | time |
+|---|---|---|
+| the 240 models of the MIPLIB 2017 benchmark (run 53104244349) | 115 to 119 | 0.982 [0.963, 1.001] |
+| 186 models of the collection that no change was tuned on (run 53111855184) | 127 to 130 | 0.987 [0.967, 1.008] |
+
+(On the benchmark models the other side also ran heuristics while the search
+was still ramping up, which made no difference of its own: 0.998.)
+
+## The search for the best MIR cut in lanes (2027-01-01)
+
+For every row, `cmir_cut_generation_heuristic` computes the efficacy of the
+MIR cut for each scale, and then with each integer variable complemented, one
+variable after the other, where each sum waits for the one before. Few of the
+cuts are better than the best so far: in most models less than one call in
+ten finds one.
+
+So `better_cmir_efficacy` first takes the sums four variables at a time, in
+arrays of four doubles that the compiler turns into NEON or AVX2 code. They
+add in another order, so they only reject, with a margin for the rounding
+errors. What they do not reject is computed as before. Variables that add
+nothing (an LP value of zero and a positive coefficient) are left out, and
+rows that have no scale to try end early.
+
+Every cut stays the same bit for bit: checked on the recorded separation
+rounds of 61 models, in the default and the exact build, on arm64, x86-64-v3
+and generic x86-64, and by the logs of 25 models. A unit test compares the
+two ways on random rows.
+
+| one thread, M1 | share of the time before | after | instructions of the solve |
+|---|---|---|---|
+| pk1 | 15.5% | 4.4% | 0.956 |
+| mas76 | 15.4% | 5.0% | 0.958 |
+| pg | 12.7% | 4.0% | 0.962 |
+| mas74 | 11.1% | 4.1% | 0.972 |
+| h80x6320d | 4.1% | 2.2% | 0.972 |
+| roll3000 | 7.3% | 2.6% | 0.983 |
+| gen-ip002 | 4.9% | 2.3% | 0.990 |
+| timtab1 | 5.8% | 3.9% | 0.993 |
+| markshare_4_0 | 4.8% | 1.6% | 0.995 |
+| gen-ip054 | 3.3% | 1.6% | 0.996 |
+| binkar10_1 | 1.2% | 0.8% | 0.998 |
+| net12 | 0.9% | 0.6% | 0.998 |
+
+On the recorded rounds the separators take 0.97 of the instructions, and 0.95
+with x86-64-v3 code (under Rosetta 2, so indicative only).
+
+Not kept: a bound that needs no loop (a coefficient of the cut is at most the
+row's, times the scale) ahead of the lanes. It rejects up to 96% of the scales
+on models with continuous variables, but it saves 6% of the separators'
+instructions on two models only, and costs 0.4% in the mean.
+
+## Integer variables with large ranges (2027-01-01)
+
+Two places took time quadratic in the ranges, as in HiGHS. Both now give the
+same results in near linear time.
+
+- **Conflict analysis** goes through the branchings from the last one back, and
+  looked for changes to resolve at each. The root reduced cost heuristic makes
+  up to 130,000 branchings on such models, and after an infeasibility it drops
+  them one at a time, each with an analysis. On `neos-3373491-avoca` one such
+  pass took over 100 s; it takes 0.3 s now that the analysis jumps to the next
+  branching with a change.
+- **The root's reduced cost bounds** (`redcost.rs`): a column keeps a list of
+  "if the cutoff drops below k, the upper bound is b", without dominated
+  entries. So the entries get tighter as k falls, and a new one needs to be
+  compared with its neighbours only. All of them were looked at: 88% of the time
+  in a sub-MIP's root on `neos-3373491-avoca`.
+
+One thread, M1, `mip_max_nodes = 300`, 22 models of MIPLIB's benchmark set with
+general integers that got that far in 40 s, all on the same path: 0.963 of the
+instructions.
+
+| | of the instructions |
+|---|---|
+| neos-2657525-crna | 0.806 |
+| neos-3046615-murg | 0.817 |
+| neos-4738912-atrato | 0.832 |
+| neos-3024952-loue | 0.866 |
+| traininstance6 | 0.962 |
+| gen-ip002 | 0.973 |
+| traininstance2 | 0.993 |
+| 15 others | 0.998-1.000 |
 
 ## RENS between the root cuts (2027-01-01)
 

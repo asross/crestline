@@ -1,9 +1,10 @@
 //! HighsCutGeneration (highs/mip/HighsCutGeneration.cpp): cuts from single
 //! row relaxations by lifted cover inequalities and the complemented MIR
 //! heuristic, and their postprocessing. Step for step as the C++,
-//! including where clang fuses `a + b * c`.
+//! including where clang fuses `a + b * c`; only the search for the best MIR
+//! cut first rejects in lanes, with the same result.
 
-use crate::mip::domain::{product, HIGHS_1_15};
+use crate::mip::domain::{at_least, at_most, coef, product, range, side, HIGHS_1_15};
 use crate::util::fma::ClangFma;
 use super::integers::{frexp, integral_scale, is_integral, ldexp, nearest_integer};
 use super::round::{MinCpp, SepaRound, K_HIGHS_INF};
@@ -11,8 +12,28 @@ use super::sort::{partial_sort, partition, pdqsort, pdqsort_branchless, upper_bo
 use crate::util::cdouble::CDouble;
 use crate::util::hash::pair_hash;
 use crate::util::random::HighsRandom;
+use std::array::from_fn;
 
 const K_HIGHS_TINY: f64 = 1e-14;
+/// The range of the right-hand side's fraction in a MIR cut
+const F0MIN: f64 = 0.005;
+const F0MAX: f64 = 0.995;
+
+/// Variables that the MIR search evaluates side by side
+const LANES: usize = 4;
+type Lanes = [f64; LANES];
+
+/// Integral variables of the MIR search, in lanes (the last ones may be
+/// zeros)
+#[derive(Clone, Copy, Default)]
+struct Block {
+    val: Lanes,
+    solval: Lanes,
+    /// 1 if the variable counts for the norm, 0 if not (see
+    /// update_violation_and_norm): val says which, since the coefficient in
+    /// the cut has its sign or is zero
+    counts: Lanes,
+}
 
 /// What cut generation needs from the MIP solver.
 pub trait CutEnv {
@@ -100,9 +121,12 @@ pub struct CutGeneration {
     rowlen: usize,
     initial_scale: f64,
 
+    /// the integral variables that a MIR cut's efficacy depends on
     integerinds: Vec<usize>,
-    /// (vals, solval, upper) of integerinds, packed for cmir_efficacy
-    intdata: Vec<[f64; 3]>,
+    blocks: Vec<Block>,
+    /// at least their sums of |solval| and |val * solval|, to bound rounding
+    /// errors
+    abs_sums: [f64; 2],
     deltas: Vec<f64>,
 
     tmp_vals: Vec<f64>,
@@ -140,7 +164,8 @@ impl Default for CutGeneration {
             rowlen: 0,
             initial_scale: 0.0,
             integerinds: Vec::new(),
-            intdata: Vec::new(),
+            blocks: Vec::new(),
+            abs_sums: [0.0; 2],
             deltas: Vec::new(),
             tmp_vals: Vec::new(),
             tmp_inds: Vec::new(),
@@ -376,7 +401,7 @@ impl CutGeneration {
                 break;
             }
             sum += vals[cover[i]];
-            self.s[i] = sum.to_f64();
+            self.s[i] = side(sum);
         }
         if p == 0 {
             return false;
@@ -385,13 +410,13 @@ impl CutGeneration {
         let phi = |a: f64| -> f64 {
             for i in 0..p {
                 if a <= (s[i] - lambda).to_f64() {
-                    return (i as f64 * lambda).to_f64();
+                    return coef(i as f64 * lambda);
                 }
                 if a <= s[i] {
-                    return ((i + 1) as f64 * lambda + (CDouble::from(a) - s[i])).to_f64();
+                    return coef((i + 1) as f64 * lambda + (CDouble::from(a) - s[i]));
                 }
             }
-            (p as f64 * lambda + (CDouble::from(a) - s[p - 1])).to_f64()
+            coef(p as f64 * lambda + (CDouble::from(a) - s[p - 1]))
         };
         self.rhs = -lambda;
         self.integral_coefficients = false;
@@ -406,7 +431,7 @@ impl CutGeneration {
                 continue;
             }
             if self.coverflag[i] != 0 {
-                vals[i] = vals[i].min_cpp(lambda.to_f64());
+                vals[i] = vals[i].min_cpp(side(lambda));
                 self.rhs += vals[i];
             } else {
                 vals[i] = phi(vals[i]);
@@ -534,15 +559,15 @@ impl CutGeneration {
         let phi_l = |a: f64| -> f64 {
             let mut k = ((a / al.to_f64()) as i64).min(-1);
             while k >= kmin as i64 {
-                if a >= (k as f64 * al + r).to_f64() {
-                    return (a - (k + 1) as f64 * r).to_f64();
+                if at_most(k as f64 * al + r, a) {
+                    return coef(a - (k + 1) as f64 * r);
                 }
-                if a >= (k as f64 * al).to_f64() {
-                    return (k as f64 * (al - r)).to_f64();
+                if at_most(k as f64 * al, a) {
+                    return coef(k as f64 * (al - r));
                 }
                 k -= 1;
             }
-            (kmin as f64 * (al - r)).to_f64()
+            coef(kmin as f64 * (al - r))
         };
 
         let kmax = (upperl - eta + 0.5).floor() as i64;
@@ -555,18 +580,19 @@ impl CutGeneration {
                     let mih = m[i] + h as f64 * a[i];
                     let uih = u[i] + h as f64;
                     let mihplusdeltai = mih + a[i] - cplusthreshold;
-                    if z <= mihplusdeltai.to_f64() {
-                        return (uih * ulminusetaplusone * (al - r)).to_f64();
+                    if at_least(mihplusdeltai, z) {
+                        return coef(uih * ulminusetaplusone * (al - r));
                     }
                     let mut k = (((z - mihplusdeltai) / al).to_f64() as i64) - 1;
                     while k <= kmax {
-                        if z <= (mihplusdeltai + k as f64 * al + r).to_f64() {
-                            return ((uih * ulminusetaplusone + k as f64) * (al - r)).to_f64();
+                        if at_least(mihplusdeltai + k as f64 * al + r, z) {
+                            return coef((uih * ulminusetaplusone + k as f64) * (al - r));
                         }
-                        if z <= (mihplusdeltai + (k + 1) as f64 * al).to_f64() {
-                            return ((uih * ulminusetaplusone) * (al - r) + z - mih - a[i] + cplusthreshold
-                                - (k + 1) as f64 * r)
-                                .to_f64();
+                        if at_least(mihplusdeltai + (k + 1) as f64 * al, z) {
+                            return coef(
+                                (uih * ulminusetaplusone) * (al - r) + z - mih - a[i] + cplusthreshold
+                                    - (k + 1) as f64 * r,
+                            );
                         }
                         k += 1;
                     }
@@ -574,12 +600,11 @@ impl CutGeneration {
             }
             let mut p = (((z - m[cplussize]) / al).to_f64() as i64) - 1;
             loop {
-                if z <= (m[cplussize] + p as f64 * al + r).to_f64() {
-                    return ((u[cplussize] * ulminusetaplusone + p as f64) * (al - r)).to_f64();
+                if at_least(m[cplussize] + p as f64 * al + r, z) {
+                    return coef((u[cplussize] * ulminusetaplusone + p as f64) * (al - r));
                 }
-                if z <= (m[cplussize] + (p + 1) as f64 * al).to_f64() {
-                    return ((u[cplussize] * ulminusetaplusone) * (al - r) + z - m[cplussize] - (p + 1) as f64 * r)
-                        .to_f64();
+                if at_least(m[cplussize] + (p + 1) as f64 * al, z) {
+                    return coef((u[cplussize] * ulminusetaplusone) * (al - r) + z - m[cplussize] - (p + 1) as f64 * r);
                 }
                 p += 1;
             }
@@ -627,13 +652,35 @@ impl CutGeneration {
         *norm = aj.mul_add_c(aj, *norm);
     }
 
-    /// The efficacy of the MIR cut for delta (NaN-free inputs); None if
-    /// f0 or the scale are out of range
-    #[inline]
-    fn cmir_efficacy(&self, delta: f64, contcontribution: f64, contsqrnorm: f64) -> Option<f64> {
+    /// Puts the k-th variable of integerinds into its block
+    fn pack_integer(&mut self, k: usize) {
+        let i = self.integerinds[k];
+        let (val, solval) = (self.vals[i], self.solval[i]);
+        let at_bound = if val > 0.0 { solval <= self.feastol } else { solval >= self.upper[i] - self.feastol };
+        let (b, l) = (&mut self.blocks[k / LANES], k % LANES);
+        b.val[l] = val;
+        b.solval[l] = solval;
+        b.counts[l] = if at_bound { 0.0 } else { 1.0 };
+        self.abs_sums[0] += solval.abs();
+        self.abs_sums[1] += (val * solval).abs();
+    }
+
+    /// The blocks of integerinds
+    fn pack_integers(&mut self) {
+        self.blocks.clear();
+        self.blocks.resize(self.integerinds.len().div_ceil(LANES), Block::default());
+        self.abs_sums = [0.0; 2];
+        for k in 0..self.integerinds.len() {
+            self.pack_integer(k);
+        }
+    }
+
+    /// The efficacy of the MIR cut for delta (NaN-free inputs) if it is above
+    /// `best`; None as well if f0 or the scale are out of range
+    fn better_cmir_efficacy(&self, delta: f64, contcontribution: f64, contsqrnorm: f64, best: f64) -> Option<f64> {
         const MAX_CMIR_SCALE: f64 = 1e6;
-        const F0MIN: f64 = 0.005;
-        const F0MAX: f64 = 0.995;
+        // adding 1.5 * 2^52 rounds to an integer
+        const ROUND: f64 = 6755399441055744.0;
         let scale = 1.0 / delta;
         let scalrhs = self.rhs.to_f64() * scale;
         let downrhs = fast_floor(scalrhs);
@@ -648,28 +695,48 @@ impl CutGeneration {
         let contscale = scale * oneoveroneminusf0;
         let mut sqrnorm = contscale * contscale * contsqrnorm;
         let mut viol = contscale.mul_add_c(contcontribution, -downrhs);
-        let feastol = self.feastol;
-        for &[v, s, u] in &self.intdata {
-            let scalaj = v * scale;
-            let downaj = fast_floor(scalaj + K_HIGHS_TINY);
-            let fj = scalaj - downaj;
-            let aj = downaj + 0.0f64.max_cpp((fj - f0) * oneoveroneminusf0);
-            // updateViolationAndNorm
-            viol = aj.mul_add_c(s, viol);
-            if aj > 0.0 && s <= feastol {
-                continue;
-            }
-            if aj < 0.0 && s >= u - feastol {
-                continue;
-            }
-            sqrnorm = aj.mul_add_c(aj, sqrnorm);
+
+        // Few cuts are better. The sums below show that for nearly all the
+        // others, with a margin for the rounding errors: they add in another
+        // order, and their floor can be one off at an integer, where the
+        // coefficient is the same either way
+        let (mut lane_viol, mut lane_sqrnorm) = ([0.0; LANES], [0.0; LANES]);
+        for b in &self.blocks {
+            let scalaj: Lanes = from_fn(|l| b.val[l] * scale);
+            let downaj: Lanes = from_fn(|l| scalaj[l] - (0.5 - K_HIGHS_TINY) + ROUND - ROUND);
+            let aj: Lanes =
+                from_fn(|l| downaj[l] + 0.0f64.max_cpp((scalaj[l] - downaj[l] - f0) * oneoveroneminusf0));
+            lane_viol = from_fn(|l| aj[l].mul_add_c(b.solval[l], lane_viol[l]));
+            lane_sqrnorm = from_fn(|l| (aj[l] * b.counts[l]).mul_add_c(aj[l], lane_sqrnorm[l]));
         }
-        Some(viol / sqrnorm.sqrt())
+        let [abs_sol, abs_act] = self.abs_sums;
+        let margin = (1e-11 + 1e-15 * self.integerinds.len() as f64)
+            * (downrhs.abs() + viol.abs() + scale * abs_act + abs_sol);
+        let max_viol = viol + lane_viol.iter().sum::<f64>() + margin;
+        let min_sqrnorm = (sqrnorm + lane_sqrnorm.iter().sum::<f64>()) * (1.0 - 1e-9);
+        // (a conflict's lifted cut is kept with a negative efficacy too)
+        if best >= 0.0 && (max_viol <= 0.0 || max_viol * max_viol <= best * best * min_sqrnorm) {
+            return None;
+        }
+
+        for b in &self.blocks {
+            for l in 0..LANES {
+                let scalaj = b.val[l] * scale;
+                let downaj = fast_floor(scalaj + K_HIGHS_TINY);
+                let fj = scalaj - downaj;
+                let aj = downaj + 0.0f64.max_cpp((fj - f0) * oneoveroneminusf0);
+                // updateViolationAndNorm
+                viol = aj.mul_add_c(b.solval[l], viol);
+                if b.counts[l] != 0.0 {
+                    sqrnorm = aj.mul_add_c(aj, sqrnorm);
+                }
+            }
+        }
+        let efficacy = viol / sqrnorm.sqrt();
+        (efficacy > best).then_some(efficacy)
     }
 
     fn cmir_cut_generation_heuristic(&mut self, min_efficacy: f64, only_initial_cmir_scale: bool) -> bool {
-        const F0MIN: f64 = 0.005;
-        const F0MAX: f64 = 0.995;
         let feastol = self.feastol;
         self.integral_support = false;
         self.integral_coefficients = false;
@@ -684,9 +751,13 @@ impl CutGeneration {
 
         for i in 0..self.rowlen {
             if self.isintegral[i] != 0 {
-                self.integerinds.push(i);
                 if self.upper[i] < 2.0 * self.solval[i] {
                     self.flip_complementation(i);
+                }
+                // (a variable at zero whose coefficient in the cut is not
+                // negative adds nothing to the violation or the norm)
+                if self.solval[i] != 0.0 || self.vals[i] < 0.0 {
+                    self.integerinds.push(i);
                 }
                 if only_initial_cmir_scale {
                     continue;
@@ -730,21 +801,23 @@ impl CutGeneration {
                 curdelta = self.deltas[i];
             }
         }
-        self.deltas.retain(|&d| d != 0.0);
+        // (many rows have no scale with f0 in range)
+        let rhs = self.rhs.to_f64();
+        self.deltas.retain(|&d| {
+            let scalrhs = rhs * (1.0 / d);
+            d != 0.0 && (F0MIN..=F0MAX).contains(&(scalrhs - fast_floor(scalrhs)))
+        });
+        if self.deltas.is_empty() {
+            return false;
+        }
         let mut bestdelta = -1.0;
         let mut bestefficacy = min_efficacy;
 
-        self.intdata.clear();
-        for &j in &self.integerinds {
-            self.intdata.push([self.vals[j], self.solval[j], self.upper[j]]);
-        }
-        for di in 0..self.deltas.len() {
-            let delta = self.deltas[di];
-            if let Some(efficacy) = self.cmir_efficacy(delta, contcontribution, contsqrnorm) {
-                if efficacy > bestefficacy {
-                    bestdelta = delta;
-                    bestefficacy = efficacy;
-                }
+        self.pack_integers();
+        for &delta in &self.deltas {
+            if let Some(efficacy) = self.better_cmir_efficacy(delta, contcontribution, contsqrnorm, bestefficacy) {
+                bestdelta = delta;
+                bestefficacy = efficacy;
             }
         }
         if bestdelta == -1.0 {
@@ -754,11 +827,9 @@ impl CutGeneration {
         let mut k = 1;
         while !only_initial_cmir_scale && k <= 3 {
             let delta = bestdelta * (1 << k) as f64;
-            if let Some(efficacy) = self.cmir_efficacy(delta, contcontribution, contsqrnorm) {
-                if efficacy > bestefficacy {
-                    bestdelta = delta;
-                    bestefficacy = efficacy;
-                }
+            if let Some(efficacy) = self.better_cmir_efficacy(delta, contcontribution, contsqrnorm, bestefficacy) {
+                bestdelta = delta;
+                bestefficacy = efficacy;
             }
             k += 1;
         }
@@ -772,21 +843,13 @@ impl CutGeneration {
                 continue;
             }
             self.flip_complementation(k);
-            self.intdata[kk] = [self.vals[k], self.solval[k], self.upper[k]];
-            let keep = match self.cmir_efficacy(bestdelta, contcontribution, contsqrnorm) {
-                None => false,
-                Some(efficacy) => {
-                    if efficacy > bestefficacy {
-                        bestefficacy = efficacy;
-                        true
-                    } else {
-                        false
-                    }
+            self.pack_integer(kk);
+            match self.better_cmir_efficacy(bestdelta, contcontribution, contsqrnorm, bestefficacy) {
+                Some(efficacy) => bestefficacy = efficacy,
+                None => {
+                    self.flip_complementation(k);
+                    self.pack_integer(kk);
                 }
-            };
-            if !keep {
-                self.flip_complementation(k);
-                self.intdata[kk] = [self.vals[k], self.solval[k], self.upper[k]];
             }
         }
 
@@ -795,7 +858,7 @@ impl CutGeneration {
         let downrhs = scalrhs.to_f64().floor();
         let f0 = scalrhs - downrhs;
         let oneoveroneminusf0 = 1.0 / (1.0 - f0);
-        self.rhs = CDouble::from(downrhs * bestdelta);
+        self.rhs = product(downrhs, bestdelta);
         self.integral_support = true;
         self.integral_coefficients = false;
         for j in 0..self.rowlen {
@@ -806,18 +869,21 @@ impl CutGeneration {
                 if self.vals[j] > 0.0 {
                     self.vals[j] = 0.0;
                 } else {
-                    self.vals[j] = (self.vals[j] * oneoveroneminusf0).to_f64();
+                    self.vals[j] = coef(self.vals[j] * oneoveroneminusf0);
                     self.integral_support = false;
                 }
             } else {
                 let scalaj = scale * self.vals[j];
-                let downaj = (scalaj + K_HIGHS_TINY).to_f64().floor();
+                // (HiGHS takes what is 1e-14 below an integer for it, which
+                // strengthens the cut by 1e-14 times the column's value; the
+                // exact coefficient is as good)
+                let downaj = if HIGHS_1_15 { (scalaj + K_HIGHS_TINY).to_f64().floor() } else { scalaj.floor().to_f64() };
                 let fj = scalaj - downaj;
                 let mut aj = CDouble::from(downaj);
                 if fj > f0 {
                     aj += (fj - f0) * oneoveroneminusf0;
                 }
-                self.vals[j] = (aj * bestdelta).to_f64();
+                self.vals[j] = coef(aj * bestdelta);
             }
         }
         true
@@ -1162,17 +1228,20 @@ impl CutGeneration {
                 if ub == K_HIGHS_INF {
                     return;
                 }
-                maxactivity += ub * v;
+                maxactivity += product(ub, v);
             } else {
                 let lb = env.glb(c);
                 if lb == -K_HIGHS_INF {
                     return;
                 }
-                maxactivity += lb * v;
+                maxactivity += product(lb, v);
             }
         }
-        let maxabscoef = maxactivity - *rhs;
+        let mut maxabscoef = maxactivity - *rhs;
         if maxabscoef > self.feastol {
+            if !HIGHS_1_15 {
+                maxabscoef = side(maxabscoef).into();
+            }
             let mut upper = CDouble::from(*rhs);
             let mut tightened = 0;
             for (i, &c) in inds.iter().enumerate() {
@@ -1193,7 +1262,7 @@ impl CutGeneration {
                 }
             }
             if tightened != 0 {
-                *rhs = upper.to_f64();
+                *rhs = side(upper);
             }
         }
     }
@@ -1201,7 +1270,7 @@ impl CutGeneration {
     /// The violation check, coefficient tightening and addCut that end
     /// generateCut and finalizeAndAddCut
     fn violated_add<E: CutEnv>(&mut self, env: &mut E, inds_: &mut Vec<i32>, vals_: &mut Vec<f64>, rhs_: &mut f64) -> bool {
-        *rhs_ = self.rhs.to_f64();
+        *rhs_ = side(self.rhs);
         vals_.truncate(self.rowlen);
         inds_.truncate(self.rowlen);
         let mut violation = CDouble::from(-*rhs_);
@@ -1277,7 +1346,7 @@ impl CutGeneration {
         }
         self.remove_complementation();
         self.remove_zeros();
-        *rhs_ = self.rhs.to_f64();
+        *rhs_ = side(self.rhs);
         self.vals.truncate(self.rowlen);
         self.inds.truncate(self.rowlen);
         if !round.untransform(&mut self.vals, &mut self.inds, rhs_, false) {
@@ -1346,7 +1415,7 @@ impl CutGeneration {
         }
         proofvals.truncate(self.rowlen);
         proofinds.truncate(self.rowlen);
-        *proofrhs = self.rhs.to_f64();
+        *proofrhs = side(self.rhs);
         let cutintegral = self.integral_support && self.integral_coefficients;
         self.tighten_coefficients(env, proofinds, proofvals, proofrhs);
         env.add_cut(proofinds, proofvals, *proofrhs, cutintegral, true) != -1
@@ -1364,7 +1433,7 @@ impl CutGeneration {
             let col = self.inds[i] as usize;
             let (glb, gub) = (env.glb(col), env.gub(col));
             let (llb, lub) = local_bounds(col);
-            self.upper[i] = gub - glb;
+            self.upper[i] = range(glb, gub);
             self.solval[i] = if self.vals[i] < 0.0 { gub.min_cpp(lub) } else { glb.max_cpp(llb) };
             if self.vals[i] < 0.0 && gub != K_HIGHS_INF {
                 self.rhs -= product(gub, self.vals[i]);
@@ -1412,5 +1481,143 @@ impl CutGeneration {
             }
         }
         self.postprocess_cut(env)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The efficacy of the MIR cut, summed over all variables one by one
+    fn efficacy(g: &CutGeneration, delta: f64, cont: f64, contsqr: f64) -> Option<f64> {
+        let scale = 1.0 / delta;
+        let scalrhs = g.rhs.to_f64() * scale;
+        let f0 = scalrhs - scalrhs.floor();
+        if !(F0MIN..=F0MAX).contains(&f0) {
+            return None;
+        }
+        let one = 1.0 / (1.0 - f0);
+        let mut viol = (scale * one).mul_add_c(cont, -scalrhs.floor());
+        let mut sqrnorm = scale * one * (scale * one) * contsqr;
+        for i in 0..g.vals.len() {
+            let scalaj = g.vals[i] * scale;
+            let downaj = (scalaj + K_HIGHS_TINY).floor();
+            let aj = downaj + 0.0f64.max_cpp((scalaj - downaj - f0) * one);
+            g.update_violation_and_norm(i, aj, &mut viol, &mut sqrnorm);
+        }
+        Some(viol / sqrnorm.sqrt())
+    }
+
+    /// The sums in lanes never reject a cut that is better by the last bit
+    #[test]
+    fn mir_lanes_reject_only_worse_cuts() {
+        let mut g = CutGeneration::new(0, 1e-6, 1e-9);
+        let mut r = HighsRandom::new(3);
+        let mut better = 0;
+        for round in 0..5000 {
+            (g.vals, g.solval, g.upper) = Default::default();
+            for _ in 0..1 + r.integer_below(11) {
+                // multiples of 1/16 as well: their scaled values are integers
+                let val = if r.integer_below(2) == 0 { r.real(-1.0, 1.0) } else { (r.integer_below(33) - 16) as f64 / 16.0 };
+                let upper = [1.0, 1.0, 7.0][r.integer_below(3) as usize];
+                let solval = [0.0, upper, r.real(0.0, upper)][r.integer_below(3) as usize];
+                if val != 0.0 {
+                    g.vals.push(val);
+                    g.upper.push(upper);
+                    g.solval.push(solval);
+                }
+            }
+            let activity: f64 = g.vals.iter().zip(&g.solval).map(|(v, s)| v * s).sum();
+            g.rhs = (activity - 0.3 * r.real(0.0, 1.0)).into();
+            g.integerinds = (0..g.vals.len()).filter(|&i| g.solval[i] != 0.0 || g.vals[i] < 0.0).collect();
+            g.pack_integers();
+            let (cont, contsqr) = if round % 2 == 0 { (-r.real(0.0, 0.5), 0.1) } else { (0.0, 0.0) };
+            for i in 0..g.vals.len() {
+                let delta = g.vals[i].abs();
+                let want = efficacy(&g, delta, cont, contsqr);
+                let e = want.unwrap_or(0.0);
+                for best in [-1.0, 0.0, 1e-5, e - e.abs() * 1e-15, e, e + e.abs() * 1e-15] {
+                    let want = want.filter(|&e| e > best);
+                    assert_eq!(g.better_cmir_efficacy(delta, cont, contsqr, best).map(f64::to_bits), want.map(f64::to_bits));
+                    better += want.is_some() as i32;
+                }
+            }
+        }
+        assert!(better > 1000);
+    }
+
+    /// A cut keeps every integer point of its row, to the last digit: its
+    /// own rounding errors would grow in the cuts built from it
+    #[cfg(not(feature = "highs_dual_proofs"))]
+    #[test]
+    fn cuts_keep_every_point_of_their_row() {
+        const UPPER: [f64; 4] = [40.0, 3.0, 1.0, 1.0];
+        #[derive(Default)]
+        struct Columns(Vec<(Vec<i32>, Vec<f64>, f64)>);
+        impl CutEnv for Columns {
+            fn is_integral(&self, _: usize) -> bool {
+                true
+            }
+            fn glb(&self, _: usize) -> f64 {
+                0.0
+            }
+            fn gub(&self, col: usize) -> f64 {
+                UPPER[col]
+            }
+            fn sol(&self, _: usize) -> f64 {
+                0.0
+            }
+            fn num_lp_cols(&self) -> usize {
+                4
+            }
+            fn add_cut(&mut self, inds: &mut [i32], vals: &mut [f64], rhs: f64, _: bool, _: bool) -> i32 {
+                self.0.push((inds.to_vec(), vals.to_vec(), rhs));
+                0
+            }
+            fn num_nodes_down(&self, _: i32) -> i64 {
+                0
+            }
+            fn num_nodes_up(&self, _: i32) -> i64 {
+                0
+            }
+        }
+        let excess = |inds: &[i32], vals: &[f64], rhs: f64, x: &[f64; 4]| {
+            let mut sum = CDouble::from(-rhs);
+            for (&j, &v) in inds.iter().zip(vals) {
+                sum += CDouble::product(v, x[j as usize]);
+            }
+            sum.to_f64()
+        };
+        let points: Vec<[f64; 4]> = (0..41 * 4 * 4).map(|i| [i % 41, i / 41 % 4, i / 164 % 2, i / 328].map(f64::from)).collect();
+        let mut r = HighsRandom::new(7);
+        let mut g = CutGeneration::new(0, 1e-6, 1e-9);
+        let mut cuts = 0;
+        for round in 0..4000 {
+            let all = [0, 1, 2, 3];
+            // (half of the rows have multiples of one number, which meet the
+            // breakpoints of the lifting functions up to rounding)
+            let unit = r.real(0.1, 1.0);
+            let multiples = round % 2 == 0;
+            let row: Vec<f64> = (0..4)
+                .map(|_| {
+                    let scale = 10f64.powi(r.integer_below(3));
+                    if multiples { f64::from(r.integer_below(41) - 20) * unit } else { r.real(-1.0, 1.0) * scale }
+                })
+                .collect();
+            let fractional = [r.real(0.0, 40.0), r.real(0.0, 3.0), r.real(0.0, 1.0), r.real(0.0, 1.0)];
+            let side = row.iter().zip(&fractional).map(|(v, x)| v * x).sum();
+            // the bounds that the row cannot satisfy, as in a node
+            let fixed = [0, 1, 2, 3].map(|j| if row[j] < 0.0 { fractional[j].floor() } else { fractional[j].ceil() });
+            let mut env = Columns::default();
+            g.generate_conflict(&mut env, |j| (fixed[j], fixed[j]), &mut all.to_vec(), &mut row.clone(), &mut { side });
+            for (inds, vals, rhs) in env.0 {
+                cuts += 1;
+                for x in points.iter().filter(|x| excess(&all, &row, side, x) <= 0.0) {
+                    let e = excess(&inds, &vals, rhs, x);
+                    assert!(e <= 1e-26, "{row:?} <= {side:?} gives {vals:?} <= {rhs:?}, by {e:e} too strong at {x:?}");
+                }
+            }
+        }
+        assert!(cuts > 300, "{cuts} cuts");
     }
 }

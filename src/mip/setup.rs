@@ -480,6 +480,7 @@ impl MipData {
             })
             .collect();
         glue::set_vec(self, vec::MAX_ABS_ROW_COEF, &max_abs_row_coef);
+        glue::set_vec(self, vec::ROW_ERROR, &vec![0.0; self.num_row as usize]);
         self.o(op::RESET_DOMAIN);
     }
 
@@ -624,6 +625,7 @@ impl MipData {
             let (col_lower, col_upper) = (self.col_lower(), self.col_upper());
             let mut rowintegral = vec![0u8; num_row];
             let mut max_abs_row_coef = vec![0.0f64; num_row];
+            let mut row_error = vec![0.0f64; num_row];
             // SAFETY: the presolved model's row sides (model_ is
             // presolvedModel), changed in place as by the C++; no slice of
             // them is live
@@ -642,6 +644,11 @@ impl MipData {
                         maxabsval = a;
                     }
                 }
+                if !integral {
+                    let row = ar_start[i] as usize..ar_start[i + 1] as usize;
+                    let terms = row.map(|j| (ar_value[j], col_lower[ar_index[j] as usize], col_upper[ar_index[j] as usize]));
+                    row_error[i] = super::domain::row_error([rl[i], ru[i]], terms, self.opts.small_matrix_value);
+                }
                 if integral {
                     if rl[i] != -INF {
                         rl[i] = (rl[i] - feastol).ceil();
@@ -655,6 +662,24 @@ impl MipData {
             }
             glue::set_bytes(self, vec::ROW_INTEGRAL, &rowintegral);
             glue::set_vec(self, vec::MAX_ABS_ROW_COEF, &max_abs_row_coef);
+            glue::set_vec(self, vec::ROW_ERROR, &row_error);
+            if !HIGHS_1_15 {
+                let to_integer = super::domain::to_integer;
+                let mut ar_value = ar_value.to_vec();
+                for i in (0..num_row).filter(|&i| rowintegral[i] != 0) {
+                    for v in &mut ar_value[ar_start[i] as usize..ar_start[i + 1] as usize] {
+                        *v = to_integer(*v);
+                    }
+                }
+                // SAFETY: the presolved model's matrix, as the sides above
+                let a_value = unsafe { (*(self.a_value as *mut Vec<f64>)).as_mut_slice() };
+                for (v, &row) in a_value.iter_mut().zip(self.a_index()) {
+                    if rowintegral[row as usize] != 0 {
+                        *v = to_integer(*v);
+                    }
+                }
+                glue::set_vec(self, vec::AR_VALUE, &ar_value);
+            }
         }
 
         // row activities, and all rows propagated once
@@ -937,6 +962,7 @@ impl MipData {
 /// performRestart (the model changes: the caller's MipData must be
 /// refilled after it)
 pub fn perform_restart(md: &MipData) {
+    md.stop_background();
     // the helper's solutions would be for the model before the restart
     md.concurrent_final_sync();
     md.stop_concurrent_lns();

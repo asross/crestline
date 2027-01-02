@@ -398,14 +398,14 @@ model).
 | `mip_heuristic_run_graph_lns` | true |
 | `mip_concurrent_helper` | true |
 | `mip_concurrent_crossover` | false |
-| `mip_root_lp_devex_density` | 0.7: the first root LP switches from DSE to Devex once its DSE FTRAN results are this dense (inf: never; see [performance.md](./performance.md)) |
+| `mip_root_lp_devex_density` | 0.7: the first root LP switches from DSE to Devex once its DSE FTRAN results are this dense, and 4 times as dense as the pivot rows and columns (inf: never; see [performance.md](./performance.md)) |
 | `mip_graph_lns_cost_perturbation` | false: graph LNS's LP solves without dual cost perturbation (true as in HiGHS; see [performance.md](./performance.md)) |
 | `mip_root_lp_ipx` | false (see [performance.md](./performance.md)) |
 | `mip_root_lp_effort_from_basis` | false (see [performance.md](./performance.md)) |
 | `mip_graph_lns_light_lp` | true: an LP re-solve of graph LNS updates the values of the last one for the bounds that changed, and ends with those its iterations updated (false: both computed again at every solve, as in HiGHS) |
 | `mip_graph_lns_deep_early` | false (see above and [performance.md](./performance.md)) |
 | `mip_symmetry_static_orbitopes` | true (packing orbitopes in a static order; see [performance.md](./performance.md)) |
-| `mip_lp_scaling` | false: the LPs of MIPs of at least 10000 rows (before presolve) are solved unscaled (true: scaled, as in HiGHS; see [performance.md](./performance.md)) |
+| `mip_lp_scaling` | false: the LPs of MIPs of at least 10000 rows (before presolve) whose rows and columns have largest entries alike are solved unscaled (true: scaled, as in HiGHS; see [performance.md](./performance.md)) |
 | `mip_graph_lns_flip_first` | true: the quick search starts with its flip search when the root dive leaves the incumbent within three target gaps of the bound, or when some decision column shares no row with another integer column (false: it ends with it, as the C++) |
 | `mip_graph_lns_flip_memory` | true: the flip search leaves a move that did not improve untried until a decision column in a row of one of its columns has changed (false: as the C++) |
 | `mip_graph_lns_stall_nodes` | 100: graph LNS stops a neighbourhood's tree search that has gone this many LP solves without a new incumbent (0: only at the node limit, as the C++) |

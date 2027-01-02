@@ -323,8 +323,25 @@ impl Heur {
             }
             abs_gap = m.feastol() * cmax(curr_abs_gap, 1000.0);
         }
+        // (not from a start: graph LNS and the crossover go on with the result)
+        let beside = (start.is_none() && m.background_room()).then_some(fixing_rate);
         let mut sol = vec![0.0; m.num_col as usize];
-        let r = glue::sub_mip(m, w, lp, lo, up, maxleaves, maxnodes, stallnodes, start, time_cap, abs_gap, &mut sol);
+        let r = glue::sub_mip(m, w, lp, lo, up, maxleaves, maxnodes, stallnodes, start, time_cap, abs_gap, beside, &mut sol);
+        beside.is_some() || self.sub_mip_solved(m, w, fixing_rate, &r, &sol)
+    }
+
+    /// The results of the sub-MIPs beside the search that have ended, or
+    /// with `wait` of all
+    pub fn take_background(&self, m: &MipData, w: &Worker, wait: bool) {
+        let mut sol = vec![0.0; m.num_col as usize];
+        while let Some((fixing_rate, r)) = glue::sub_mip_take(m, wait, &mut sol) {
+            self.sub_mip_solved(m, w, fixing_rate, &r, &sol);
+        }
+    }
+
+    /// The rest of solveSubMip: the statistics and the solution of a
+    /// sub-MIP; false if it was stopped or proved infeasible at its root
+    fn sub_mip_solved(&self, m: &MipData, w: &Worker, fixing_rate: f64, r: &glue::SubMipResult, sol: &[f64]) -> bool {
         let hs = w.heur();
         hs.max_submip_level = hs.max_submip_level.max(r.max_submip_level + 1);
         if r.termination_status != MODEL_STATUS_NOTSET {
@@ -353,7 +370,7 @@ impl Heur {
         }
         let old_upper_limit = w.upper_limit();
         if r.model_status != MODEL_STATUS_INFEASIBLE && r.has_solution {
-            glue::try_solution(m, w, &sol, source::SUB_MIP);
+            glue::try_solution(m, w, sol, source::SUB_MIP);
         }
         if w.upper_limit() < old_upper_limit {
             let hs = w.heur();
@@ -1260,6 +1277,7 @@ pub mod ffi {
             5 => h.central_rounding(m, &w),
             6 => h.randomized_rounding(m, &w, &x),
             7 => h.shifting(m, &w, &x),
+            9 | 10 => h.take_background(m, &w, which == 10),
             _ => h.zi_round(m, &w, &x),
         }
     }

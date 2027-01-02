@@ -917,6 +917,19 @@ pub(crate) const HIGHS_1_15: bool = cfg!(feature = "highs_dual_proofs");
 /// model's own are often written with 15 digits
 pub(crate) const ROUNDING: f64 = 1e-14;
 
+/// How far off a row with terms of this size (rounded_size) can be. A row
+/// also carries the errors of larger numbers that are gone from it, from
+/// presolve's substitutions or from making a cut, so at least 1e-9. On
+/// neos-4805882-barwon a side was 3.6e-13 off, and a coefficient of 2.9e-8
+/// turned that into x >= 1.2e-5, rounded up to 1.
+pub(crate) fn rounding_error(size: f64) -> f64 {
+    if size > 0.0 {
+        (ROUNDING * size).max(1e-9)
+    } else {
+        0.0
+    }
+}
+
 /// The size of the term a * b, for ROUNDING: 0 if both are integers, which
 /// are exact
 pub(crate) fn rounded_size(a: f64, b: f64) -> f64 {
@@ -938,6 +951,87 @@ pub(crate) fn product(a: f64, b: f64) -> CDouble {
     } else {
         CDouble::product(a, b)
     }
+}
+
+/// The side of a row (sum <= side) as a double: rounded up, so that the row
+/// stays valid. HiGHS rounds to the nearest double, but a cut divides the
+/// error of its row by as little as 0.005, and cuts are built from cuts: on
+/// traininstance6 rounding errors grew to 1e-4 within five generations and
+/// cut off the optimum
+#[inline]
+pub(crate) fn side(v: CDouble) -> f64 {
+    let r = v.to_f64();
+    if !HIGHS_1_15 && v - r > 0.0 { r.next_up() } else { r }
+}
+
+/// Likewise the coefficient of a variable that is at least zero
+#[inline]
+pub(crate) fn coef(v: CDouble) -> f64 {
+    if HIGHS_1_15 { v.to_f64() } else { -side(-v) }
+}
+
+/// The largest value of x - lb (x within lb and ub), likewise
+#[inline]
+pub(crate) fn range(lb: f64, ub: f64) -> f64 {
+    if lb == 0.0 {
+        return ub;
+    }
+    let r = ub - lb;
+    if r.is_finite() { side(CDouble::from(ub) - lb) } else { r }
+}
+
+/// v >= x without rounding v (HiGHS compares the rounded value). A lifting
+/// function off its breakpoint by one digit gives a coefficient off by one
+#[inline]
+pub(crate) fn at_least(v: CDouble, x: f64) -> bool {
+    if HIGHS_1_15 { v.to_f64() >= x } else { v - x >= 0.0 }
+}
+
+/// v <= x, likewise
+#[inline]
+pub(crate) fn at_most(v: CDouble, x: f64) -> bool {
+    at_least(-v, -x)
+}
+
+/// What the side gains when the term v * x leaves a row, x within lb and
+/// ub; nothing where that bound is infinite (or in HiGHS)
+#[inline]
+pub(crate) fn left_out(v: CDouble, lb: f64, ub: f64) -> CDouble {
+    let b = if v > 0.0 { lb } else { ub };
+    if HIGHS_1_15 || v == 0.0 || b.is_infinite() { CDouble::default() } else { -(v * b) }
+}
+
+/// The size of the term val * x if val may have been rounded, as a number
+/// that takes all the digits of a double, or else 0; x counts by its finite
+/// bounds
+#[inline]
+pub(crate) fn rounded_term(val: f64, lb: f64, ub: f64) -> f64 {
+    if HIGHS_1_15 || val.to_bits() & 0xfff == 0 {
+        return 0.0;
+    }
+    let largest = lb.abs().max(ub.abs());
+    if largest < INF {
+        return val.abs() * largest;
+    }
+    val.abs() * if lb.is_finite() { lb.abs() } else if ub.is_finite() { ub.abs() } else { 0.0 }
+}
+
+/// What the rounding of a row's numbers, when they were read or several
+/// times in presolve, can add to its activity: 0.1 x + 0.2 y <= 0.3
+/// excludes (1, 1) by 2.8e-17, and the cuts of the row would multiply that
+/// (see `side`). Limited, so that the slack of an equation still counts as
+/// fixed.
+pub(crate) fn row_error(sides: [f64; 2], terms: impl Iterator<Item = (f64, f64, f64)>, small: f64) -> f64 {
+    let sides = sides.map(|s| if s.is_finite() { rounded_term(s, 1.0, 1.0) } else { 0.0 });
+    let size = sides[0].max(sides[1]) + terms.map(|(val, lb, ub)| rounded_term(val, lb, ub).max(rounded_term(val, 1.0, 1.0))).sum::<f64>();
+    (1e-14 * size).min(0.25 * small)
+}
+
+/// The integer that a coefficient of an integral row stands for. With
+/// presolve's 0.9999999999999999 the row's slack would be a fraction, which
+/// its cuts take for an integer
+pub(crate) fn to_integer(v: f64) -> f64 {
+    if HIGHS_1_15 || v.round() == 0.0 { v } else { v.round() }
 }
 
 /// HighsDomain::termIsZero (PR #3223): a term val * x with x in [lb, ub]
@@ -1128,12 +1222,15 @@ impl<'a> Bounds<'a> {
             }
         }
 
-        let maxabscoef = maxactivity - *rhs;
+        let mut maxabscoef = maxactivity - *rhs;
         if maxabscoef.to_f64() > self.feastol {
             let mut upper = CDouble::from(*rhs);
             let mut tightened = 0;
-            let m = maxabscoef.to_f64();
-            let negm = (-maxabscoef).to_f64();
+            let m = side(maxabscoef);
+            if !HIGHS_1_15 {
+                maxabscoef = m.into();
+            }
+            let negm = -m;
             for (&c, v) in inds.iter().zip(vals.iter_mut()) {
                 let c = c as usize;
                 if self.is_continuous(c) {
@@ -1152,7 +1249,7 @@ impl<'a> Bounds<'a> {
                 }
             }
             if tightened != 0 {
-                *rhs = upper.to_f64();
+                *rhs = side(upper);
             }
         }
     }
@@ -1194,6 +1291,16 @@ impl<'a> Bounds<'a> {
         (n, cap)
     }
 
+    /// The rounding error of the row's side and minimal (lower: maximal)
+    /// activity
+    pub(crate) fn row_error(&self, index: &[i32], value: &[f64], rhs: f64, lower: bool) -> f64 {
+        let terms = index.iter().zip(value).map(|(&j, &a)| {
+            let bounds = if (a > 0.0) == lower { &self.col_upper } else { &self.col_lower };
+            rounded_size(a, bounds[j as usize])
+        });
+        rounding_error(terms.fold(rounded_size(1.0, rhs), |size, term| size + term))
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn propagate_row_impl<const CAP: bool>(
@@ -1215,8 +1322,8 @@ impl<'a> Bounds<'a> {
         }
         let feastol = self.feastol;
         let mut numchgs = 0;
-        // the sum of the terms' sizes (< 0: not computed yet)
-        let mut size = -1.0;
+        // the row's rounding error (< 0: not computed yet)
+        let mut error = -1.0;
         let act = activity.to_f64();
         let inf = if lower { INF } else { -INF };
         for (&c, &val) in index.iter().zip(value) {
@@ -1283,14 +1390,10 @@ impl<'a> Bounds<'a> {
             // be more than feastol: x <= 0.99998 for an x of 1, rounded down
             // to 0, made feasible models infeasible (as it does in HiGHS)
             if accept && !HIGHS_1_15 && !self.is_continuous(col) {
-                if size < 0.0 {
-                    size = rounded_size(1.0, rhs);
-                    for (&j, &a) in index.iter().zip(value) {
-                        let bounds = if (a > 0.0) == lower { &self.col_upper } else { &self.col_lower };
-                        size += rounded_size(a, bounds[j as usize]);
-                    }
+                if error < 0.0 {
+                    error = self.row_error(index, value, rhs, lower);
                 }
-                let rounding = ROUNDING * size / val.abs();
+                let rounding = error / val.abs();
                 if rounding > feastol {
                     (bound, accept) = adjusted(rounding);
                 }
@@ -1428,7 +1531,7 @@ impl<'a> Dom<'a> {
     /// getMinActivity
     pub(crate) fn min_activity(&self, row: usize) -> f64 {
         if self.activitymininf[row] == 0 {
-            self.activitymin[row].to_f64()
+            -side(-self.activitymin[row])
         } else {
             -INF
         }
@@ -1437,7 +1540,7 @@ impl<'a> Dom<'a> {
     /// getMaxActivity
     pub(crate) fn max_activity(&self, row: usize) -> f64 {
         if self.activitymaxinf[row] == 0 {
-            self.activitymax[row].to_f64()
+            side(self.activitymax[row])
         } else {
             INF
         }
@@ -1472,7 +1575,7 @@ impl<'a> Dom<'a> {
                     && (cp.propagatecutflags[cut] & 2) == 0
                     && cp.activitycutsinf[cut] == 0
                 {
-                    cp.activitycuts[cut].to_f64()
+                    -side(-cp.activitycuts[cut])
                 } else {
                     -INF
                 };
@@ -3300,6 +3403,33 @@ mod tests {
         assert_eq!(b.propagate_row(&index, &value, 4.0, act, ninf, false, &mut chg), 2);
         assert_eq!(chg[0], DomChg { boundval: 4.0, column: 0, boundtype: UPPER });
         assert_eq!(chg[1], DomChg { boundval: 2.0, column: 1, boundtype: UPPER });
+    }
+
+    /// Part of a cut of neos-4805882-barwon that came through presolve:
+    /// with x0 = x1 = 1 its side, 3.6e-13 off, asks for x2 >= 1.2e-5
+    #[test]
+    fn a_tiny_coefficient_does_not_blow_up_a_rounding_error() {
+        let (index, value) = ([0, 1, 2], [-3.999999999999616, -1.999999999999808, -2.850765534745392e-8]);
+        let rhs = -5.99999999999978;
+        let b = Bounds {
+            feastol: 1e-6,
+            epsilon: 1e-9,
+            col_lower: &[1.0, 1.0, 0.0],
+            col_upper: &[1.0, 1.0, 1.0],
+            integrality: &[1, 1, 1],
+            col_lower_pos: &[-1, -1, -1],
+            col_upper_pos: &[-1, -1, -1],
+            prevboundval: &[],
+            infeasible: false,
+            infeasible_pos: 0,
+        };
+        let (ninf, act) = b.compute_activity(&index, &value, false);
+        let mut chg = [DomChg::default(); 3];
+        let n = b.propagate_row(&index, &value, rhs, act, ninf, false, &mut chg);
+        assert_eq!(n, if HIGHS_1_15 { 1 } else { 0 });
+        // a side off by more than any rounding still counts
+        assert_eq!(b.propagate_row(&index, &value, rhs - 1e-8, act, ninf, false, &mut chg), 1);
+        assert_eq!(chg[0], DomChg { boundval: 1.0, column: 2, boundtype: LOWER });
     }
 
     #[test]

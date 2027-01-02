@@ -3,6 +3,7 @@
 //! model to the host, and the presolve rule log.
 
 use super::*;
+use crate::mip::domain::{row_error, to_integer};
 use crate::util::printf::sprintf;
 
 const RULE_NAMES: [&str; RULE_COUNT] = [
@@ -949,10 +950,20 @@ impl<'h> Presolve<'h> {
         for i in cuts {
             let iu = i as usize;
             self.store_row(i);
-            let (inds, vals): (Vec<i32>, Vec<f64>) = stored_row!(self).unzip();
+            let (inds, mut vals): (Vec<i32>, Vec<f64>) = stored_row!(self).unzip();
             let integral = self.rowsize_integer[iu] + self.rowsize_impl_int[iu] == self.rowsize[iu]
                 && self.row_coefficients_divisible_by(i, 1.0);
-            self.host.add_cut(&inds, &vals, self.row_upper[iu], integral);
+            // (presolve rounded its numbers again: as setup does for the
+            // model's rows)
+            let mut side = self.row_upper[iu];
+            if integral {
+                vals.iter_mut().for_each(|v| *v = to_integer(*v));
+                side = if HIGHS_1_15 { side } else { (side + self.primal_feastol).floor() };
+            } else {
+                let terms = inds.iter().zip(&vals).map(|(&j, &v)| (v, self.col_lower[j as usize], self.col_upper[j as usize]));
+                side += row_error([side, side], terms, self.opt.small_matrix_value);
+            }
+            self.host.add_cut(&inds, &vals, side, integral);
             self.remove_row(i);
         }
 
