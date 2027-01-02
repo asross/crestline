@@ -805,17 +805,23 @@ unsafe fn search(m: *mut MipData) {
                 }
             }
 
-            // set nodes aside for the workers that are done early
-            let round = (further_nodes && node_lim == IINF && search_indices.len() > 1).then(|| {
+            // set nodes aside for the workers that are done early (none
+            // during the ramp up)
+            let round = (further_nodes && search_indices.len() > 1).then(|| {
                 let q = md.nodequeue();
-                let n = (2 * (taken + search_indices.len())).min(q.num_active_nodes() as usize);
                 let sc = md.sc();
+                let (n, budget) = if node_lim == IINF {
+                    (2 * (taken + search_indices.len()), (sc.num_nodes - sc.num_nodes_before_run) / 8)
+                } else {
+                    (0, 0)
+                };
+                let n = n.min(q.num_active_nodes() as usize);
                 Round {
                     waiting: AtomicI32::new(search_indices.len() as i32),
                     first: AtomicI32::new(search_indices.len() as i32),
                     done: AtomicI32::new(0),
                     stop: AtomicBool::new(false),
-                    nodes: AtomicI64::new((sc.num_nodes - sc.num_nodes_before_run) / 8),
+                    nodes: AtomicI64::new(budget),
                     shared: Mutex::new(Shared {
                         nodes: (0..n).map(|k| (q.pop_node(k % 10 == 9), k % 10 == 9)).collect(),
                         taken: 0,
