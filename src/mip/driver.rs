@@ -368,7 +368,10 @@ impl MipData {
                 if !self.next_node(r, i) {
                     break;
                 }
+                let w = super::workers::worker(self, i as i32);
+                w.state().first_nodes = &r.first;
                 let plunged = self.process_one_node(ctx, i, false);
+                w.state().first_nodes = std::ptr::null();
                 let n = self.worker_nnodes(i);
                 r.nodes.fetch_sub(n - nodes, Relaxed);
                 nodes = n;

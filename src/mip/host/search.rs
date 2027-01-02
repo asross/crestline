@@ -304,6 +304,10 @@ impl SearchS {
         }
         let o = &ms.opts;
         let w = self.w().st();
+        // SAFETY: null, or the counter of the round that runs the worker
+        if unsafe { w.first_nodes.as_ref() }.is_some_and(|n| n.load(std::sync::atomic::Ordering::Relaxed) == 0) {
+            return true;
+        }
         if !ms.submip && w.upper_bound < INF && o.objective_target > -INF {
             let internal_target = ms.orig().sense as f64 * o.objective_target - ms.model().offset;
             if w.upper_bound < internal_target {
