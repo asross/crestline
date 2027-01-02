@@ -41,7 +41,7 @@ pub struct LpS {
     currentbasisstored: bool,
     solved_first_lp: bool,
     /// the first LP without a basis: 1 IPX races the dual simplex, 2 IPX
-    /// with crossover solves it alone
+    /// with crossover solves it alone, 3 the same if it factorizes the LP
     race_ipx: i64,
     pub worker: *mut WorkerS,
     cutpool_ptrs: Vec<*mut CutPool>,
@@ -127,7 +127,6 @@ impl LpS {
         if o.mip_lp_refactor_clock {
             s.set_option("simplex_refactor_clock_over_rebuilds", OptValue::Bool(true));
         }
-        s.lph().interrupt = s.ms().lp_interrupt();
         s
     }
 
@@ -160,7 +159,6 @@ impl LpS {
         let n = s.ms().num_col() as usize;
         s.col_lb_buffer.resize(n, 0.0);
         s.col_ub_buffer.resize(n, 0.0);
-        s.lph().interrupt = s.ms().lp_interrupt();
         s
     }
 
@@ -604,6 +602,7 @@ impl LpS {
         let o = &ms.opts;
         let this_time_limit = max2(self.lph().run_time() + o.time_limit - ms.timer.read(0), 0.0);
         self.set_option("time_limit", OptValue::Double(this_time_limit));
+        self.lph().interrupt = ms.lp_interrupt();
         let valid_basis = self.lp_basis_valid();
         let mip_timing = ms.prof.mip() && !ms.submip && !self.solved_first_lp;
         if mip_timing {
@@ -621,7 +620,7 @@ impl LpS {
         };
         let use_solver: &[u8] = if valid_basis {
             b"simplex"
-        } else if self.race_ipx == 2 {
+        } else if self.race_ipx == 2 || self.race_ipx == 3 && self.direct_ipm_effort().is_some() {
             b"ipx"
         } else if crate::lp_data::run::use_ipm(&o.mip_lp_solver) {
             if o.mip_lp_solver.as_slice() == b"hipo" {
@@ -685,12 +684,32 @@ impl LpS {
                     if ipx_won { "IPX" } else { "the dual simplex" }
                 );
             } else {
+                // Crestline: the basis that a sub-MIP gets can be far from
+                // its first LP's optimum (44,000 iterations for a tenth of
+                // the columns after a dive). IPX takes over once the
+                // simplex has taken as long as it would
+                let limit = (self.race_ipx == 3 && valid_basis).then(|| self.direct_ipm_effort()).flatten();
+                let before = self.lph().opts.simplex_iteration_limit;
+                if let Some(limit) = limit {
+                    self.set_option("simplex_iteration_limit", OptValue::Int(before.min(limit as i32)));
+                }
                 callstatus = self.lph().optimize_lp();
+                if limit.is_some() {
+                    self.set_option("simplex_iteration_limit", OptValue::Int(before));
+                    if self.lp_model_status() == crate::lp_data::run::MS_ITERATION_LIMIT && before == i32::MAX {
+                        out.extra_iterations += self.lph().info().simplex_iteration_count.max(0) as i64;
+                        self.lph().clear_solver();
+                        self.set_option("solver", OptValue::Str(b"ipx"));
+                        callstatus = self.lph().optimize_lp();
+                        use_simplex = false;
+                    }
+                }
             }
             if devex_switch {
                 self.set_option("simplex_dse_to_devex_density", OptValue::Double(f64::INFINITY));
             }
         }
+        self.lph().interrupt = None;
         self.set_option("solver", OptValue::Str(&solver));
         if mip_timing {
             crate::log_user!(ms.log, LogType::Info, "MIP-Timing: %11.2g - finish first LP solve\n", ms.timer.read(0));
@@ -698,6 +717,14 @@ impl LpS {
         self.solved_first_lp = true;
         out.use_simplex = use_simplex;
         out.callstatus = status_of(callstatus);
+    }
+
+    /// If IPX factorizes this LP: its effort in simplex iterations
+    fn direct_ipm_effort(&self) -> Option<usize> {
+        let lp = &self.lph().model;
+        let (nc, nr) = (lp.num_col as usize, lp.num_row as usize);
+        let (vectors, other) = if lp.a.is_colwise() { (nc, nr) } else { (nr, nc) };
+        crate::ipx::cholesky::effort(other, &lp.a.start[..=vectors], &lp.a.index[..lp.a.start[vectors] as usize])
     }
 
     /// ipmBasisAfterIterationLimit

@@ -6,7 +6,7 @@
 //! choice are lns.rs.
 
 use super::cuts::sort::pdqsort;
-use super::domain::{DomChg as Chg, Reason, LOWER as LO, REASON_BRANCHING, UPPER as UP};
+use super::domain::{DomChg as Chg, Reason, HIGHS_1_15, LOWER as LO, REASON_BRANCHING, UPPER as UP};
 use super::glue::{self, lp_status, source, Bnd, Dom, Lp, MipData, Worker};
 use super::lns::{decision_cols, has_isolated_cols, is_isolated_col, select_type, FlipMemory, Graph, Lns};
 use super::primal::{cmax, cmin, Heur};
@@ -105,6 +105,16 @@ struct GraphLns<'a> {
     stall_perturbation: f64,
 }
 
+/// How a dive ends
+enum Dive {
+    Found,
+    /// at a limit, or because another thread has a solution
+    Stopped,
+    /// with no possible value for a column, or at the end of its budget:
+    /// the fixings by LP solve, and the number of candidates still open
+    Stuck(Vec<Vec<(i32, f64)>>, usize),
+}
+
 impl GraphLns<'_> {
     fn charge_iterations(&self) {
         self.w.heur().lp_iterations += self.lp.num_lp_iterations() - self.lp_iters_start;
@@ -192,7 +202,7 @@ impl GraphLns<'_> {
     /// failed fixing is flipped the other way. With the candidates fixed,
     /// the dive goes on with the integer columns the LP leaves fractional:
     /// once, or with `refill` while any is left.
-    fn dive(&self, dom: &Dom, mut candidates: Vec<i32>, chunk0: i32, refill: bool) -> bool {
+    fn dive(&self, dom: &Dom, mut candidates: Vec<i32>, chunk0: i32, refill: bool) -> Dive {
         let mut chunk = 1.max(chunk0);
         let max_solves = 5 * candidates.len() as i32 + 100;
         let mut solves = 0;
@@ -200,25 +210,32 @@ impl GraphLns<'_> {
         let mut order: Vec<(f64, i32)> = Vec::new();
         // the last usable LP solution
         let mut sol = self.lp.col_value().to_vec();
+        let mut fixings = Vec::new();
         while solves < max_solves {
-            if self.w.terminated()
-                || self.m.check_limits()
-                || self.lp_budget_exceeded(self.dive_cap)
-                || self.budget_used_up()
-            {
-                return false;
+            if self.w.terminated() || self.m.check_limits() || self.solution_elsewhere() {
+                return Dive::Stopped;
             }
+            if self.lp_budget_exceeded(self.dive_cap) || self.budget_used_up() {
+                return Dive::Stuck(fixings, order.len());
+            }
+            // Crestline: in an order with some chance in it. By the distance
+            // alone, columns that the LP treats alike (an on/off column and
+            // the same one an hour later) are rounded together and the same
+            // way, which the others then cannot make up for
             order.clear();
             let b = dom.bnd();
+            let rng = self.h.rng(self.m, self.w);
             for &col in &candidates {
                 let c = col as usize;
                 if b.lo(c) < b.up(c) {
-                    order.push(((sol[c] - sol[c].round()).abs(), col));
+                    let distance = (sol[c] - sol[c].round()).abs();
+                    let chance = if HIGHS_1_15 { 1.0 } else { 1.0 + rng.fraction() };
+                    order.push((distance * chance, col));
                 }
             }
             if order.is_empty() {
                 if self.lp.frac().is_empty() || (fallback && !refill) {
-                    return false;
+                    return Dive::Stuck(fixings, 0);
                 }
                 // integer columns outside the candidates left fractional: dive on them too
                 fallback = true;
@@ -231,14 +248,15 @@ impl GraphLns<'_> {
             let pos = dom.stack_len();
             // fix the chunk up to the first rounding that conflicts with
             // the fixings before it (which is undone)
-            let mut nfixed = 0;
+            let mut fixed = Vec::new();
             for &(_, col) in &order[..nfix as usize] {
                 let val = rounded(&dom.bnd(), &sol, col as usize);
                 if !fix_try(dom, col, val) {
                     break;
                 }
-                nfixed += 1;
+                fixed.push((col, val));
             }
+            let nfixed = fixed.len() as i32;
             let feasible = nfixed > 0;
             if nfixed < nfix {
                 // (the first one conflicting: try its other value, as below)
@@ -254,10 +272,11 @@ impl GraphLns<'_> {
             }
             if usable(st) {
                 if self.try_incumbent(st) {
-                    return true;
+                    return Dive::Found;
                 }
                 sol = self.lp.col_value().to_vec();
                 chunk = chunk0.min(2 * chunk);
+                fixings.push(fixed);
                 continue;
             }
             self.restore(dom, &snap, pos);
@@ -276,17 +295,77 @@ impl GraphLns<'_> {
             let other = if sol[c] > val { val + 1.0 } else { val - 1.0 };
             let other = cmin(cmax(other, b.lo(c)), b.up(c));
             if other == val || !fix_to(dom, col, other) {
-                return false;
+                return Dive::Stuck(fixings, order.len());
             }
             st = self.solve(dom);
             solves += 1;
             if !usable(st) {
-                return false;
+                return Dive::Stuck(fixings, order.len());
             }
             if self.try_incumbent(st) {
-                return true;
+                return Dive::Found;
             }
             sol = self.lp.col_value().to_vec();
+            fixings.push(vec![(col, other)]);
+        }
+        Dive::Stuck(fixings, order.len())
+    }
+
+    /// Crestline: while this solver has no solution, whether another thread
+    /// has one
+    fn solution_elsewhere(&self) -> bool {
+        // SAFETY: null, or in the pool that outlives this search
+        self.m.incumbent().len() != self.n
+            && unsafe { self.m.first_solution_flag().as_ref() }.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed) != 0)
+    }
+
+    /// Crestline: finishes a dive from `root` that got stuck. The columns left
+    /// are often ones that only fit if others change with them, and those may
+    /// have been fixed at any time before. So a sub-MIP decides on the last
+    /// fixings again, with four times as many columns as were open (at least
+    /// 100), then with twice as many. Whether there is a solution now
+    fn complete(&self, dom: &Dom, root: &Dom, root_pos: usize, candidates: &[i32], fixings: &[Vec<(i32, f64)>], open: usize) -> bool {
+        let num_open = || {
+            let b = dom.bnd();
+            candidates.iter().filter(|&&c| b.lo(c as usize) < b.up(c as usize)).count()
+        };
+        let mut want = (4 * open).max(100);
+        for _ in 0..2 {
+            if 2 * want > candidates.len() {
+                break;
+            }
+            self.restore(dom, root, root_pos);
+            for chunk in fixings {
+                let snap = Dom::copy(dom);
+                let pos = dom.stack_len();
+                if !chunk.iter().all(|&(c, v)| fix_try(dom, c, v)) || num_open() < want {
+                    self.restore(dom, &snap, pos);
+                    break;
+                }
+            }
+            want = num_open();
+            let b = dom.bnd();
+            let lo: Vec<f64> = (0..self.n).map(|c| b.lo(c)).collect();
+            let up: Vec<f64> = (0..self.n).map(|c| b.up(c)).collect();
+            let fixing_rate = 1.0 - want as f64 / candidates.len() as f64;
+            let found = self.h.first_solution_sub_mip(self.m, self.w, fixing_rate, &lo, &up);
+            crate::log_dev!(
+                &self.m.log,
+                LogType::Verbose,
+                "LNS dive stuck with %d of %d columns open: sub-MIP over %d %s (%.1fs)\n",
+                open as i32,
+                candidates.len() as i32,
+                want as i32,
+                if found { "found a solution" } else { "failed" },
+                self.m.timer_read()
+            );
+            if found {
+                return true;
+            }
+            if self.w.terminated() || self.m.check_limits() || self.solution_elsewhere() {
+                break;
+            }
+            want *= 2;
         }
         false
     }
@@ -864,7 +943,8 @@ impl Heur {
                 }
                 c
             };
-            let root = if two_ways { Some((Dom::copy(&dom), dom.stack_len(), s.lp.basis())) } else { None };
+            let finish = !HIGHS_1_15 && m.incumbent().len() != n;
+            let root = if two_ways || finish { Some((Dom::copy(&dom), dom.stack_len(), s.lp.basis())) } else { None };
             let mut free = two_ways && m.concurrent_helper;
             if two_ways {
                 crate::log_dev!(
@@ -876,14 +956,22 @@ impl Heur {
                     decisioncols.len() as i32
                 );
             }
-            let mut found = s.dive(&dom, candidates(free), chunk, free);
-            if let (false, Some((snap, pos, basis))) = (found || w.terminated() || m.check_limits(), root) {
+            let dive = |s: &GraphLns, free: bool| {
+                let c = candidates(free);
+                match (s.dive(&dom, c.clone(), chunk, free), &root) {
+                    (Dive::Stuck(fixings, open), Some((snap, pos, _))) if finish => s.complete(&dom, snap, *pos, &c, &fixings, open),
+                    (end, _) => matches!(end, Dive::Found),
+                }
+            };
+            let mut found = dive(&s, free);
+            let over = found || !two_ways || w.terminated() || m.check_limits() || s.solution_elsewhere();
+            if let (false, Some((snap, pos, basis))) = (over, &root) {
                 // back to the LP the first dive started from, and its
                 // basis (re-solving it from where the dive ended took a
                 // third of a root LP's iterations)
-                s.restore(&dom, &snap, pos);
+                s.restore(&dom, snap, *pos);
                 if let Some(basis) = basis {
-                    s.lp.set_basis(basis);
+                    s.lp.set_basis(basis.clone());
                 }
                 // with a budget of its own, and not the quick search's
                 // cap of about one root LP's worth of LP iterations: the
@@ -905,7 +993,7 @@ impl Heur {
                         s.lp.num_lp_iterations() - dive_iters,
                         if free { "left free" } else { "among the rest" }
                     );
-                    found = s.dive(&dom, candidates(free), chunk, free);
+                    found = dive(&s, free);
                 }
             }
             if !found {
@@ -919,6 +1007,11 @@ impl Heur {
                 if found { "found a solution" } else { "failed" },
                 s.lp.num_lp_iterations() - dive_iters
             );
+        }
+        if s.solution_elsewhere() {
+            // it goes on with that one, and with the usual budget
+            m.sync_concurrent_lns();
+            s.iter_cap = s.lp.num_lp_iterations() - s.lp_iters_start + heur_iters_cap;
         }
         if m.upper_limit() == INF || m.incumbent().len() != n {
             s.charge_iterations();

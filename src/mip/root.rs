@@ -311,7 +311,9 @@ impl MipData {
             } else {
                 // not in a deterministic solve: which solver wins depends on
                 // the timing
-                (no_basis && self.ob(op::USE_CONCURRENT_HELPER) && !o.mip_deterministic) as i64
+                let race = no_basis && self.ob(op::USE_CONCURRENT_HELPER) && !o.mip_deterministic;
+                // Crestline: a sub-MIP has no thread to spare
+                if nnz >= 10000 && self.submip && !super::domain::HIGHS_1_15 { 3 } else { race as i64 }
             };
             self.oi(op::LP_SET_RACE_IPX, race);
             let mut status = self.eval_root_lp_timed(w);
@@ -319,7 +321,10 @@ impl MipData {
             if self.sc().num_restarts == 0 {
                 let sc = self.sc();
                 sc.firstrootlpiters = sc.total_lp_iterations;
-                if o.mip_root_lp_effort_from_basis || race == 2 {
+                // (Crestline: nor does the racing simplex say much if IPX
+                // won soon)
+                let effort = 2 * lp.num_basic_cols();
+                if o.mip_root_lp_effort_from_basis || race >= 2 || race == 1 && !super::domain::HIGHS_1_15 && effort > sc.firstrootlpiters {
                     // the root LP's effort, however it was solved: a dual
                     // simplex from the slack basis brings each basic
                     // structural column in, at 1.0-2.4 iterations per
@@ -329,7 +334,6 @@ impl MipData {
                     // it (mip_root_lp_ipx): its count is the crossover's
                     // few iterations, and the graph LNS budgets that scale
                     // with it would be too small to search at all
-                    let effort = 2 * lp.num_basic_cols();
                     sc.root_lp_credit = effort - sc.firstrootlpiters;
                     sc.firstrootlpiters = effort;
                 }

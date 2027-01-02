@@ -330,7 +330,7 @@ unsafe extern "C" fn sub_mip(m: P, w: P, spec: *const SubMipSpec, r: *mut SubMip
     let mut sub = sub_mip.solver(ms.host, prof, log, ms.submip_level + 1);
     sub.initialise_terminator_from(ms);
     sub.lns_target_reached = spec.lns_target;
-    sub.stop = ms.stop;
+    sub.stop = if spec.stop.is_null() { ms.stop } else { spec.stop };
     sub.clqtableinit = &*d.cliquetable;
     sub.implicinit = &*d.implications;
     let was_running_solve = prof.running(prof::SOLVE_TIME);
@@ -1027,7 +1027,7 @@ unsafe fn analytic_center(d: &mut SolverData) {
     ipm.set_option("time_limit", OptValue::Double(max2(0.0, ms.opts.time_limit - ms.timer.read(0))));
     ipm.set_option("run_crossover", OptValue::Str(b"off"));
     ipm.set_option("run_centring", OptValue::Bool(true));
-    ipm.interrupt = ms.lp_interrupt();
+    ipm.interrupt = ms.stop_interrupt();
     let mut lpmodel = ms.model().clone();
     lpmodel.col_cost = vec![0.0; lpmodel.num_col as usize];
     lpmodel.integrality.clear();

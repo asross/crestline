@@ -326,8 +326,19 @@ impl Heur {
         // (not from a start: graph LNS and the crossover go on with the result)
         let beside = (start.is_none() && m.background_room()).then_some(fixing_rate);
         let mut sol = vec![0.0; m.num_col as usize];
-        let r = glue::sub_mip(m, w, lp, lo, up, maxleaves, maxnodes, stallnodes, start, time_cap, abs_gap, beside, &mut sol);
+        let r =
+            glue::sub_mip(m, w, lp, lo, up, maxleaves, maxnodes, stallnodes, start, time_cap, abs_gap, beside, false, &mut sol);
         beside.is_some() || self.sub_mip_solved(m, w, fixing_rate, &r, &sol)
+    }
+
+    /// Crestline: a sub-MIP for a first solution within the bounds; whether
+    /// there is one now
+    pub(crate) fn first_solution_sub_mip(&self, m: &MipData, w: &Worker, fixing_rate: f64, lo: &[f64], up: &[f64]) -> bool {
+        let mut sol = vec![0.0; m.num_col as usize];
+        let gap = m.opts.mip_abs_gap;
+        let r = glue::sub_mip(m, w, None, lo, up, 500, 500, 500, None, INF, gap, None, true, &mut sol);
+        self.sub_mip_solved(m, w, fixing_rate, &r, &sol);
+        m.incumbent().len() == sol.len()
     }
 
     /// The results of the sub-MIPs beside the search that have ended, or

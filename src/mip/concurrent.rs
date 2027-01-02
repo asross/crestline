@@ -224,6 +224,10 @@ pub struct Pool {
     /// solution within the target gap of it (the main solver then stops)
     main_lower_bound: AtomicF64,
     target_reached: AtomicBool,
+    /// 2 once either is true: ends the LP solves of both sides
+    halt: AtomicI32,
+    /// 2 once a side has a solution: the other need not look for a first one
+    first_solution: AtomicI32,
     /// the helper's lower bound (its root LP with its own cuts), which the
     /// main solver takes during its root node
     helper_lower_bound: AtomicF64,
@@ -258,6 +262,7 @@ impl Pool {
         b.solution.clear();
         b.solution.extend_from_slice(sol);
         self.version.fetch_add(1, SeqCst);
+        self.first_solution.store(2, SeqCst);
     }
     /// The best solution if it is newer than seen and better than obj
     fn take(&self, seen: &mut i64, obj: f64) -> Option<Vec<f64>> {
@@ -295,9 +300,27 @@ impl Pool {
     pub fn target_reached(&self) -> bool {
         self.target_reached.load(Relaxed)
     }
+    fn reach_target(&self) {
+        self.target_reached.store(true, SeqCst);
+        self.halt.store(2, SeqCst);
+    }
     pub fn independent(&self) -> bool {
         self.independent.load(SeqCst)
     }
+}
+
+/// Crestline: the flag that ends the LP solves of a main solver with a
+/// helper, of a helper, or of their sub-MIPs, where the limits are only
+/// checked between two solves (not if the exchange is deterministic)
+///
+/// # Safety
+/// the pointers null or live
+pub unsafe fn halt(main: *const Main, helper: *const Pool, above: *const Pool) -> Option<*const AtomicI32> {
+    let pool = match main.as_ref() {
+        Some(m) => &*m.pool,
+        None => helper.as_ref().or(above.as_ref())?,
+    };
+    pool.det.is_none().then_some(&pool.halt as *const AtomicI32)
 }
 
 /// The main solver's helper: the pool and the thread
@@ -315,6 +338,7 @@ impl Drop for Main {
             d.attach(None);
         }
         self.pool.stop.store(true, SeqCst);
+        self.pool.halt.store(2, SeqCst);
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -350,6 +374,14 @@ impl MipData {
         self.own_lns().or(self.helper_lns()).map_or(self.lns_target, |p| p as *const Pool)
     }
 
+    /// Crestline: set once this solver or the one beside it has a solution
+    /// (null if there is none beside it, or if the exchange is deterministic)
+    pub fn first_solution_flag(&self) -> *const AtomicI32 {
+        let usable = |p: &&Pool| !super::domain::HIGHS_1_15 && p.det.is_none() && !p.independent();
+        let pool = self.own_lns().or(self.helper_lns()).filter(usable);
+        pool.map_or(std::ptr::null(), |p| &p.first_solution)
+    }
+
     /// The concurrent bits of checkLimits, in its order
     pub fn concurrent_limit(&self) -> bool {
         self.helper_lns().is_some_and(|p| p.stopped())
@@ -368,7 +400,7 @@ impl MipData {
     pub fn concurrent_target(&self, optimality_limit: f64) {
         if let Some(p) = self.helper_lns().filter(|p| p.det.is_none()) {
             if p.main_lower_bound.load() > optimality_limit {
-                p.target_reached.store(true, SeqCst);
+                p.reach_target();
             }
         }
     }
@@ -406,6 +438,8 @@ impl MipData {
             stop: AtomicBool::new(false),
             main_lower_bound: AtomicF64::new(-INF),
             target_reached: AtomicBool::new(false),
+            halt: AtomicI32::new(0),
+            first_solution: AtomicI32::new(0),
             helper_lower_bound: AtomicF64::new(-INF),
             root_cuts: OnceLock::new(),
             independent: AtomicBool::new(self.opts.mip_concurrent_crossover),
@@ -574,7 +608,7 @@ impl MipData {
             // the helper's bound with its incumbent may close the gap on its
             // own
             if sc.upper_bound < INF && cmax(sc.lower_bound, pool.main_lower_bound.load()) > sc.optimality_limit {
-                pool.target_reached.store(true, SeqCst);
+                pool.reach_target();
             }
         } else {
             // the helper's bound is valid for the same model; the tree
@@ -848,6 +882,8 @@ mod tests {
             stop: AtomicBool::new(false),
             main_lower_bound: AtomicF64::new(-INF),
             target_reached: AtomicBool::new(false),
+            halt: AtomicI32::new(0),
+            first_solution: AtomicI32::new(0),
             helper_lower_bound: AtomicF64::new(-INF),
             root_cuts: OnceLock::new(),
             independent: AtomicBool::new(false),

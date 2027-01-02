@@ -289,9 +289,22 @@ impl MipSolver {
         self.terminator = parent.terminator;
     }
 
+    /// `stop` for an LP solve that can outlive a concurrent helper
+    pub fn stop_interrupt(&self) -> Option<Interrupt> {
+        (!self.stop.is_null()).then_some(Interrupt { flag: self.stop, simplex: true, ipm: true })
+    }
+
     /// What stops this solver's LP solves with it
     pub fn lp_interrupt(&self) -> Option<Interrupt> {
-        (!self.stop.is_null()).then_some(Interrupt { flag: self.stop, simplex: true, ipm: true })
+        let flag = if !self.stop.is_null() {
+            self.stop
+        } else if crate::mip::domain::HIGHS_1_15 || self.mipdata.is_none() {
+            return None;
+        } else {
+            // SAFETY: as in MipData's own_lns, helper_lns and lns_target
+            unsafe { crate::mip::concurrent::halt(self.d().sc.concurrent_lns, self.concurrent_lns, self.lns_target_reached)? }
+        };
+        Some(Interrupt { flag, simplex: true, ipm: true })
     }
 
     pub fn stopped(&self) -> bool {

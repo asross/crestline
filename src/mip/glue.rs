@@ -123,6 +123,8 @@ pub struct SubMipSpec {
     pub mip_detect_symmetry: bool,
     /// the sub-MIP's lns_target_reached_
     pub lns_target: *const super::concurrent::Pool,
+    /// its `stop`, or null for the caller's
+    pub stop: *const std::sync::atomic::AtomicI32,
 }
 
 /// The C++ operations, implemented in highs/mip/HighsMipRust.cpp
@@ -930,7 +932,9 @@ pub fn try_solution(m: &MipData, w: &Worker, sol: &[f64], source: i32) -> bool {
 /// The sub-MIP run of solveSubMip (see CMipFns::sub_mip): the options
 /// that differ from the caller's and the start's row activities; abs_gap
 /// NaN to keep the caller's gaps. With `beside`, its fixing rate, it runs
-/// beside the search and sub_mip_take gives the result
+/// beside the search and sub_mip_take gives the result. With `first` it is
+/// after a first solution: it has no heuristics with sub-MIPs of their own,
+/// and ends at half the target gap, or once another thread has a solution
 #[allow(clippy::too_many_arguments)]
 pub fn sub_mip(
     m: &MipData,
@@ -945,6 +949,7 @@ pub fn sub_mip(
     time_cap: f64,
     abs_gap: f64,
     beside: Option<f64>,
+    first: bool,
     sol: &mut [f64],
 ) -> SubMipResult {
     // the start's row activities (calculateRowValuesQuad, which needs a
@@ -969,12 +974,19 @@ pub fn sub_mip(
         // std::min
         time_limit: if time_cap < time_limit { time_cap } else { time_limit },
         objective_bound: w.upper_limit(),
-        mip_rel_gap: if abs_gap.is_nan() { f64::NAN } else { 0.0 },
+        mip_rel_gap: if first {
+            0.5 * m.opts.mip_rel_gap
+        } else if abs_gap.is_nan() {
+            f64::NAN
+        } else {
+            0.0
+        },
         mip_abs_gap: abs_gap,
         mip_heuristic_effort: 0.8,
         // a concurrent helper runs without the heuristics that solve
         // sub-MIPs; its crossover sub-MIP gets the main solver's settings
         heur_flags: match (start, m.helper_lns()) {
+            _ if first => 0,
             (Some(_), Some(p)) => p.run_rins as i32 | (p.run_rens as i32) << 1 | (p.run_root_reduced_cost as i32) << 2,
             _ => -1,
         },
@@ -983,6 +995,7 @@ pub fn sub_mip(
         output_flag: false,
         mip_detect_symmetry: false,
         lns_target: m.sub_mip_lns_target(),
+        stop: if first { m.first_solution_flag() } else { std::ptr::null() },
     };
     let mut r = SubMipResult::default();
     match beside {
