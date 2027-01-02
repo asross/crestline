@@ -3,15 +3,17 @@
 //! basis preconditioning) and crossover, and postsolves the solution. Also
 //! info.cc (StatusString, the Info dump).
 
+use crate::mip::domain::HIGHS_1_15;
 use crate::util::fma::ClangFma;
 
 use super::basis::Basis;
+use super::cholesky::{Cholesky, KktSolverDirect};
 use super::control::{Control, Hooks};
 use super::crossover::Crossover;
 use super::fmt::{fix2, sci2, sci8, textline};
 use super::ipm::Ipm;
 use super::iterate::{Iterate, State};
-use super::kkt::{KktSolverBasis, KktSolverDiag};
+use super::kkt::{KktSolver, KktSolverBasis, KktSolverDiag};
 use super::lu::LuResult;
 use super::model::{dual_infeasibility, primal_infeasibility, Model, UserLp};
 use super::starting_basis::starting_basis;
@@ -510,11 +512,12 @@ impl LpSolver {
                 &self.zu_start,
             );
         } else {
-            self.compute_starting_point(&mut ipm)?;
+            let mut cholesky = if HIGHS_1_15 { None } else { Cholesky::analyse(&self.model) };
+            self.compute_starting_point(&mut ipm, cholesky.as_mut())?;
             if self.info.status_ipm != STATUS_NOT_RUN {
                 return Ok(());
             }
-            self.run_initial_ipm(&mut ipm)?;
+            self.run_initial_ipm(&mut ipm, cholesky.as_mut())?;
             if self.info.status_ipm != STATUS_NOT_RUN {
                 return Ok(());
             }
@@ -574,18 +577,28 @@ impl LpSolver {
         }
     }
 
-    fn compute_starting_point(&mut self, ipm: &mut Ipm) -> LuResult<()> {
+    fn compute_starting_point(&mut self, ipm: &mut Ipm, cholesky: Option<&mut Cholesky>) -> LuResult<()> {
         let timer = Instant::now();
-        let mut kkt = KktSolverDiag::new(&self.control, &self.model);
         // If the starting point procedure fails, then the iterate remains as
         // initialized by the constructor, which is a valid state for
         // postprocessing/postsolving.
-        ipm.starting_point(&mut kkt, self.iterate.as_mut().unwrap(), &mut self.info)?;
+        let (mut diag, mut direct);
+        let kkt: &mut dyn KktSolver = match cholesky {
+            Some(c) => {
+                direct = KktSolverDirect::new(&self.model, c);
+                &mut direct
+            }
+            None => {
+                diag = KktSolverDiag::new(&self.control, &self.model);
+                &mut diag
+            }
+        };
+        ipm.starting_point(kkt, self.iterate.as_mut().unwrap(), &mut self.info)?;
         self.info.time_ipm1 += timer.elapsed().as_secs_f64();
         Ok(())
     }
 
-    fn run_initial_ipm(&mut self, ipm: &mut Ipm) -> LuResult<()> {
+    fn run_initial_ipm(&mut self, ipm: &mut Ipm, cholesky: Option<&mut Cholesky>) -> LuResult<()> {
         let timer = Instant::now();
         let mut kkt = KktSolverDiag::new(&self.control, &self.model);
 
@@ -599,7 +612,10 @@ impl LpSolver {
         } else {
             ipm.set_maxiter(std::cmp::min(switchiter, self.control.ipm_maxiter()));
         }
-        ipm.driver(&mut kkt, self.iterate.as_mut().unwrap(), &mut self.info)?;
+        match cholesky {
+            Some(c) => ipm.driver(&mut KktSolverDirect::new(&self.model, c), self.iterate.as_mut().unwrap(), &mut self.info)?,
+            None => ipm.driver(&mut kkt, self.iterate.as_mut().unwrap(), &mut self.info)?,
+        }
         let info = &mut self.info;
         match info.status_ipm {
             // If the IPM reached its termination criterion in the initial

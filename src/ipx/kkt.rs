@@ -625,6 +625,23 @@ pub trait KktSolver {
     }
 }
 
+/// W = inverse(G), with a small G for free variables
+pub fn inverse_diagonal(iterate: Option<&mut Iterate>, w: &mut [f64]) {
+    let Some(pt) = iterate else { return w.fill(1.0) };
+    let (xl, xu, zl, zu) = (pt.xl(), pt.xu(), pt.zl(), pt.zu());
+    let mut regval = pt.mu();
+    for j in 0..w.len() {
+        let g = zl[j] / xl[j] + zu[j] / xu[j];
+        if g != 0.0 && g < regval {
+            regval = g;
+        }
+        w[j] = 1.0 / g; // infinity if g is zero
+    }
+    for w in w.iter_mut().filter(|w| w.is_infinite()) {
+        *w = 1.0 / regval;
+    }
+}
+
 /// KKTSolverDiag: normal equations AI*W*AI' with W = inverse(G), solved by
 /// CR with a diagonal preconditioner.
 pub struct KktSolverDiag<'a> {
@@ -666,25 +683,7 @@ impl KktSolver for KktSolverDiag<'_> {
         self.iter = 0;
         self.factorized = false;
 
-        if let Some(pt) = iterate {
-            let (xl, xu, zl, zu) = (pt.xl(), pt.xu(), pt.zl(), pt.zu());
-            let mut regval = pt.mu();
-            for j in 0..n + m {
-                let g = zl[j] / xl[j] + zu[j] / xu[j];
-                if g != 0.0 && g < regval {
-                    regval = g;
-                }
-                self.w[j] = 1.0 / g; // infinity if g is zero
-            }
-            for j in 0..n + m {
-                if self.w[j].is_infinite() {
-                    self.w[j] = 1.0 / regval;
-                }
-            }
-        } else {
-            self.w.fill(1.0);
-        }
-
+        inverse_diagonal(iterate, &mut self.w);
         for i in 0..m {
             self.resscale[i] = 1.0 / self.w[n + i].sqrt();
         }
