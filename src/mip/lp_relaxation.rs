@@ -18,7 +18,7 @@
 
 use super::clique::CliqueTable;
 use super::cutpool::CutPool;
-use super::domain::{product, term_is_zero, DomChg, HIGHS_1_15, LOWER, UPPER};
+use super::domain::{left_out, product, side, term_is_zero, DomChg, HIGHS_1_15, LOWER, UPPER};
 use super::pseudocost::Pseudocost;
 use super::search::FracInt;
 use crate::util::cdouble::CDouble;
@@ -156,6 +156,7 @@ pub struct CLpMip {
     pub n_ar: i32,
     pub row_integral: *const u8,
     pub max_abs_row_coef: *const f64,
+    pub row_error: *const f64,
     pub age_limit: i32,
     pub parallel_lock: bool,
     pub submip: bool,
@@ -364,6 +365,7 @@ pub struct Mip<'a> {
     pub ar_value: &'a [f64],
     pub row_integral: &'a [u8],
     pub max_abs_row_coef: &'a [f64],
+    pub row_error: &'a [f64],
     pub cutpools: &'a [*mut CutPool],
     pub glb: &'a [f64],
     pub gub: &'a [f64],
@@ -388,6 +390,7 @@ impl<'a> Mip<'a> {
             ar_value: sl(m.ar_value, m.n_ar),
             row_integral: sl(m.row_integral, nr),
             max_abs_row_coef: sl(m.max_abs_row_coef, nr),
+            row_error: sl(m.row_error, nr),
             cutpools: sl(m.cutpools, m.n_cutpools),
             glb: sl(m.glb, nc),
             gub: sl(m.gub, nc),
@@ -422,6 +425,10 @@ impl<'a> Mip<'a> {
         } else {
             self.max_abs_row_coef[r.index as usize]
         }
+    }
+    /// MipVecs::row_error; cuts are valid as they are
+    fn row_error(&self, r: &LpRow) -> f64 {
+        if r.origin == ROW_CUT { 0.0 } else { self.row_error[r.index as usize] }
     }
 }
 
@@ -1086,6 +1093,7 @@ impl LpRelax {
                     row_dual[i] = 0.0;
                 }
             }
+            upper += row_dual[i].abs() * m.row_error(&self.rows[i]);
         }
         inds.clear();
         vals.clear();
@@ -1106,6 +1114,7 @@ impl LpRelax {
             // the whole domain, the rest move to the right-hand side
             let zero = if HIGHS_1_15 { val.abs() <= m.m.small_matrix_value } else { term_is_zero(val, glb[i], gub[i], eps) };
             if zero {
+                upper += left_out(sum, glb[i], gub[i]);
                 continue;
             }
             let mut remove = val.abs() <= feastol;
@@ -1125,10 +1134,11 @@ impl LpRelax {
                 }
                 continue;
             }
+            upper += left_out(sum - val, glb[i], gub[i]);
             vals.push(val);
             inds.push(i as i32);
         }
-        let mut rhs = upper.to_f64();
+        let mut rhs = side(upper);
         drop(lb);
         // SAFETY: callbacks of the C++ side
         unsafe {
@@ -1185,6 +1195,7 @@ impl LpRelax {
                 }
                 upper += product(weight, lp.row_lower[ru]);
             }
+            upper += weight.abs() * m.row_error(row);
             let (inds, vals) = m.row(row);
             for (&j, &v) in inds.iter().zip(vals) {
                 self.row_ap.add(j, product(weight, v));
@@ -1198,6 +1209,7 @@ impl LpRelax {
             let val = exact.to_f64();
             let zero = if HIGHS_1_15 { val.abs() <= eps } else { term_is_zero(val, glb[iu], gub[iu], eps) };
             if zero {
+                upper += left_out(exact, glb[iu], gub[iu]);
                 continue;
             }
             let mut remove = val.abs() <= feastol;
@@ -1219,6 +1231,7 @@ impl LpRelax {
                 }
                 continue;
             }
+            upper += left_out(exact - val, glb[iu], gub[iu]);
             self.proof_vals.push(val);
             self.proof_inds.push(i);
         }
@@ -1227,7 +1240,7 @@ impl LpRelax {
             self.sync();
             return;
         }
-        let mut rhs = upper.to_f64();
+        let mut rhs = side(upper);
         drop(lb);
         // SAFETY: callbacks of the C++ side
         unsafe {

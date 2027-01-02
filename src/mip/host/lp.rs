@@ -311,7 +311,7 @@ impl LpS {
         }
         let rowlower = self.row_lower(row);
         if rowlower != -INF {
-            return rowlower;
+            return rowlower - self.ms().d().vecs.row_error[r.index as usize];
         }
         globaldom.get_min_activity(r.index)
     }
@@ -323,7 +323,7 @@ impl LpS {
             return rowupper;
         }
         if rowupper != INF {
-            return rowupper;
+            return rowupper + self.ms().d().vecs.row_error[r.index as usize];
         }
         globaldom.get_max_activity(r.index)
     }
@@ -754,6 +754,7 @@ unsafe extern "C" fn lp_mip(p: *mut c_void, m: *mut CLpMip) {
         n_ar: d.vecs.ar_index.len() as i32,
         row_integral: d.vecs.row_integral.as_slice().as_ptr(),
         max_abs_row_coef: d.vecs.max_abs_row_coef.as_slice().as_ptr(),
+        row_error: d.vecs.row_error.as_slice().as_ptr(),
         age_limit: ms.opts.mip_lp_age_limit,
         parallel_lock: d.parallel_lock_active(),
         submip: ms.submip,

@@ -14,7 +14,8 @@ Still in HiGHS today, worst first. The causes are in
 
 | bug | what goes wrong | shown by | Crestline |
 |---|---|---|---|
-| A bound derived through a tiny coefficient is rounded with the column's tolerance, not the row's (`HighsDomain::adjustedUb`/`adjustedLb`, `HPresolve::updateColImpliedBounds`, `doubletonEq`) | Default options call a feasible model infeasible, or return a wrong optimum | One row: minimize y with `1e-8 x + 51.8 y + 54.9 z = 469.30000009`, all three integers in 0..9. (9, 8, 1) satisfies it exactly; HiGHS says infeasible, SCIP says 8 | fixed for bounds of integer columns that a row's rounding errors move |
+| A bound derived through a tiny coefficient is rounded with the column's tolerance, not the row's (`HighsDomain::adjustedUb`/`adjustedLb`, `HPresolve::updateColImpliedBounds`, `doubletonEq`) | Default options call a feasible model infeasible, or return a wrong optimum | One row: minimize y with `1e-8 x + 51.8 y + 54.9 z = 469.30000009`, all three integers in 0..9. (9, 8, 1) satisfies it exactly; HiGHS says infeasible, SCIP says 8. On neos-4805882-barwon (MIPLIB collection, four threads) the side of a cut was 3.6e-13 off and its coefficient 2.9e-8: "optimal" at 3025 instead of 3010 | fixed for bounds of integer columns that a row's rounding errors move; for the errors of numbers that are gone from the row in 0.1.10 |
+| Coefficients and sides of cuts are rounded to the nearest double, and terms of up to 1e-9 dropped (`HighsCutGeneration`, `HighsTransformedLp`, `HighsLpAggregator`, `storeDualInfProof`). A cut divides the error of its row by as little as 0.005, and cuts are built from cuts: errors grow up to 200-fold with every generation | Cuts exclude feasible points, and infeasibility proofs multiply their errors by up to a million | traininstance6 (MIPLIB 2017), four threads: "optimal" at 28350 instead of 28290 in about 1 of 45 solves. Checked step by step, 8 of 72 solves had excluded the optimum somewhere | fixed in 0.1.10: everything rounds outwards |
 | A row's side keeps the rounding error of a big term that moved into it, and the bound of an integer column with a tiny coefficient multiplies that error (`HPresolve::singletonRow`, `doubletonEq`); rows with terms of 1e11 are compared within an absolute 1e-6 (`checkRowInfeasible`) | Default options call a feasible model infeasible | `4.2812e-7 x - 11673.027719368 z = -11673.0277167993` with x integer in -10..6 and z binary: x = 6, z = 1 is off by 2e-11; HiGHS says infeasible, with and without presolve. Of 2,000 random models with such numbers HiGHS calls 71 feasible ones infeasible (arm64), Crestline 34 | fixed in part |
 | A coefficient within 1e-9 of an integer counts as an integer, whatever it is multiplied by (`rowCoefficientsIntegral`, `doubletonEq`, `runSetup`) | Same | `tests/row_rounding.rs`: 4 of 5 two-column models wrong (8194 for 8192, three "infeasible") | fixed |
 | `simplex_dualize_strategy = 1` (off by default) keeps the edge weights of the dualized LP | No answer | `vol1` with presolve off ends with status "Not Set" | fixed |
@@ -189,6 +190,17 @@ more than 1e-9 on the columns without a bound, however large the proof's
 margin is, and can then end in "Unknown" (its latest branch does on `vol1`
 with presolve off). Crestline keeps the proof if these columns would have to
 be beyond 1e12 to close the margin.
+
+**Rounding in cuts.** HiGHS rounds the numbers of a cut to the nearest
+double. Crestline rounds them outwards: the side takes the largest value of
+whatever is rounded or dropped, from the sum of the rows to the finished cut,
+in conflict cuts and in proofs of infeasibility too. So a cut is valid as it
+is stored, and the next one built from it starts without an error. Two
+things come before the cuts: a model row whose numbers were rounded when
+they were read or presolved gets an allowance of one digit per term
+(`MipVecs::row_error`), and a row that counts as integral gets the integers
+its coefficients stand for. Bounds that are infinite, and those that
+propagation derives for continuous columns, still carry rounding errors.
 
 **Time limits.** They also stop feasibility jump, sub-MIPs at any depth,
 the LNS threads and the long loops of presolve.

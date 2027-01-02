@@ -18,6 +18,7 @@
 use super::clique::{CDom, CliqueVar, DomChg, LOWER, REASON_CLIQUE_TABLE, REASON_UNKNOWN, UPPER};
 use crate::mip::cuts::round::VarBound;
 use crate::mip::cuts::sort::{partition, pdqsort};
+use crate::mip::domain::coef;
 use crate::util::cdouble::CDouble;
 use crate::util::fma::ClangFma;
 use crate::util::hash_tree::HighsHashTree;
@@ -1093,18 +1094,20 @@ impl ICtx {
             for val in [false, true] {
                 t.implications[impl_idx(col, val)].for_each(|&c, implic| {
                     let (glb, gub) = (dom.lower(c), dom.upper(c));
+                    // (a coefficient too small keeps the cut valid)
+                    let less = |a: f64, b: f64| if (a - b).is_finite() { coef(CDouble::from(a) - b) } else { a - b };
                     if implic.ub + feastol < gub {
                         if val {
-                            try_add_cut(c, col, 1.0, gub - implic.ub, gub);
+                            try_add_cut(c, col, 1.0, less(gub, implic.ub), gub);
                         } else {
-                            try_add_cut(c, col, 1.0, implic.ub - gub, implic.ub);
+                            try_add_cut(c, col, 1.0, less(implic.ub, gub), implic.ub);
                         }
                     }
                     if implic.lb - feastol > glb {
                         if val {
-                            try_add_cut(c, col, -1.0, implic.lb - glb, -glb);
+                            try_add_cut(c, col, -1.0, less(implic.lb, glb), -glb);
                         } else {
-                            try_add_cut(c, col, -1.0, glb - implic.lb, -implic.lb);
+                            try_add_cut(c, col, -1.0, less(glb, implic.lb), -implic.lb);
                         }
                     }
                 });

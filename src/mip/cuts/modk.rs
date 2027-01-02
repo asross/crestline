@@ -163,8 +163,7 @@ pub fn separate(lp: &mut SepaRound, cutgen: &mut CutGeneration) {
                     * ((w.weight.wrapping_mul(k - 1) % k) as f64 / k as f64);
                 lp.aggr_add_row(integral_scales[w.index as usize].0 as usize, weight);
             }
-            lp.aggr_get(&mut inds, &mut vals, false);
-            let mut rhs = 0.0;
+            let mut rhs = lp.aggr_get(&mut inds, &mut vals, false);
             cutgen.generate_cut(lp, &mut inds, &mut vals, &mut rhs, true);
             if k != 2 {
                 lp.aggr_clear();
@@ -173,8 +172,7 @@ pub fn separate(lp: &mut SepaRound, cutgen: &mut CutGeneration) {
                     lp.aggr_add_row(integral_scales[w.index as usize].0 as usize, weight);
                 }
             }
-            lp.aggr_get(&mut inds, &mut vals, true);
-            rhs = 0.0;
+            rhs = lp.aggr_get(&mut inds, &mut vals, true);
             cutgen.generate_cut(lp, &mut inds, &mut vals, &mut rhs, true);
             lp.aggr_clear();
         });
