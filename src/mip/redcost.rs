@@ -146,25 +146,24 @@ impl RedcostFixing {
                 lurking += step;
                 continue;
             }
-            // a better lurking bound stored already?
-            let useful = lurk
-                .range((Included((Ordf(required), 0)), Unbounded))
-                .all(|(_, &b)| direction * b as i64 >= direction * (lurking + step));
-            if !useful {
+            // a better lurking bound stored already? The stored ones are
+            // tighter the lower their cutoff: only the neighbours matter (the
+            // C++ looks at all of them)
+            let next = lurk.range((Included((Ordf(required), 0)), Unbounded)).next();
+            if next.is_some_and(|(_, &b)| direction * (b as i64) < direction * (lurking + step)) {
                 lurking += step;
                 continue;
             }
             let key = (Ordf(required), *seq);
             *seq -= 1;
             lurk.insert(key, lurking as i32);
-            let dominated: Vec<(Ordf, u64)> = lurk
-                .range((Unbounded, Excluded(key)))
-                .filter(|(_, &b)| direction * b as i64 >= direction * lurking)
-                .map(|(&k, _)| k)
-                .collect();
-            for k in dominated {
+            while let Some((&k, &b)) = lurk.range((Unbounded, Excluded(key))).next_back() {
+                if direction * (b as i64) < direction * lurking {
+                    break;
+                }
                 lurk.remove(&k);
             }
+            debug_assert!(lurk.values().zip(lurk.values().skip(1)).all(|(&a, &b)| direction * (a as i64) < direction * b as i64));
             lurking += step;
         }
     }

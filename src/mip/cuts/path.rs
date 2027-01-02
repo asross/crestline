@@ -4,7 +4,7 @@
 use crate::util::fma::ClangFma;
 use super::cut_generation::CutGeneration;
 use super::round::{MinCpp, SepaRound};
-use crate::mip::domain::HIGHS_1_15;
+use crate::mip::domain::{side, HIGHS_1_15};
 use crate::util::cdouble::CDouble;
 use crate::util::random::HighsRandom;
 
@@ -293,12 +293,13 @@ impl PathSeparator {
                 let mut curr_path_len = 1usize;
                 let mut try_negated_scale = false;
                 let mut num_paths = 0usize;
+                let mut path_sides = [0.0f64; MAX_PATH_LEN];
                 let mut path_fractional = false;
                 let mut success;
 
                 while curr_path_len != MAX_PATH_LEN {
                     let in_path = |row: i32, len: usize| current_path[..len].contains(&row);
-                    lp.aggr_get(base_row_inds, base_row_vals, false);
+                    let mut rhs = lp.aggr_get(base_row_inds, base_row_vals, false);
                     if base_row_inds.len() > max_aggr_len {
                         break;
                     }
@@ -384,13 +385,12 @@ impl PathSeparator {
                     }
                     path_fractional = path_fractional || fractional;
 
-                    let mut rhs = 0.0;
                     if fractional {
                         work += 2 * base_row_inds.len();
                     }
                     success = fractional && cutgen.generate_cut(lp, base_row_inds, base_row_vals, &mut rhs, false);
 
-                    lp.aggr_get(base_row_inds, base_row_vals, true);
+                    rhs = lp.aggr_get(base_row_inds, base_row_vals, true);
                     if num_paths != 0 || best_out_arc_col != -1 || best_in_arc_col != -1 {
                         if aggregated_path.len() == num_paths {
                             aggregated_path.push((Vec::new(), Vec::new()));
@@ -398,10 +398,10 @@ impl PathSeparator {
                         let p = &mut aggregated_path[num_paths];
                         p.0.clone_from(base_row_inds);
                         p.1.clone_from(base_row_vals);
+                        path_sides[num_paths] = rhs;
                         num_paths += 1;
                     }
 
-                    rhs = 0.0;
                     success |= fractional && cutgen.generate_cut(lp, base_row_inds, base_row_vals, &mut rhs, false);
 
                     if success || (best_out_arc_col == -1 && best_in_arc_col == -1) {
@@ -469,7 +469,7 @@ impl PathSeparator {
                     solval.clear();
                     upper.clear();
                     is_integral.clear();
-                    let mut rhs = [0.0f64; MAX_PATH_LEN];
+                    let mut rhs = path_sides;
                     let mut delta = 1.0f64;
                     if !HIGHS_1_15 {
                         lp.forget_bound_types(&aggregated_path[..path_len]);
@@ -540,11 +540,11 @@ impl PathSeparator {
                                     max_frac[ii] = max_frac[ii].max_cpp(hj);
                                     down_sum[ii] += f_diff * gjdown;
                                     f_sum[ii] += f_diff;
-                                    cut_vals[ii] = if f_sum[ii] < max_frac[ii] {
-                                        (down_sum[ii] + f_sum[ii]).to_f64()
+                                    cut_vals[ii] = side(if f_sum[ii] < max_frac[ii] {
+                                        down_sum[ii] + f_sum[ii]
                                     } else {
-                                        (down_sum[ii] + max_frac[ii]).to_f64()
-                                    };
+                                        down_sum[ii] + max_frac[ii]
+                                    });
                                 }
                             }
                             if k > 0 {
@@ -562,14 +562,14 @@ impl PathSeparator {
                                 viol *= delta;
                                 if viol > 10.0 * feastol {
                                     let scale = -delta;
-                                    let mut rhs = cut_rhs.to_f64() * scale;
+                                    let mut rhs = side(-cut_rhs) * delta;
                                     for v in cut_vals.iter_mut() {
                                         *v *= scale;
                                     }
                                     let mut j = num_inds;
                                     while j > 0 {
                                         j -= 1;
-                                        if cut_vals[j].abs() <= epsilon {
+                                        if cut_vals[j].abs() <= epsilon && (HIGHS_1_15 || cut_vals[j] == 0.0) {
                                             num_inds -= 1;
                                             cut_vals.swap(j, num_inds);
                                             inds.swap(j, num_inds);

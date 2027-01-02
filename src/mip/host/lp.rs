@@ -110,7 +110,10 @@ impl LpS {
         s.set_option("simplex_keep_random_vectors", OptValue::Bool(true));
         s.set_option("full_lp_kkt_check", OptValue::Bool(false));
         // Crestline: the LPs of a MIP of at least 10000 rows (as given,
-        // before presolve) are solved unscaled (mip_lp_scaling). Equilibration scales rows and columns
+        // before presolve) are solved unscaled (mip_lp_scaling) if the
+        // largest entries of its rows and of its columns are alike. Where
+        // they differ, scaling evens them out and pays (unit commitment
+        // models of MIPLIB). Else equilibration scales rows and columns
         // with many tiny coefficients (some models of the private suite) up to where
         // the tiny entries make bases near singular (pivot rows of 1e16,
         // CHUZC passes by the thousand, 900 "possibly dual unbounded"
@@ -118,14 +121,16 @@ impl LpS {
         // models are faster unscaled too. Below 10000 rows
         // (neos-957323, neos-960392) scaling pays more often
         // (docs/performance.md)
-        if !o.mip_lp_scaling && ms.num_row() >= 10000 {
+        if !o.mip_lp_scaling && ms.num_row() >= 10000 && ms.model().a.balanced() {
             s.set_option("simplex_scale_strategy", OptValue::Int(0));
         }
         if o.mip_lp_refactor_clock {
             s.set_option("simplex_refactor_clock_over_rebuilds", OptValue::Bool(true));
         }
+        s.lph().interrupt = s.ms().lp_interrupt();
         s
     }
+
 
     /// The copy constructor (no worker, no profiling)
     pub fn copy(other: &LpS) -> Box<LpS> {
@@ -155,6 +160,7 @@ impl LpS {
         let n = s.ms().num_col() as usize;
         s.col_lb_buffer.resize(n, 0.0);
         s.col_ub_buffer.resize(n, 0.0);
+        s.lph().interrupt = s.ms().lp_interrupt();
         s
     }
 
@@ -305,7 +311,7 @@ impl LpS {
         }
         let rowlower = self.row_lower(row);
         if rowlower != -INF {
-            return rowlower;
+            return rowlower - self.ms().d().vecs.row_error[r.index as usize];
         }
         globaldom.get_min_activity(r.index)
     }
@@ -317,7 +323,7 @@ impl LpS {
             return rowupper;
         }
         if rowupper != INF {
-            return rowupper;
+            return rowupper + self.ms().d().vecs.row_error[r.index as usize];
         }
         globaldom.get_max_activity(r.index)
     }
@@ -748,6 +754,7 @@ unsafe extern "C" fn lp_mip(p: *mut c_void, m: *mut CLpMip) {
         n_ar: d.vecs.ar_index.len() as i32,
         row_integral: d.vecs.row_integral.as_slice().as_ptr(),
         max_abs_row_coef: d.vecs.max_abs_row_coef.as_slice().as_ptr(),
+        row_error: d.vecs.row_error.as_slice().as_ptr(),
         age_limit: ms.opts.mip_lp_age_limit,
         parallel_lock: d.parallel_lock_active(),
         submip: ms.submip,
