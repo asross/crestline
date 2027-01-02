@@ -28,10 +28,12 @@ pub struct WorkerState {
     pub heuristics_allowed: bool,
     /// the buffered solutions (solution, objective, source)
     pub solutions: Vec<(Vec<f64>, f64, i32)>,
-    /// on a further node of a round: the workers not yet done with their
-    /// first one (see Round). At 0 its plunge ends as at a limit, and its
-    /// open nodes go back to the queue
-    pub first_nodes: *const std::sync::atomic::AtomicI32,
+    /// the round it works in, whether on its first node, and its node count
+    /// at the start of the plunge. Once Round::ends, the plunge ends as at a
+    /// limit, and its open nodes go back to the queue
+    pub round: *const super::driver::Round,
+    pub first: bool,
+    pub plunge_start: i64,
 }
 
 /// A worker's state with the solver's bounds and the seeded generator
@@ -53,7 +55,9 @@ pub extern "C" fn highs_rs_worker_state_new(
         randgen: HighsRandom::new(seed as u32),
         heuristics_allowed: true,
         solutions: Vec::new(),
-        first_nodes: std::ptr::null(),
+        round: std::ptr::null(),
+        first: false,
+        plunge_start: 0,
     }))
 }
 

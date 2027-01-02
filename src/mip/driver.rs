@@ -206,6 +206,8 @@ pub struct Round {
     waiting: AtomicI32,
     /// those not yet done with their first node
     first: AtomicI32,
+    /// the workers that are done with all: their threads wait
+    done: AtomicI32,
     /// a worker met a limit or an infeasible global domain
     stop: AtomicBool,
     /// the nodes left to process: what a worker learns reaches the others
@@ -229,6 +231,17 @@ impl Round {
             || self.waiting.load(Relaxed) > 0
             || self.first.load(Relaxed) == 0
             || self.nodes.load(Relaxed) <= 0
+    }
+
+    /// Whether a plunge of `nodes` nodes so far must end: from a further
+    /// node once all first ones are done, from a first one once other
+    /// threads wait for it
+    pub fn ends(&self, first: bool, nodes: i64) -> bool {
+        if first {
+            nodes >= 10 && self.done.load(Relaxed) > 0
+        } else {
+            self.first.load(Relaxed) == 0
+        }
     }
 }
 
@@ -353,7 +366,15 @@ impl MipData {
                 vote.1 = if vote.0 == Vote::NoHugeTree { 0 } else { vote.1 + (vote.0 != Vote::NoCheck) as i32 };
             }
         };
-        let plunged = self.process_one_node(ctx, i, true);
+        let plunge = |first: bool| {
+            let w = super::workers::worker(self, i as i32);
+            let round = ctx.round.as_ref().map_or(std::ptr::null(), |r| r as *const Round);
+            (w.state().round, w.state().first, w.state().plunge_start) = (round, first, self.worker_nnodes(i));
+            let plunged = self.process_one_node(ctx, i, first);
+            w.state().round = std::ptr::null();
+            plunged
+        };
+        let plunged = plunge(true);
         check(plunged);
         if let Some(r) = &ctx.round {
             r.first.fetch_sub(1, Relaxed);
@@ -368,10 +389,7 @@ impl MipData {
                 if !self.next_node(r, i) {
                     break;
                 }
-                let w = super::workers::worker(self, i as i32);
-                w.state().first_nodes = &r.first;
-                let plunged = self.process_one_node(ctx, i, false);
-                w.state().first_nodes = std::ptr::null();
+                let plunged = plunge(false);
                 let n = self.worker_nnodes(i);
                 r.nodes.fetch_sub(n - nodes, Relaxed);
                 nodes = n;
@@ -380,6 +398,7 @@ impl MipData {
                     checked = n;
                 }
             }
+            r.done.fetch_add(1, Relaxed);
         }
         // SAFETY: each task writes its own worker's vote
         unsafe { *ctx.restarts.add(i as usize) = vote };
@@ -794,6 +813,7 @@ unsafe fn search(m: *mut MipData) {
                 Round {
                     waiting: AtomicI32::new(search_indices.len() as i32),
                     first: AtomicI32::new(search_indices.len() as i32),
+                    done: AtomicI32::new(0),
                     stop: AtomicBool::new(false),
                     nodes: AtomicI64::new((sc.num_nodes - sc.num_nodes_before_run) / 8),
                     shared: Mutex::new(Shared {
