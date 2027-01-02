@@ -668,9 +668,7 @@ impl<'c> ConflictSet<'c> {
     fn compute_cuts(&mut self, depth_level: usize) -> i32 {
         let num_branch = self.views().0.branch_positions().len();
         let num_resolved = self.resolve_depth(false, depth_level, 1, (depth_level == num_branch) as i32, true);
-        if num_resolved == -1 {
-            return -1;
-        }
+        debug_assert!(num_resolved >= 0, "an empty level");
         let mut num_conflicts = 0;
         if num_resolved > 0 {
             self.add_cut(&self.reason_side, None);
@@ -721,24 +719,27 @@ impl<'c> ConflictSet<'c> {
         let mut last_depth = self.views().0.branch_positions().len() as i32;
         let mut curr_depth = last_depth;
         while curr_depth >= 0 {
-            if curr_depth > 0 {
-                // skip redundant branching changes which are just added for
-                // symmetry handling
-                let (l, _) = self.views();
-                let bp = l.branch_positions()[curr_depth as usize - 1] as usize;
-                if l.stack()[bp].boundval == l.prev_bounds()[bp].val {
-                    last_depth -= 1;
-                    curr_depth -= 1;
-                    continue;
-                }
+            let (l, _) = self.views();
+            let (branchpos, stack, prev) = (l.branch_positions(), l.stack(), l.prev_bounds());
+            // redundant branching changes are just added for symmetry handling
+            let redundant = |i: usize| stack[branchpos[i] as usize].boundval == prev[branchpos[i] as usize].val;
+            // empty levels do not count: on to the next one with a change of
+            // the frontier (the root reduced cost heuristic can have 100000
+            // levels above it)
+            let end = (curr_depth as usize..branchpos.len()).find(|&i| !redundant(i)).map_or(i32::MAX, |i| branchpos[i]);
+            let pos = self.reason_side.range(..=end).next_back().map(|(&p, _)| p);
+            let depth = pos.map_or(-1, |p| curr_depth.min(branchpos.partition_point(|&b| b < p) as i32));
+            last_depth -= curr_depth - depth;
+            curr_depth = depth;
+            if depth < 0 {
+                break;
             }
-            let num_new = self.compute_cuts(curr_depth as usize);
-            // if the depth level was empty, do not consider it
-            if num_new == -1 {
+            if depth > 0 && redundant(depth as usize - 1) {
                 last_depth -= 1;
                 curr_depth -= 1;
                 continue;
             }
+            let num_new = self.compute_cuts(depth as usize);
             num_conflicts += num_new;
             // if no conflict was found in the first non-empty depth level we
             // stop here

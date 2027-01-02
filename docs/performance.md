@@ -2162,6 +2162,38 @@ row's, times the scale) ahead of the lanes. It rejects up to 96% of the scales
 on models with continuous variables, but it saves 6% of the separators'
 instructions on two models only, and costs 0.4% in the mean.
 
+## Integer variables with large ranges (2027-01-01)
+
+Two places took time quadratic in the ranges, as in HiGHS. Both now give the
+same results in near linear time.
+
+- **Conflict analysis** goes through the branchings from the last one back, and
+  looked for changes to resolve at each. The root reduced cost heuristic makes
+  up to 130,000 branchings on such models, and after an infeasibility it drops
+  them one at a time, each with an analysis. On `neos-3373491-avoca` one such
+  pass took over 100 s; it takes 0.3 s now that the analysis jumps to the next
+  branching with a change.
+- **The root's reduced cost bounds** (`redcost.rs`): a column keeps a list of
+  "if the cutoff drops below k, the upper bound is b", without dominated
+  entries. So the entries get tighter as k falls, and a new one needs to be
+  compared with its neighbours only. All of them were looked at: 88% of the time
+  in a sub-MIP's root on `neos-3373491-avoca`.
+
+One thread, M1, `mip_max_nodes = 300`, 22 models of MIPLIB's benchmark set with
+general integers that got that far in 40 s, all on the same path: 0.963 of the
+instructions.
+
+| | of the instructions |
+|---|---|
+| neos-2657525-crna | 0.806 |
+| neos-3046615-murg | 0.817 |
+| neos-4738912-atrato | 0.832 |
+| neos-3024952-loue | 0.866 |
+| traininstance6 | 0.962 |
+| gen-ip002 | 0.973 |
+| traininstance2 | 0.993 |
+| 15 others | 0.998-1.000 |
+
 ## Other platforms
 
 - **gcc / libstdc++.** With the `libstdcxx` and `no_fma` features, Crestline
