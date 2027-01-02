@@ -14,14 +14,17 @@ Still in HiGHS today, worst first. The causes are in
 
 | bug | what goes wrong | shown by | Crestline |
 |---|---|---|---|
-| A bound derived through a tiny coefficient is rounded with the column's tolerance, not the row's (`HighsDomain::adjustedUb`/`adjustedLb`, `HPresolve::updateColImpliedBounds`, `doubletonEq`) | Default options call a feasible model infeasible, or return a wrong optimum | One row: minimize y with `1e-8 x + 51.8 y + 54.9 z = 469.30000009`, all three integers in 0..9. (9, 8, 1) satisfies it exactly; HiGHS says infeasible, SCIP says 8 | fixed for bounds of integer columns that a row's rounding errors move |
+| A bound derived through a tiny coefficient is rounded with the column's tolerance, not the row's (`HighsDomain::adjustedUb`/`adjustedLb`, `HPresolve::updateColImpliedBounds`, `doubletonEq`) | Default options call a feasible model infeasible, or return a wrong optimum | One row: minimize y with `1e-8 x + 51.8 y + 54.9 z = 469.30000009`, all three integers in 0..9. (9, 8, 1) satisfies it exactly; HiGHS says infeasible, SCIP says 8. On neos-4805882-barwon (MIPLIB collection, four threads) the side of a cut was 3.6e-13 off and its coefficient 2.9e-8: "optimal" at 3025 instead of 3010 | fixed for bounds of integer columns that a row's rounding errors move; for the errors of numbers that are gone from the row in 0.1.10 |
+| Coefficients and sides of cuts are rounded to the nearest double, and terms of up to 1e-9 dropped (`HighsCutGeneration`, `HighsTransformedLp`, `HighsLpAggregator`, `storeDualInfProof`). A cut divides the error of its row by as little as 0.005, and cuts are built from cuts: errors grow up to 200-fold with every generation | Cuts exclude feasible points, and infeasibility proofs multiply their errors by up to a million | traininstance6 (MIPLIB 2017), four threads: "optimal" at 28350 instead of 28290 in about 1 of 45 solves. Checked step by step, 8 of 72 solves had excluded the optimum somewhere | fixed in 0.1.10: everything rounds outwards |
 | A row's side keeps the rounding error of a big term that moved into it, and the bound of an integer column with a tiny coefficient multiplies that error (`HPresolve::singletonRow`, `doubletonEq`); rows with terms of 1e11 are compared within an absolute 1e-6 (`checkRowInfeasible`) | Default options call a feasible model infeasible | `4.2812e-7 x - 11673.027719368 z = -11673.0277167993` with x integer in -10..6 and z binary: x = 6, z = 1 is off by 2e-11; HiGHS says infeasible, with and without presolve. Of 2,000 random models with such numbers HiGHS calls 71 feasible ones infeasible (arm64), Crestline 34 | fixed in part |
 | A coefficient within 1e-9 of an integer counts as an integer, whatever it is multiplied by (`rowCoefficientsIntegral`, `doubletonEq`, `runSetup`) | Same | `tests/row_rounding.rs`: 4 of 5 two-column models wrong (8194 for 8192, three "infeasible") | fixed |
+| The dual simplex gives a start with few and small primal infeasibilities no cost perturbation and Devex weights (`HEkkDual::solve`), and keeps to that whatever happens | On a degenerate LP the solve can wander on without an end | `triptim1` (MIPLIB 2017), one thread: a re-solve after the first cuts starts with 2 infeasibilities of 1e-3, has 9,700 after 60,000 iterations and does not end within 250,000; HiGHS does not finish the root node in 300 s | fixed: after 100 iterations the solve gets what other starts have |
 | `simplex_dualize_strategy = 1` (off by default) keeps the edge weights of the dualized LP | No answer | `vol1` with presolve off ends with status "Not Set" | fixed |
 | Feasibility jump checks no time limit and no interrupt | A solve can overrun its limit before the root LP | reading the code | fixed |
 | The root node is taken from a queue that a solution from a user callback may just have emptied | Out-of-bounds read | reading the code; Crestline's own LNS threads met it | fixed |
 | A new clique edge never prunes a node: `HighsCliqueTable::addClique` looks up both ends of a range with the same key | Lost pruning, no wrong answer | reading the code | fixed |
 | The interior point run for a basis after an LP of a MIP met its iteration limit (`HighsLpRelaxation::run`) gets no time limit | A solve can overrun its limit | `neos-2746589-doon`, four threads: 72 s for a limit of 45 s, in presolve's search for dependent equations | fixed |
+| The root reduced cost heuristic (`HighsPrimalHeuristics::rootReducedCost`) checks no limit, and each of its conflict analyses walks over all branchings, 100,000 where integer variables have large ranges | A solve can overrun its time limit by more than it | `neos-3373491-avoca` with a limit of 60 s: 71 s, and over 150 s in Crestline | fixed: the analysis goes straight to the next branching that matters |
 | A cut that ages out leaves its hash entry behind (`HighsCutPool::performAging`) | A new cut can be rejected as a duplicate; the map grows | reading the code | fixed |
 | With several threads, a worker fills its LP with cuts from its own pool before it looks at the shared one (`HighsSeparation::separationRound`), and its own pool only ages at nodes without separation: until then a cut that left the LP is not found again (`HighsCutPool::lpCutRemoved`) | Larger trees, no wrong answer | `neos-3627168-kasai` with the workers of four threads in turns, 12 seeds: 10,639 nodes, 5,576 without the two | fixed |
 | After each round of the parallel search the shared conflict pool forgets which conflicts the workers used (`syncPools` calls `performAging()`, not `performAging(true)`) | Conflicts in use are deleted; no effect measured | reading the code | fixed |
@@ -179,11 +182,12 @@ otherwise.
 | From three threads: more LNS threads (up to the physical cores) and a parallel tree search | `threads`, `parallel` | 0.879 / 1.013 at four threads; 4 more MIPLIB models solved |
 | In that search, a worker that is done early goes on with other nodes until every worker is done with its first one; HiGHS's wait for the slowest. A round takes at most an eighth more nodes than the tree has | off with `mip_deterministic` | the 153 MIPLIB models with a search tree, 300 s on four threads: 64 to 70 solved, time 0.962 [0.943, 0.981] |
 | There each worker's LP takes all violated cuts that another worker's LP has, whatever their score; each LP only meets every n-th node and stayed weaker than the one LP of a single worker ([performance.md](./performance.md)) | always | the 153 MIPLIB models with a search tree, 300 s on four threads: 65 to 73 solved, time 0.947 [0.903, 0.985], with the other fixes to the shared cuts |
+| From three threads on, the sub-MIPs of RENS and RINS run beside the tree search on threads of their own (at most a quarter of the threads), and at the root the reduced cost heuristic's beside RENS; in HiGHS the other workers wait for them | off with `mip_deterministic` | the 240 MIPLIB benchmark models, 300 s on four threads: 115 to 119 solved, time 0.982 [0.963, 1.001]; 186 other models of the collection: 127 to 130, 0.987 [0.967, 1.008] |
 | Reproducible runs on several threads | `mip_deterministic` (off) | slower |
 | LP re-solves of graph LNS go on with the values of the last one, updated for the bounds that changed | `mip_graph_lns_light_lp` (on) | 0.88 [0.83, 0.93] / 0.85 [0.80, 0.89] on two threads |
 | LP factors are renewed by work done, over several re-solves | `mip_lp_refactor_clock` (on) | 0.961 on one thread, 0.958 / 0.953 on two |
-| Root LPs of 10,000 rows or more switch to Devex pricing when steepest edge gets dense; sparse solves use a bitmap | `mip_root_lp_devex_density` (0.7) | 0.882 / 0.915 on one thread, 0.929 / 0.939 on two |
-| LPs of MIPs of 10,000 rows or more are solved unscaled | `mip_lp_scaling` (off) | root LP instructions 0.82; 0.91 on 60 MIPLIB relaxations |
+| Root LPs of 10,000 rows or more switch to Devex pricing when steepest edge gets dense and is by far the dearest solve; sparse solves use a bitmap | `mip_root_lp_devex_density` (0.7) | 0.882 / 0.915 on one thread, 0.929 / 0.939 on two |
+| LPs of MIPs of 10,000 rows or more are solved unscaled if the largest entries of their rows, and of their columns, are alike | `mip_lp_scaling` (off) | root LP instructions 0.82; 0.91 on 60 MIPLIB relaxations |
 | Packing orbitopes are handled from the root on, in a fixed row order | `mip_symmetry_static_orbitopes` (on) | MIPLIB at 300 s: 91 to 93 / 92 to 93 solved |
 
 **Infeasible LPs.** HiGHS drops a proof of infeasibility if rounding leaves
@@ -191,6 +195,17 @@ more than 1e-9 on the columns without a bound, however large the proof's
 margin is, and can then end in "Unknown" (its latest branch does on `vol1`
 with presolve off). Crestline keeps the proof if these columns would have to
 be beyond 1e12 to close the margin.
+
+**Rounding in cuts.** HiGHS rounds the numbers of a cut to the nearest
+double. Crestline rounds them outwards: the side takes the largest value of
+whatever is rounded or dropped, from the sum of the rows to the finished cut,
+in conflict cuts and in proofs of infeasibility too. So a cut is valid as it
+is stored, and the next one built from it starts without an error. Two
+things come before the cuts: a model row whose numbers were rounded when
+they were read or presolved gets an allowance of one digit per term
+(`MipVecs::row_error`), and a row that counts as integral gets the integers
+its coefficients stand for. Bounds that are infinite, and those that
+propagation derives for continuous columns, still carry rounding errors.
 
 **Time limits.** They also stop feasibility jump, sub-MIPs at any depth,
 the LNS threads and the long loops of presolve.

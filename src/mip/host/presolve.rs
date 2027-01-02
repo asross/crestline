@@ -102,7 +102,13 @@ extern "C" fn h_log(c: *mut c_void, channel: i32, t: i32, msg: *const c_char) {
 }
 
 extern "C" fn h_timer_read(c: *mut c_void) -> f64 {
-    msx(c).timer.read(0)
+    let ms = msx(c);
+    // (past any limit for a sub-MIP that is to stop)
+    if ms.stopped() {
+        f64::INFINITY
+    } else {
+        ms.timer.read(0)
+    }
 }
 
 extern "C" fn h_time_string(_: *mut c_void, t: f64, buf: *mut c_char, len: usize) {
