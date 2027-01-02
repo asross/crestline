@@ -1819,6 +1819,53 @@ the rule by size alone: four threads (arm64) 20 to 24 solved, time 0.918
 [0.841, 0.997]; one thread (x86-64) 22 to 22, 0.964 [0.898, 1.031] (runs
 53128137554 and 53128134777).
 
+### Starts close to the optimum that stall (2027-01-01)
+
+With its LPs scaled, triptim1 did not finish its root node in 300 s, where
+it was solved in 80 s before. The LP after the first cuts was the reason: it
+starts with 2 infeasibilities of 9.8e-4, just inside HiGHS's limits for a
+start that is nearly optimal (fewer than 1000, below 1e-3). Such a start gets
+no perturbed costs, and Devex rather than steepest edge weights, to save
+their computation. This LP is so degenerate that it has thousands of
+infeasibilities a few hundred iterations later, and its objective does not
+move in 250,000. Iterations of this re-solve, and the time for the model (one
+thread, M3 Pro):
+
+| | iterations | model |
+|---|---|---|
+| as HiGHS | no end | no end |
+| perturbed costs from the start, Devex | 50,000 | 104 s |
+| after 500 iterations: perturbed costs | 64,000 | 107 s |
+| after 100 iterations: perturbed costs and steepest edge weights | 19,000 | 80 s |
+
+(another build; the released one takes 58 s.) So now a nearly optimal start that
+goes on for 100 iterations gets what other starts have
+(`leave_near_optimal_start`). They are rare: none at all within 60 s on 18 of
+24 MIPLIB models, and on the others all but this one ended within 50
+iterations. The 36 models of the private suite keep their path.
+
+### Devex only where steepest edge is the dearest solve (2027-01-01)
+
+The first root LP of a model of at least 10000 rows switches from dual
+steepest edge (DSE) to Devex once its DSE FTRAN results are 70% dense. That
+was set on models where the other solves of an iteration are sparse, so that
+the switch saves most of its cost. On satellites2-60-fs they are dense too:
+Devex saves little, and the LP takes 221,000 iterations instead of 30,500.
+The densities when 70% is reached, and the time of the first LP with the
+switch over that without (one thread):
+
+| | pivot row, pivot column | 70% over the larger | time |
+|---|---|---|---|
+| eleven models of the private suite | 0.07-0.14, 0.01-0.11 | 5-10 | 0.33-1.10 |
+| four others | 0.07-0.09, 0.22-0.36 | 2-3.2 | 1.03-1.14 |
+| satellites2-40, triptim1, satellites2-60-fs | 0.11-0.35, 0.25-0.36 | 1.9-2.2 | 1.1, 1.1, 9 |
+
+So the DSE result must now also be 4 times as dense as both. Time of the
+first LP against the rule by density alone, where it changes: four models of
+the private suite 0.92-0.97, the others keep their path; on MIPLIB 2017 (84
+models of at least 10000 rows, 22 where the switch fires) 0.85, among them
+satellites2-60-fs 0.13, neos-3402294-bobin and highschool1-aigio 0.5-0.6.
+
 ## Memory: the propagation scratch (2026-11-06)
 
 crest was killed (rc -9, out of memory) on rail507 and
